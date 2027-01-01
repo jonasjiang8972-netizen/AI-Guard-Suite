@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text as sql
 
+from aigs.control import db
 from aigs.demo import seed
 from aigs.demo.clients import agent, chat, text
 from aigs.demo.scenarios import events
@@ -302,9 +303,13 @@ def test_no_raw_sensitive_text_on_disk(demo):
     body = {**CALL, "params": {"name": "mail.send", "arguments": {"to": "li@hengyuan.example", "subject": "13700001111", "body": "证件 440308199001011239"}}}
     raw(st, "mail-mcp", body, st.idp.agent("night-batch"))
     time.sleep(1.2)
-    with st.services["control"].app.state.store.engine.connect() as c:
-        c.execute(sql("PRAGMA wal_checkpoint(TRUNCATE)"))
+    store = st.services["control"].app.state.store
+    if not store.pg:
+        with store.engine.connect() as c:
+            c.execute(sql("PRAGMA wal_checkpoint(TRUNCATE)"))
     blob = b"".join(p.read_bytes() for p in Path(st.settings.data_dir).rglob("*") if p.is_file())
+    with store.read() as c:  # 用 PostgreSQL 时数据不在这个目录里，逐表读出来看
+        blob += repr([c.execute(t.select()).all() for t in db.md.sorted_tables]).encode()
     assert not [s for s in secrets if s.encode() in blob]
 
 

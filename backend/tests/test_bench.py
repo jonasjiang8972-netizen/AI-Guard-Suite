@@ -8,6 +8,7 @@ from aigs.bench.sandbox import Pool
 from aigs.control import risk
 from aigs.demo.clients import chat
 from aigs.demo.seed import _core, publish
+from tests.pg import new_db, table
 from tests.test_control import call
 from tests.test_gateways import CALL, raw
 
@@ -157,7 +158,7 @@ def test_shadow_counts_without_affecting_traffic(demo):
     assert call(st, "sun.sec", "POST", base + "/sandbox", json={}).json()["status"] == "passed"
     call(st, "sun.sec", "POST", base + "/shadow")
     st.sync()
-    n = len(st.services["control"].app.state.store.engine.connect().exec_driver_sql("select seq from events").all())
+    n = len(st.services["control"].app.state.store.engine.connect().exec_driver_sql(f"select seq from {table(st.services['control'].app.state.store, 'events')}").all())
     for q in ("介绍一下季度返利政策", "季度返利什么时候发", "你好"):
         r = chat(st, keys["A3"], q).json()["choices"][0]
         assert r["finish_reason"] == "stop" and q in r["message"]["content"]
@@ -167,7 +168,7 @@ def test_shadow_counts_without_affecting_traffic(demo):
     assert s["total"] == {"evaluated": 4, "hits": 3, "stop": 3, "confirm": 0, "new_stop": 2, "new_pass": 0, "skipped": 0}
     assert {r["change"] for r in s["records"]} == {"new_stop", ""}
     # 影子结果不进审计链
-    rows = st.services["control"].app.state.store.engine.connect().exec_driver_sql(f"select payload from events where seq>{n}").all()
+    rows = st.services["control"].app.state.store.engine.connect().exec_driver_sql(f"select payload from {table(st.services['control'].app.state.store, 'events')} where seq>{n}").all()
     assert not [r for r in rows if "c1.shadow" in r[0]]
     call(st, "sun.sec", "POST", base + "/withdraw", json={"reason": "测完"})
     st.sync()
@@ -339,7 +340,7 @@ def test_repeated_changes_prompt_policy(tmp_path):
 
     from aigs.control import db, service
     from aigs.settings import Settings
-    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
+    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
     me = {"id": "x", "name": "x", "roles": ["secadmin"]}
     for i in range(4):
         service.ingest(store, [{"id": f"e{i}", "ts": f"2027-01-01T00:00:0{i}+00:00", "event_type": "checkpoint", "checkpoint": "C1", "decision": "deny", "effect": "blocked", "mode": "block",

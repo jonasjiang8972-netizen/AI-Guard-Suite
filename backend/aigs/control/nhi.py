@@ -62,52 +62,75 @@ def notice(store, c: Connection, title: str, target: str, detail: str, level: st
 
 # ---------- 使用情况 ----------
 
-def _bump(c: Connection, t, where: dict, ts: str, n: int, **first) -> bool:
-    """计数加 n；没有就新建。返回是不是新建的。"""
-    cond = [t.c[k] == v for k, v in where.items()]
-    if c.execute(update(t).where(*cond).values(calls=t.c.calls + n, **({"last_ts": ts} if "last_ts" in t.c else {}))).rowcount:
-        return False
-    c.execute(insert(t).values(**where, calls=n, **({"first_ts": ts, "last_ts": ts} if "last_ts" in t.c else {}), **first))
-    return True
+def track(store, c: Connection, batch: list[dict]):
+    """从审计事件里更新最近使用时间、来源和每小时次数，顺带检查使用异常。先在内存里合计，再一次写库。"""
+    seen: dict[tuple, list] = {}
+    where: dict[tuple, list] = {}
+    hours: dict[tuple, list] = {}
+
+    def add(box, key, ts, n, e):
+        old = box.setdefault(key, [ts, ts, 0, e])
+        box[key] = [min(old[0], ts), max(old[1], ts), old[2] + n, e if n else old[3]]
+    for e in batch:
+        if e.get("event_type") != "checkpoint" or e.get("component") not in ("ai-gateway", "mcp-gateway"):
+            continue
+        kind, name = ("agent", e.get("agent_id")) if e["component"] == "mcp-gateway" else ("app", e.get("app_id"))
+        if not name:
+            continue
+        name, ts = name[:160], e["ts"]
+        # 一次调用会产生多条事件，只在授权（C2）或输入检测（C1）那一条上计次数
+        counted = e.get("checkpoint") == ("C2" if kind == "agent" else "C1") and not (kind == "agent" and not e.get("tool"))
+        add(seen, (kind, name), ts, int(counted), e)
+        if e.get("source"):
+            add(where, (kind, name, e["source"][:64]), ts, int(counted), e)
+        if counted:
+            add(hours, (kind, name, ts[:13]), ts, 1, e)
+    row = lambda v: {"first_ts": v[0], "last_ts": v[1], "calls": v[2]}  # noqa: E731
+    if seen:
+        db.add_many(c, db.activity, ("kind", "id"), [{"kind": k[0], "id": k[1], **row(v)} for k, v in sorted(seen.items())], clear=("noticed",))
+    if where:
+        db.add_many(c, db.sources, ("kind", "id", "source"), [{"kind": k[0], "id": k[1], "source": k[2], **row(v)} for k, v in sorted(where.items())])
+    if hours:
+        db.add_many(c, db.usage_hours, ("kind", "id", "hour"), [{"kind": k[0], "id": k[1], "hour": k[2], "calls": v[2]} for k, v in sorted(hours.items())])
+        u = db.usage_hours
+        now = {(r.kind, r.id, r.hour): r.calls for r in c.execute(select(u).where(u.c.hour.in_({k[2] for k in hours}), u.c.id.in_({k[1] for k in hours})))}
+        for (kind, name, hour), v in hours.items():
+            if why := _judge(_usual(c, kind, name, hour, store.usual), now[(kind, name, hour)], v[2], hour):
+                notice(store, c, why[0], f"{kind}:{name}", why[1], "medium", v[3])
 
 
-def track(store, c: Connection, e: dict):
-    """从审计事件里更新最近使用时间、来源和每小时次数，顺带检查使用异常。"""
-    if e.get("event_type") != "checkpoint" or e.get("component") not in ("ai-gateway", "mcp-gateway"):
-        return
-    kind, name = ("agent", e.get("agent_id")) if e["component"] == "mcp-gateway" else ("app", e.get("app_id"))
-    if not name:
-        return
-    name, ts = name[:160], e["ts"]
-    # 一次调用会产生多条事件，只在授权（C2）或输入检测（C1）那一条上计次数
-    counted = e.get("checkpoint") == ("C2" if kind == "agent" else "C1") and not (kind == "agent" and not e.get("tool"))
-    _bump(c, db.activity, {"kind": kind, "id": name}, ts, int(counted))
-    c.execute(update(db.activity).where(db.activity.c.kind == kind, db.activity.c.id == name).values(last_ts=ts, noticed=None))
-    if e.get("source"):
-        _bump(c, db.sources, {"kind": kind, "id": name, "source": e["source"][:64]}, ts, int(counted))
-    if counted:
-        _bump(c, db.usage_hours, {"kind": kind, "id": name, "hour": ts[:13]}, ts, 1)
-        if why := unusual(c, kind, name, ts[:13]):
-            notice(store, c, why[0], f"{kind}:{name}", why[1], "medium", e)
-
-
-def unusual(c: Connection, kind: str, name: str, hour: str) -> tuple[str, str] | None:
-    """和过去四周比：次数突然变多，或出现在从来不用的时段。历史不满 7 天不判断，同一小时只提醒一次。"""
+def _usual(c: Connection, kind: str, name: str, hour: str, cache: dict | None = None) -> tuple | None:
+    """过去四周的用法：（平时每小时多少次, 哪些时段用过）。历史不满 7 天返回 None。过去的小时不会再变，算一次存着。"""
+    if cache is not None and (kind, name, hour) in cache:
+        return cache[(kind, name, hour)]
     t = db.usage_hours
     since = (datetime.fromisoformat(hour + ":00:00+00:00") - timedelta(days=28)).isoformat()[:13]
-    rows = c.execute(select(t.c.hour, t.c.calls).where(t.c.kind == kind, t.c.id == name, t.c.hour >= since)).all()
-    now = next((r.calls for r in rows if r.hour == hour), 0)
-    past = [r for r in rows if r.hour < hour]
-    if len({r.hour[:10] for r in past}) < 7:
+    past = c.execute(select(t.c.hour, t.c.calls).where(t.c.kind == kind, t.c.id == name, t.c.hour >= since, t.c.hour < hour)).all()
+    got = None if len({r.hour[:10] for r in past}) < 7 else (sum(r.calls for r in past) / len(past), {int(r.hour[11:13]) for r in past})
+    if cache is not None:
+        if len(cache) > 20_000:
+            cache.clear()
+        cache[(kind, name, hour)] = got
+    return got
+
+
+def _judge(usual: tuple | None, now: int, added: int, hour: str) -> tuple[str, str] | None:
+    """次数突然变多，或出现在从来不用的时段。刚越过界限的那一批才提醒，同一小时只提醒一次。"""
+    if not usual:
         return None
-    usual = sum(r.calls for r in past) / len(past)
-    limit = max(50, int(usual * 5))
-    if now == limit + 1:
-        return "调用频率异常", f"这一小时已调用 {now} 次，平时每小时约 {usual:.0f} 次"
-    near = {(int(hour[11:13]) + d) % 24 for d in (-1, 0, 1)}
-    if now == 1 and not any(int(r.hour[11:13]) in near for r in past):
+    avg, used = usual
+    limit = max(50, int(avg * 5))
+    if now - added <= limit < now:
+        return "调用频率异常", f"这一小时已调用 {now} 次，平时每小时约 {avg:.0f} 次"
+    if now == added and not {(int(hour[11:13]) + d) % 24 for d in (-1, 0, 1)} & used:
         return "在不常见的时段调用", f"过去四周在 UTC {hour[11:13]} 点前后从来没有调用过"
     return None
+
+
+def unusual(c: Connection, kind: str, name: str, hour: str, added: int = 1) -> tuple[str, str] | None:
+    t = db.usage_hours
+    now = c.execute(select(t.c.calls).where(t.c.kind == kind, t.c.id == name, t.c.hour == hour)).scalar() or 0
+    return _judge(_usual(c, kind, name, hour), now, added, hour)
 
 
 # ---------- 员工目录（SCIM） ----------

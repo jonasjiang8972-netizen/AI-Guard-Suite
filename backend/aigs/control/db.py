@@ -1,30 +1,63 @@
+import hashlib
 import json
+import os
+import ssl
+import sys
 import threading
+import time
+import uuid
 from pathlib import Path
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Column,
     Float,
     Index,
     Integer,
     MetaData,
-    String,
     Table,
     Text,
+    TypeDecorator,
     UniqueConstraint,
     create_engine,
+    delete,
     event,
     insert,
     select,
+    text,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy import String as _String
+from sqlalchemy.engine import Connection, make_url
 
 from ..common import keyed_hash, now_iso
 from ..settings import Settings
 
 md = MetaData()
+
+
+class Str(TypeDecorator):
+    """文字列。长度只作说明，不强制：超长的在入口处截断或拒绝，不能到写库时才报错。
+
+    PostgreSQL 上固定用 C 排序规则：时间存成 ISO 文字，按语言规则排序会忽略标点，先后就错了。它也存不了 NUL 字符，去掉。
+    """
+    impl = _String
+    cache_ok = True
+
+    def __init__(self, size: int = 0):
+        super().__init__()
+        self.size = size
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(_String(collation="C") if dialect.name == "postgresql" else _String())
+
+    def process_bind_param(self, value, dialect):
+        return value.replace("\0", "") if isinstance(value, str) else value
+
+
+String = Str
+Serial = BigInteger().with_variant(Integer, "sqlite")
 
 
 def _doc(name: str) -> Table:
@@ -49,7 +82,7 @@ rule_versions = Table(
 )
 # 每条规则的打标时间线：生效、退回观察、回退、批量撤回各记一次（FR-50）
 activations = Table(
-    "activations", md, Column("n", Integer, primary_key=True, autoincrement=True), Column("rule_id", String(64), index=True), Column("version", Integer),
+    "activations", md, Column("n", Serial, primary_key=True, autoincrement=True), Column("rule_id", String(64), index=True), Column("version", Integer),
     Column("previous", Integer), Column("ts", String(32), index=True), Column("kind", String(16)), Column("actor", String(128)), Column("actor_name", String(128)),
     Column("reason", Text), Column("batch", String(32)),
 )
@@ -79,7 +112,7 @@ changes = Table(
     Column("decided_at", String(32)), Column("comment", Text),
 )
 events = Table(
-    "events", md, Column("seq", Integer, primary_key=True, autoincrement=True), Column("id", String(64), unique=True, nullable=False),
+    "events", md, Column("seq", Serial, primary_key=True, autoincrement=True), Column("id", String(64), unique=True, nullable=False),
     Column("ts", String(32), index=True), Column("event_type", String(32), index=True), Column("trace_id", String(64), index=True),
     Column("checkpoint", String(4)), Column("app_id", String(64)), Column("agent_id", String(128)), Column("user_id", String(128)),
     Column("server", String(64)), Column("tool", String(128)), Column("decision", String(16)), Column("effect", String(16)),
@@ -88,7 +121,7 @@ events = Table(
 )
 Index("ix_events_filter", events.c.app_id, events.c.agent_id, events.c.ts)
 rule_hits = Table(
-    "rule_hits", md, Column("n", Integer, primary_key=True, autoincrement=True), Column("event_id", String(64)),
+    "rule_hits", md, Column("n", Serial, primary_key=True, autoincrement=True), Column("event_id", String(64)),
     Column("rule_id", String(64), index=True), Column("ts", String(32), index=True), Column("mode", String(8)), Column("enforced", Boolean),
 )
 alerts = Table(
@@ -199,33 +232,95 @@ originals = Table(
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
 kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
 
+leases = Table("leases", md, Column("name", String(40), primary_key=True), Column("node", String(32)), Column("until", Float))
+
 INDEXED = [c.name for c in events.c if c.name not in ("seq", "payload", "prev_hash", "hash")]
 
 
-class Store:
-    """控制面存储。首批用 SQLite 单实例；表结构只用通用类型，换 PostgreSQL 只改连接串。"""
+def _engine(settings: Settings, tenant: str):
+    """每个租户可以用单独的库（AIGS_DB_URL_<租户编号大写>），满足数据驻留要求；没有单独设的，用同一个库里的不同模式。"""
+    own = os.environ.get(f"AIGS_DB_URL_{tenant.upper().replace('-', '_')}", "")
+    raw = own or settings.db_url
+    if not raw:
+        folder = Path(settings.data_dir) if tenant == MAIN else Path(settings.data_dir) / "tenants" / tenant
+        folder.mkdir(parents=True, exist_ok=True)
+        raw = f"sqlite:///{folder.resolve() / 'control.db'}"
+    url = make_url(raw)
+    if url.get_backend_name() == "sqlite":
+        engine = create_engine(url)
 
-    def __init__(self, settings: Settings):
-        self.settings, self.hash_key = settings, settings.hash_key
-        url = settings.db_url
-        if not url:
-            Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
-            url = f"sqlite:///{Path(settings.data_dir).resolve() / 'control.db'}"
-        self.engine = create_engine(url)
-        if url.startswith("sqlite"):
-            @event.listens_for(self.engine, "connect")
-            def _pragma(conn, _):
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA busy_timeout=5000")
-        md.create_all(self.engine)
-        # 审计链要求顺序写入，所有写事务串行
+        @event.listens_for(engine, "connect")
+        def _pragma(conn, _):
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        return engine, None
+    if url.get_backend_name() != "postgresql":
+        raise RuntimeError("数据库只支持 PostgreSQL 和 SQLite")
+    url = url.set(drivername="postgresql+pg8000")
+    if path := os.environ.get("AIGS_DB_PASSWORD_FILE", ""):
+        url = url.set(password=Path(path).read_text("utf-8").strip())
+    args: dict = {"timeout": 10}
+    mode = os.environ.get("AIGS_DB_TLS", "off")
+    if mode not in ("off", "verify"):
+        raise RuntimeError("AIGS_DB_TLS 只能是 off 或 verify")
+    if mode == "verify":
+        args["ssl_context"] = ssl.create_default_context(cafile=os.environ.get("AIGS_DB_CA") or None)
+    size = int(os.environ.get("AIGS_DB_POOL", "10"))
+    # pool_pre_ping：主备切换之后，旧连接已经断开，用之前先试一下
+    engine = create_engine(url, connect_args=args, pool_size=size, max_overflow=size, pool_pre_ping=True, pool_recycle=1800, pool_timeout=10)
+    schema = None if own else "aigs_" + tenant.replace("-", "_")
+    return engine.execution_options(schema_translate_map={None: schema}) if schema else engine, schema
+
+
+MAIN = "main"
+
+
+class Store:
+    """一个租户的控制面存储。生产用 PostgreSQL，开发和演示用 SQLite。
+
+    每个租户有自己的一套表（单独的模式或单独的库）、自己的审计链和策略版本号，写代码时不用处处带租户条件，也就不会漏。
+    """
+
+    def __init__(self, settings: Settings, tenant: str = MAIN, check: bool = True):
+        from . import migrate
+        self.settings, self.hash_key, self.tenant = settings, settings.hash_key, tenant
+        self.engine, self.schema = _engine(settings, tenant)
+        self.pg = self.engine.dialect.name == "postgresql"
+        self.lock_key = int.from_bytes(hashlib.sha256(f"aigs|{self.schema}".encode()).digest()[:8], "big", signed=True)
+        # 审计链要求顺序写入，所以写事务串行：进程内用锁，多个控制面实例之间用数据库的事务级咨询锁
         self.lock = threading.RLock()
+        self.node = uuid.uuid4().hex[:12]
+        self.usual: dict = {}  # 每个 Agent、应用平时的用量，见 nhi._usual
+        if check:
+            auto = os.environ.get("AIGS_AUTO_MIGRATE", "" if self.pg else "true").lower() == "true"
+            migrate.ensure(self, auto)
 
     def read(self):
         return self.engine.connect()
 
     def write(self):
         return _Tx(self)
+
+    def lease(self, name: str, seconds: float = 30) -> bool:
+        """后台任务的租约：多个控制面实例里同一时间只有一个在做。拿着租约的实例挂掉，到期后别的实例接手。"""
+        now, t = time.time(), leases
+        with self.write() as c:
+            row = c.execute(select(t).where(t.c.name == name)).first()
+            if row and row.node != self.node and row.until > now:
+                return False
+            v = {"node": self.node, "until": now + seconds}
+            if c.execute(t.update().where(t.c.name == name).values(**v)).rowcount == 0:
+                c.execute(insert(t).values(name=name, **v))
+            return True
+
+    def release(self):
+        """正常停机时交出租约，别的实例不用等到期。"""
+        with self.write() as c:
+            c.execute(delete(leases).where(leases.c.node == self.node))
+
+    def ping(self):
+        with self.engine.connect() as c:
+            c.execute(text("select 1"))
 
     def get_kv(self, c: Connection, k: str, default: str = "") -> str:
         v = c.execute(select(kv.c.v).where(kv.c.k == k)).scalar()
@@ -241,19 +336,37 @@ class Store:
         return rev
 
     def append_event(self, c: Connection, e: dict) -> bool:
-        """写入审计链：每条记录的哈希包含上一条的哈希，中间改一条或删一条都能校验出来。"""
-        if c.execute(select(events.c.seq).where(events.c.id == e["id"])).first():
-            return False
-        last = c.execute(select(events.c.hash).order_by(events.c.seq.desc()).limit(1)).scalar() or ""
-        payload = json.dumps(e, ensure_ascii=False, sort_keys=True)
-        c.execute(insert(events).values(
-            **{k: e.get(k) for k in INDEXED}, payload=payload, prev_hash=last, hash=keyed_hash(self.hash_key, last + payload)))
+        return bool(self.append_events(c, [e]))
+
+    def append_events(self, c: Connection, batch: list[dict]) -> list[dict]:
+        """写入审计链：每条记录的哈希包含上一条的哈希，中间改一条或删一条都能校验出来。返回真正写进去的，重复上报的不算。"""
+        known = set(c.execute(select(events.c.id).where(events.c.id.in_([e["id"] for e in batch]))).scalars())
+        fresh = []
+        for e in batch:
+            if e["id"] not in known:
+                known.add(e["id"])
+                fresh.append(e)
+        if not fresh:
+            return []
+        last = c.execute(select(events.c.hash).order_by(events.c.seq.desc()).limit(1)).scalar() or self.get_kv(c, "chain_anchor")
+        rows = []
+        for e in fresh:
+            for k in INDEXED:
+                # 拆出来建索引的列不能太长，也不能有 NUL；先改原始记录，两边保持一致
+                if isinstance(e.get(k), str) and (len(e[k]) > 300 or "\0" in e[k]):
+                    e[k] = e[k].replace("\0", "")[:300]
+            payload = json.dumps(e, ensure_ascii=False, sort_keys=True)
+            h = keyed_hash(self.hash_key, last + payload)
+            rows.append({**{k: e.get(k) for k in INDEXED}, "payload": payload, "prev_hash": last, "hash": h})
+            last = h
+        insert_many(c, events, rows)
         # 记住链尾，删掉最后几条也能发现
-        self.set_kv(c, "chain_count", str(int(self.get_kv(c, "chain_count", "0")) + 1))
-        return True
+        self.set_kv(c, "chain_count", str(int(self.get_kv(c, "chain_count", "0")) + len(rows)))
+        return fresh
 
     def verify_chain(self, c: Connection) -> dict:
-        prev, n = "", 0
+        # 旧记录归档之后，从归档时记下的哈希接着算
+        prev, n = self.get_kv(c, "chain_anchor"), 0
         for row in c.execute(select(events).order_by(events.c.seq)):
             # 查询和导出筛选用的是拆出来的列，也要和原始记录对得上，否则改了列就能把记录藏起来
             if row.prev_hash != prev or keyed_hash(self.hash_key, prev + row.payload) != row.hash or any(json.loads(row.payload).get(k) != row._mapping[k] for k in INDEXED):
@@ -272,7 +385,15 @@ class _Tx:
         self.store.lock.acquire()
         try:
             self.ctx = self.store.engine.begin()
-            return self.ctx.__enter__()
+            c = self.ctx.__enter__()
+            if self.store.pg:
+                try:
+                    c.execute(text("set local lock_timeout = '15s'"))
+                    c.execute(text("select pg_advisory_xact_lock(:k)"), {"k": self.store.lock_key})
+                except BaseException:
+                    self.ctx.__exit__(*sys.exc_info())
+                    raise
+            return c
         except BaseException:
             self.store.lock.release()
             raise
@@ -282,6 +403,40 @@ class _Tx:
             return self.ctx.__exit__(*a)
         finally:
             self.store.lock.release()
+
+
+def _pg_rows(c: Connection, t: Table, rows: list[dict], tail: str = ""):
+    """PostgreSQL 批量写入：整批作为一个 JSON 参数传过去，由数据库展开。一条语句写几百行时，比逐个绑定参数快几倍。"""
+    schema = (c.get_execution_options().get("schema_translate_map") or {}).get(None)
+    q = c.dialect.identifier_preparer.quote
+    cols = [x for x in t.columns if x.name in rows[0]]
+    kinds = ((Str, 'text'), (Text, "text"), (Float, "float8"), (Boolean, "boolean"), (BigInteger, "bigint"), (Integer, "bigint"), (JSON, "json"))
+    names = ", ".join(q(x.name) for x in cols)
+    shape = ", ".join(f"{q(x.name)} {next(k for kind, k in kinds if isinstance(x.type, kind))}" for x in cols)
+    clean = [{k: v.replace("\0", "") if isinstance(v, str) else v for k, v in r.items()} for r in rows]
+    c.execute(text(f"insert into {q(schema) + '.' if schema else ''}{q(t.name)} ({names}) select {names} from json_to_recordset(cast(:rows as json)) as x({shape}){tail}"), {"rows": json.dumps(clean, ensure_ascii=False)})
+
+
+def insert_many(c: Connection, table: Table, rows: list[dict], size: int = 200):
+    """一条语句写多行。逐行写的话，每行都要和数据库往返一次。每行的字段要相同。"""
+    for i in range(0, len(rows), size):
+        if c.dialect.name == "postgresql":
+            _pg_rows(c, table, rows[i:i + size])
+        else:
+            c.execute(insert(table).values(rows[i:i + size]))
+
+
+def add_many(c: Connection, table: Table, keys: tuple[str, ...], rows: list[dict], add: str = "calls", latest: tuple[str, ...] = ("last_ts",), clear: tuple[str, ...] = ()):
+    """批量计数：有就累加，没有就新建。同一批里键不能重复。"""
+    latest = tuple(k for k in latest if k in table.c)
+    for i in range(0, len(rows), 200):
+        if c.dialect.name == "postgresql":
+            sets = [f'"{add}" = "{table.name}"."{add}" + excluded."{add}"', *(f'"{k}" = excluded."{k}"' for k in latest), *(f'"{k}" = null' for k in clear)]
+            _pg_rows(c, table, rows[i:i + 200], f" on conflict ({', '.join(keys)}) do update set {', '.join(sets)}")
+        else:
+            from sqlalchemy.dialects import sqlite
+            q = sqlite.insert(table).values(rows[i:i + 200])
+            c.execute(q.on_conflict_do_update(index_elements=list(keys), set_={add: table.c[add] + q.excluded[add], **{k: q.excluded[k] for k in latest}, **{k: None for k in clear}}))
 
 
 def put_doc(c: Connection, table: Table, doc_id: str, doc: dict):

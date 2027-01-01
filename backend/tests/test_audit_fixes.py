@@ -26,6 +26,7 @@ from aigs.policy.evaluate import evaluate_grants, holds, sql_readonly
 from aigs.policy.fingerprint import FP_VERSION, fingerprint, same_tool
 from aigs.policy.models import Condition, Rule
 from aigs.settings import Settings
+from tests.pg import new_db
 from tests.test_approval import change, submit
 from tests.test_control import RULE, call
 from tests.test_gateways import CALL, echo, fake, publish, raw, rule  # noqa: F401
@@ -48,12 +49,12 @@ def test_long_text_is_checked_not_skipped():
     assert found("字" * (MAX_TOTAL_CHARS + 1)) == {"too_large"}
 
 
-@pytest.mark.parametrize("text", ["a" * 200_000, "ab " * 60_000, "![" * 50_000, "<!--" * 30_000, "1 " * 80_000, "-----BEGIN PRIVATE KEY-----" * 3_000, "a." * 80_000, "A" * 90_000 + "\n" + "B" * 90_000, "а" * 150_000])
+@pytest.mark.parametrize("text", ["a" * 200_000, "ab " * 60_000, "![" * 50_000, "<!--" * 30_000, "1 " * 80_000, "-----BEGIN PRIVATE KEY-----" * 3_000, "a." * 80_000, "A" * 90_000 + "\n" + "B" * 90_000, "а" * 150_000, "<!--a" * 30_000, "AI请" * 50_000, "送信" * 60_000])
 def test_no_input_can_stall_the_engine(text):
     """超时会按故障策略放行，所以能拖慢检测的输入等于能绕过检测。"""
     t = time.perf_counter()
     found(text, ("sensitive", "injection", "indirect", "tool"))
-    assert time.perf_counter() - t < 2
+    assert time.perf_counter() - t < 1
 
 
 @pytest.mark.parametrize("text", [
@@ -404,7 +405,7 @@ def test_feishu_checks_signature_before_decrypting(monkeypatch):
 
 @pytest.fixture
 def store(tmp_path):
-    return db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
+    return db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
 
 
 def alert(c, **kw):

@@ -10,6 +10,7 @@ from sqlalchemy import text as sql
 from aigs.control import db, service
 from aigs.control.siem import Forwarder, to_cef
 from aigs.settings import Settings
+from tests.pg import new_db, table
 
 
 def call(st, user, method, path, **kw):
@@ -41,7 +42,7 @@ def test_change_needs_second_person(demo):
 
 
 def test_author_with_both_roles_cannot_self_approve(tmp_path):
-    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
+    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
     me = {"id": "x", "name": "x", "roles": ["secadmin", "approver"]}
     from aigs.policy.models import Rule
     other = {"id": "y", "name": "y", "roles": ["secadmin"]}
@@ -120,7 +121,7 @@ def test_csv_formula_injection(demo):
 
 
 def make_store(tmp_path):
-    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
+    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
     service.ingest(store, [{"id": f"e{i}", "ts": "2027-01-01T00:00:00+00:00", "event_type": "checkpoint", "checkpoint": "C1", "decision": "allow", "effect": "passed", "trace_id": "t", "detail": f"a|b={i}"} for i in range(5)])
     return store
 
@@ -131,7 +132,7 @@ def test_audit_chain_detects_tampering(tmp_path, attack):
     with store.read() as c:
         assert store.verify_chain(c) == {"ok": True, "checked": 5, "broken_at": None}
     with store.engine.begin() as c:
-        c.execute(sql(attack))
+        c.execute(sql(attack.replace(" events ", f" {table(store, 'events')} ")))
     with store.read() as c:
         assert not store.verify_chain(c)["ok"]
 
