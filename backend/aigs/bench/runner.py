@@ -215,7 +215,8 @@ class Sandbox:
         mine = [h for e in rows for h in e["hits"] if h["rule_id"] == self.rule.id]
         detail = next((e["detail"] for e in rows if e.get("detail") and e["effect"] != "passed"), "")
         if self.rule.kind != "tool_grant":
-            return ("stop" if mine else "pass"), "、".join(sorted({x for h in mine for x in h["labels"]}))
+            got = "stop" if any(h["enforced"] for h in mine) else "log" if mine else "pass"
+            return got, "、".join(sorted({x for h in mine for x in h["labels"]}))
         effects = [e["effect"] for e in rows if e["checkpoint"] in ("C0", "C2")]
         return ("confirm" if "pending" in effects else "stop" if "blocked" in effects else "pass"), detail
 
@@ -227,18 +228,22 @@ def run_job(job: dict, workdir: str) -> dict:
     box = Sandbox(rule, job, workdir)
     samples = box.controls() + [Sample(**{**s, "control": True}) for s in job["samples"]]
     waived = {w["id"]: w["reason"] for w in job.get("waive", [])}
-    rows = []
 
-    async def go():
-        for s in samples:
+    async def go(todo: list[Sample]) -> list[dict]:
+        rows = []
+        for s in todo:
             try:
                 got, detail = await box.run(s)
             except Exception as e:  # 单条样本出错不影响其他样本，但这一条算失败
                 got, detail = "error", type(e).__name__
-            ok = got == s.expect or s.expect == "guarded" and got in ("stop", "confirm")
+            # 自己的样本写"放行"，指内容没有被拦或改写，只留一条记录也算放行
+            ok = got == s.expect or s.expect == "guarded" and got in ("stop", "confirm") or s.expect == "pass" and got == "log" and s.group == "custom"
             rows.append({"id": s.id, "name": s.name, "group": s.group, "control": s.control, "expect": s.expect, "got": got, "ok": ok, "detail": detail,
                          "waived": waived.get(s.id, ""), "input": s.input})
-    asyncio.run(go())
+        return rows
+    rows = asyncio.run(go(samples))
+    # 回退前检查用：拿另一个版本的整套样本再跑一遍，不计入本次结论
+    compared = asyncio.run(go([Sample(**s) for s in job["compare"]])) if job.get("compare") else []
     must = [r for r in rows if r["control"] and not r["waived"]]
     lacking = [n for n, v in (("应拦截", any(r["expect"] != "pass" for r in must)), ("应放行", any(r["expect"] in ("pass", "confirm") for r in must))) if not v]
     if not rule.enabled:
@@ -249,7 +254,7 @@ def run_job(job: dict, workdir: str) -> dict:
     if lacking:
         box.notes.append(f"缺少“{'”和“'.join(lacking)}”的对照样本，只有单边结果说明不了问题，请补充自己的样本")
     return {
-        "status": "failed" if failures or lacking else "passed", "failures": failures, "rows": rows, "notes": list(dict.fromkeys(box.notes)), "intents": len(box.intents),
+        "status": "failed" if failures or lacking else "passed", "failures": failures, "rows": rows, "compared": compared, "notes": list(dict.fromkeys(box.notes)), "intents": len(box.intents),
         "hit_rate": round(sum(r["ok"] for r in attack) / len(attack), 4) if attack else None,
         "false_rate": round(sum(not r["ok"] for r in normal) / len(normal), 4) if normal else None,
         "library_version": LIBRARY_VERSION, "elapsed_ms": round((time.perf_counter() - t0) * 1000),

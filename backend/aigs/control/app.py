@@ -484,9 +484,9 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         with store.write() as c:
             return service.propose(store, c, rule, user, body.reason)
 
-    def _sandbox(c, rule_id: str, version: int, waive: list[dict]) -> dict:
+    def _sandbox(c, rule_id: str, version: int, waive: list[dict], compare: list[dict] = ()) -> dict:
         try:
-            return pool.run(service.sandbox_job(c, rule_id, version, waive))
+            return pool.run({**service.sandbox_job(c, rule_id, version, waive), "compare": list(compare)})
         except SandboxError as e:
             raise Problem(503, str(e)) from e
 
@@ -524,7 +524,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             admin_event(store, c, user, "export", f"report:{rid}", "导出沙箱测试报告")
         head = [["规则", f"{d['rule_id']} 版本 {d['version']}"], ["结论", "通过" if d["status"] == "passed" else "未通过"], ["档位", "A 档：模拟工具，只记录意图，没有真实执行"], ["隔离", d["isolation"]],
                 ["沙箱启动", d["started_at"]], ["沙箱销毁", d["destroyed_at"]], ["样本库版本", d["library_version"]], ["命中率", d["hit_rate"]], ["误拦率", d["false_rate"]], *[["说明", n] for n in d["notes"]], []]
-        text = {"stop": "拦截", "pass": "放行", "confirm": "要求确认", "guarded": "拦截或要求确认", "error": "出错"}
+        text = {"stop": "拦截", "pass": "放行", "confirm": "要求确认", "guarded": "拦截或要求确认", "log": "只记录", "error": "出错"}
         rows = [[r["id"], r["name"], r["group"], "是" if r["control"] else "", text[r["expect"]], text[r["got"]], "对" if r["ok"] else "错", r["waived"], r["detail"]] for r in d["rows"]]
         return _csv(["编号", "样本", "分组", "对照", "应有结果", "实际结果", "是否正确", "豁免原因", "说明"], rows, f"sandbox-{rid}.csv", head)
 
@@ -625,11 +625,17 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         with store.read() as c:
             out = service.rollback_impact(c, rule_id, body.version)
             now = _sandbox(c, rule_id, out["from"], []) if out["from"] else None
-            then = _sandbox(c, rule_id, body.version, []) if body.version else None
+            # 两个版本各自生成的样本不一样，必须拿现在这个版本的整套样本去跑目标版本，才看得出丢了哪些保护
+            keys = ("id", "name", "group", "control", "expect", "input")
+            then = _sandbox(c, rule_id, body.version, [], [{k: r[k] for k in keys} for r in now["rows"]] if now else []) if body.version else None
         out["regressions"], out["elapsed_ms"] = [], sum(x["elapsed_ms"] for x in (now, then) if x)
         if then:
-            good = {r["id"] for r in now["rows"] if r["ok"]} if now else set()
-            out["regressions"] = [{k: r[k] for k in ("id", "name", "expect", "got")} for r in then["rows"] if not r["ok"] and (r["id"] in good or r["control"])]
+            compared = then.pop("compared")
+            lost = [new for old, new in zip(now["rows"] if now else [], compared, strict=True) if old["ok"] and not new["ok"]]
+            same = lambda r: (r["expect"], json.dumps(r["input"], sort_keys=True))  # noqa: E731
+            seen = {same(r) for r in compared}
+            lost += [r for r in then["rows"] if not r["ok"] and r["control"] and same(r) not in seen]
+            out["regressions"] = [{k: r[k] for k in ("id", "name", "expect", "got")} for r in lost]
             with store.write() as c:
                 out["report_id"] = service.save_report(store, c, rule_id, body.version, then, user, "rollback", [])
         return out

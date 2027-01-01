@@ -1,7 +1,7 @@
 import { Alert, Button, Card, Checkbox, DatePicker, Empty, Form, Input, InputNumber, InputTag, Link, List, Modal, Select, Skeleton, Space, Spin, Table, Tabs, Timeline, Typography } from '@arco-design/web-react'
 import { IconDelete, IconPlus } from '@arco-design/web-react/icon'
 import { type ReactNode, useEffect, useState } from 'react'
-import { Bench, percent } from './Bench'
+import { Bench, OUT, percent } from './Bench'
 import { type User, api, can, useData } from '../api'
 import { ACTION, CHECKPOINTS, DEST, Facts, Failed, MODE, Mode, Panel, Reason, SEVERITY, Search, type SearchField, Time, Title, match, openRow, options, pages, useAsk, useToast } from '../ui'
 
@@ -103,7 +103,7 @@ function Rollback({ id, version, onClose, onDone }: { id: string; version: numbe
   return <Modal visible title={`回退到版本 ${version}`} okText="回退" okButtonProps={{ status: 'danger', disabled: !check && !error }} confirmLoading={busy} onOk={go} onCancel={onClose}><div className="stack">
     {!check && !error && <Spin tip="正在检查连带影响，并用这条规则的样本重跑两个版本" style={{ display: 'block' }} />}
     {check && <><Alert type={check.impact.length ? 'warning' : 'success'} title="连带影响" content={check.impact.length ? check.impact.map((x: string) => <p key={x}>{x}</p>) : '没有发现牵连其他规则或工具。'} />
-      <Alert type={check.regressions.length ? 'error' : 'success'} title="样本重跑" content={check.regressions.length ? <>回退可能带回 {check.regressions.length} 个问题：{check.regressions.map((r: any) => <p key={r.id}>{r.name}</p>)}</> : `没有带回旧问题，用时 ${check.elapsed_ms} 毫秒。`} /></>}
+      <Alert type={check.regressions.length ? 'error' : 'success'} title="样本重跑" content={check.regressions.length ? <>有 {check.regressions.length} 条样本回退后结果会变差：{check.regressions.map((r: any) => <p key={r.id}>{r.name}（应{OUT[r.expect]}，回退后{OUT[r.got]}）</p>)}</> : `用现在这个版本的样本逐条对比，没有变差，用时 ${check.elapsed_ms} 毫秒。`} /></>}
     <p className="muted">只影响之后的请求，已拦截或已放行的请求撤不回来。不需要审批，操作会留痕。</p><Form form={form} layout="vertical"><Reason /></Form><Failed error={error} /></div></Modal>
 }
 

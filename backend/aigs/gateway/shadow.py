@@ -23,6 +23,11 @@ class Shadow:
     def rules(self, kind: str, checkpoint: str = "") -> list[Rule]:
         return [r for r in self.rt.policy.shadow if r.kind == kind and (not checkpoint or r.checkpoint == checkpoint)]
 
+    def covers(self, r: Rule, ctx: Ctx, checkpoint: str = "", roles: bool = True) -> bool:
+        """新版本或它的生效版本管得到这个请求。只看新版本的范围，会漏掉"缩小范围后不再拦"的请求。"""
+        live = next((x for x in self.rt.policy.rules if x.id == r.id), None)
+        return any(x and (not checkpoint or x.checkpoint == checkpoint) and scope_matches(x.scope, ctx, roles) for x in (r, live))
+
     def note(self, rule: Rule, ctx: Ctx, trace: str, hit: bool, would: str, live: str, detail: str = "", skipped: bool = False):
         """would 和 live 取 stop、confirm、pass。"""
         key = (rule.id, rule.version, now_iso()[:10], ctx.app)
@@ -43,8 +48,8 @@ class Shadow:
 
     def content(self, checkpoint: str, ctx: Ctx, trace: str, texts: list[str], items: list[dict], live_hits: list[dict]):
         t0 = time.perf_counter()
-        for r in self.rules("content", checkpoint):
-            if not scope_matches(r.scope, ctx):
+        for r in self.rules("content"):
+            if not self.covers(r, ctx, checkpoint):
                 continue
             if time.perf_counter() - t0 > BUDGET_S:
                 self.note(r, ctx, trace, False, "pass", "pass", skipped=True)
@@ -57,12 +62,13 @@ class Shadow:
         same = any(h["enforced"] and h["rule_id"] == r.id for h in live_hits)
         other = any(h["enforced"] and h["rule_id"] != r.id for h in live_hits)
         live = "stop" if same or (would == "stop" and other) else "pass"
-        self.note(r, ctx, trace, bool(hits), would, live, "、".join(sorted({x for h in hits for x in h["labels"] or ["命中关键词"]})))
+        detail = "、".join(sorted({x for h in hits for x in h["labels"] or ["命中关键词"]})) or ("新版本不再拦这个请求" if same else "")
+        self.note(r, ctx, trace, bool(hits), would, live, detail)
 
     def grants(self, ctx: Ctx, trace: str, args: dict, live: str):
         t0 = time.perf_counter()
         for r in self.rules("tool_grant"):
-            if not scope_matches(r.scope, ctx, roles=False):
+            if not self.covers(r, ctx, roles=False):
                 continue
             if time.perf_counter() - t0 > BUDGET_S:
                 self.note(r, ctx, trace, False, "pass", "pass", skipped=True)

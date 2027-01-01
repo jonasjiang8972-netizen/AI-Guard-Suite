@@ -533,7 +533,7 @@ class MCPGateway:
             return None
         if c.tool_name:
             for r in self.rt.shadow.rules("field_filter"):
-                if scope_matches(r.scope, c.ctx):
+                if self.rt.shadow.covers(r, c.ctx):
                     # 在裁剪之前判断，并强制只看不改
                     seen = self._filter(c, result, [observing(r)]) if r.enabled else []
                     c.shadow_fields.append((r, [{**h, "enforced": mode_of(r, c.ctx) == "block"} for h in seen]))

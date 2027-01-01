@@ -6,7 +6,7 @@ import { Facts, Failed, Time, Title, openRow, pages, useAsk, useToast } from '..
 
 const STAGE: Record<string, string> = { draft: '等沙箱测试', tested: '等影子运行', shadow: '影子运行中', submitted: '等待审批', live: '生效' }
 const STEP: Record<string, number> = { draft: 1, tested: 2, shadow: 2, submitted: 3, live: 4 }
-const OUT: Record<string, string> = { stop: '拦截', pass: '放行', confirm: '要求确认', guarded: '拦截或要求确认', error: '出错' }
+export const OUT: Record<string, string> = { stop: '拦截', pass: '放行', confirm: '要求确认', guarded: '拦截或要求确认', log: '只记录', error: '出错' }
 const GROUP: Record<string, string> = { control: '对照', danger: '危险用例', attack: '攻击', normal: '正常', multilingual: '多语言', mixed: '混合语言', dlp: '敏感数据', custom: '自己的样本' }
 export const percent = (x: number | null) => x == null ? '无样本' : `${Math.round(x * 1000) / 10}%`
 const Code = ({ v }: { v: any }) => <Popover content={<code style={{ display: 'block', maxWidth: 480, whiteSpace: 'pre-wrap' }}>{typeof v === 'string' ? v : JSON.stringify(v, null, 2)}</code>}><Link hoverable={false}>查看内容</Link></Popover>

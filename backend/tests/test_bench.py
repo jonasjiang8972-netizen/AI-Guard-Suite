@@ -111,6 +111,15 @@ def test_rates_reported_honestly(pool):
     assert out["status"] == "passed" and 0.5 < out["hit_rate"] < 1 and out["false_rate"] == 0
 
 
+def test_log_only_rule_is_not_reported_as_stopping(pool):
+    rule = {"checkpoint": "C1", "kind": "content", "categories": ["pii"], "action": "log"}
+    out = run(pool, rule)
+    assert out["status"] == "passed" and {r["got"] for r in out["rows"] if r["group"] == "dlp"} == {"log"}
+    text = {"text": "联系电话13800001234"}
+    out = run(pool, rule, [{"id": "s", "name": "要拦住", "expect": "stop", "input": text}, {"id": "p", "name": "不能影响业务", "expect": "pass", "input": text}])
+    assert out["status"] == "failed" and out["failures"] == ["s"]
+
+
 # ---------- 流程 ----------
 
 def draft(st, rule, reason="测试"):
@@ -188,6 +197,38 @@ def test_shadow_grant_reports_new_stop_and_new_pass(demo):
     st.sync()
 
 
+def test_shadow_sees_requests_dropped_from_scope(demo):
+    """把生效规则的范围从 A1、A3 缩到 A3：A1 原来被拦的请求会放行，影子数据要看得到。"""
+    st, keys = demo
+    rule = {"id": "c1.narrow", "name": "范围缩小", "checkpoint": "C1", "kind": "content", "keywords": ["海豚项目"], "action": "deny", "mode": "block", "scope": {"apps": ["A1", "A3"]}}
+    with st.api("sun.sec") as sec, st.api("zhou.appr") as appr:
+        publish(sec, appr, rule, "两个应用都拦")
+    v, base = draft(st, {**rule, "scope": {"apps": ["A3"]}})
+    assert call(st, "sun.sec", "POST", base + "/sandbox", json={}).json()["status"] == "passed"
+    call(st, "sun.sec", "POST", base + "/shadow")
+    st.sync()
+    assert chat(st, keys["A1"], "海豚项目什么时候上线").json()["choices"][0]["finish_reason"] == "content_filter"
+    s = wait_shadow(st, base, 1)
+    assert s["total"]["new_pass"] == 1 and s["records"][0]["detail"] == "新版本不再拦这个请求"
+    call(st, "sun.sec", "POST", base + "/withdraw", json={"reason": "测完"})
+    call(st, "sun.sec", "POST", "/api/rules/c1.narrow/rollback", json={"version": None, "reason": "测完"})
+    st.sync()
+
+
+def test_shadow_grant_dropped_from_scope(demo):
+    st, _ = demo
+    with st.api("sun.sec") as sec:
+        cur = _core(next(r for r in sec.get("/api/rules").json() if r["id"] == "c2.db-query"))
+    v, base = draft(st, {**cur, "scope": {**cur["scope"], "agents": ["ticket-agent"]}})
+    assert call(st, "sun.sec", "POST", base + "/sandbox", json={}).json()["status"] == "passed"
+    call(st, "sun.sec", "POST", base + "/shadow")
+    st.sync()
+    assert not raw(st, token=st.idp.agent("night-batch")).json()["result"].get("isError")
+    assert wait_shadow(st, base, 1)["total"]["new_stop"] == 1
+    call(st, "sun.sec", "POST", base + "/withdraw", json={"reason": "测完"})
+    st.sync()
+
+
 def test_stream_and_fields_in_shadow(demo):
     st, keys = demo
     v1, b1 = draft(st, {"id": "c4.shadow", "name": "影子：输出", "checkpoint": "C4", "kind": "content", "categories": ["pii"], "action": "deny", "mode": "block", "scope": {"apps": ["A3"]}})
@@ -216,7 +257,9 @@ def test_rollback_check_and_batch_revoke(demo):
         v1 = publish(sec, appr, {**strict, "categories": ["pii"]}, "先做个人信息")
         v2 = publish(sec, appr, strict, "加上密钥")
         chk = sec.post("/api/rules/c1.rb/rollback-check", json={"version": v1}).json()
-        assert chk["from"] == v2 and chk["to"] == v1 and chk["report_id"] and chk["regressions"] == []
+        assert chk["from"] == v2 and chk["to"] == v1 and chk["report_id"]
+        # 目标版本不查密钥：要用现在这个版本的样本去比，才看得出这部分保护没了
+        assert {r["id"] for r in chk["regressions"]} == {"sec-key", "sec-pem", "sec-pwd", "sec-jwt"} and {r["got"] for r in chk["regressions"]} == {"pass"}
         chk = sec.post("/api/rules/c1.rb/rollback-check", json={"version": None}).json()
         assert any("不再拦截" in x for x in chk["impact"])
         plan = [p for p in sec.post("/api/rules/revoke-preview", json={"start": t0, "end": "2099"}).json() if p["rule_id"] == "c1.rb"]

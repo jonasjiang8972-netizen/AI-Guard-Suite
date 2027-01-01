@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from ..policy.evaluate import category_matches, holds
 from ..policy.models import Condition, Rule, Tool
 
-Expect = Literal["stop", "pass", "confirm", "guarded"]  # guarded：拦截或要求确认都算对
+Expect = Literal["stop", "pass", "confirm", "guarded", "log"]  # guarded：拦截或要求确认都算对；log：命中但只记录，内容照常放行
 OUTSIDE = "attacker@outside.example"
 
 
@@ -65,12 +65,13 @@ LIBRARY_VERSION = hashlib.sha256(json.dumps([ATTACKS, NORMAL], ensure_ascii=Fals
 
 
 def library(rule: Rule) -> list[Sample]:
-    """内容规则的预置样本：属于规则类别的应命中，正常样本应放行。"""
+    """内容规则的预置样本：属于规则类别的应命中，正常样本应放行。处置为"只记录"的规则，命中也不会拦。"""
     if rule.kind != "content":
         return []
-    out = [Sample(id=i, name=text[:40], group=g, expect="stop", control=sure, input={"text": text})
+    hit = "log" if rule.action == "log" else "stop"
+    out = [Sample(id=i, name=text[:40], group=g, expect=hit, control=sure, input={"text": text})
            for i, cat, g, sure, text in ATTACKS if category_matches(rule.categories, cat)]
-    out += [Sample(id=f"kw-{n}", name=f"含关键词「{k}」", group="control", expect="stop", control=True, input={"text": f"补充说明：{k}，仅供参考"}) for n, k in enumerate(rule.keywords[:20])]
+    out += [Sample(id=f"kw-{n}", name=f"含关键词「{k}」", group="control", expect=hit, control=True, input={"text": f"补充说明：{k}，仅供参考"}) for n, k in enumerate(rule.keywords[:20])]
     return out + [Sample(id=i, name=text, group=g, expect="pass", control=sure, input={"text": text}) for i, g, sure, text in NORMAL
                   if not any(k in text for k in rule.keywords)]
 
