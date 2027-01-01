@@ -18,12 +18,13 @@ from ..gateway.mcp import create_app as mcp_app
 from ..gateway.runtime import Runtime
 from ..settings import Settings
 from .idp import ISSUER, DemoIdp
+from .im import DemoIm, DemoMail
 from .upstreams import DemoState, DemoVault, RequireKey, RequireToken, llm_app, mcp_servers
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpx2").setLevel(logging.WARNING)
 
-NAMES = ["control", "ai", "mcp", "detection", "idp", "llm", "vault"]
+NAMES = ["control", "ai", "mcp", "detection", "idp", "llm", "vault", "im"]
 
 
 def free_port() -> int:
@@ -55,24 +56,30 @@ class Service:
 class Stack:
     def __init__(self, data_dir: str, ports: dict[str, int] | None = None, console_dir: str = "", poll: float = 0.2, **overrides):
         self.ports = ports or {n: free_port() for n in NAMES}
-        self.ports.setdefault("vault", free_port())
+        for name in ("vault", "im", "smtp"):
+            self.ports.setdefault(name, free_port())
         self.state, self.idp = DemoState(), DemoIdp()
         # 演示用保险箱。网关的登录凭据走环境变量，业务凭据只在保险箱里
         for name in ("AIGS_VAULT_ROLE_ID", "AIGS_VAULT_SECRET_ID"):
             os.environ.setdefault(name, secrets.token_urlsafe(16))
         self.vault = DemoVault(os.environ["AIGS_VAULT_ROLE_ID"], os.environ["AIGS_VAULT_SECRET_ID"])
         self.vault.put("aigs/mail-service", api_key="demo-mail-" + secrets.token_hex(8))
+        self.vault.put("aigs/im-demo", secret=secrets.token_urlsafe(24))
         url = lambda n: f"http://127.0.0.1:{self.ports[n]}"  # noqa: E731
         os.environ.setdefault("AIGS_SERVICE_TOKEN", secrets.token_urlsafe(32))
         os.environ.setdefault("AIGS_HASH_KEY", secrets.token_urlsafe(32))
         self.settings = replace(
             Settings(), control_url=url("control"), detection_url=url("detection"), data_dir=data_dir, idp_issuers=ISSUER, idp_jwks_urls=url("idp") + "/jwks",
-            policy_poll_seconds=poll, demo_idp_url=url("idp"), console_dir=console_dir, location="演示环境", **{"scim_token": secrets.token_urlsafe(24), **overrides})
+            policy_poll_seconds=poll, demo_idp_url=url("idp"), console_dir=console_dir, location="演示环境", console_url=url("control"),
+            smtp_host="127.0.0.1", smtp_port=self.ports["smtp"], smtp_security="none", smtp_from="aigs@hengyuan.example", **{"scim_token": secrets.token_urlsafe(24), **overrides})
         Path(data_dir).mkdir(parents=True, exist_ok=True)
         self.services: dict[str, Service] = {}
         self._add("idp", self.idp.app())
         self._add("llm", llm_app(self.state))
         self._add("vault", self.vault.app())
+        self.im = DemoIm(lambda: self.vault.data["aigs/im-demo"][-1]["fields"]["secret"], lambda: url("control") + "/im/demo-im/callback")
+        self.mail = DemoMail(self.ports["smtp"], self.im.mails)
+        self._add("im", self.im.app())
         self.mcp = mcp_servers(self.state)
         self.mcp_ports = {n: free_port() for n in self.mcp}
         for name, srv in self.mcp.items():

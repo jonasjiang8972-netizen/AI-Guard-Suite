@@ -104,20 +104,20 @@
 - **邮件：** 用客户的 SMTP 中继发抄送邮件，邮件只含脱敏后的内容和控制台链接。
 - **降级演练：** 上线前断开 IM 连接一次，确认流程审批自动转为邮件加控制台待办，并产生告警。
 
-**各家 IM 能力核实情况（2026-12-31）：** 一期支持钉钉、企业微信、飞书、Teams；Slack 和 LINE WORKS 不在一期，归为“通用接口可接”，下表一并列出供参考。
+**各家 IM 能力核实情况（2027-01-01 更新）：** 一期支持钉钉、企业微信、飞书、Teams；Slack 和 LINE WORKS 不在一期，归为“通用接口可接”，下表一并列出供参考。
 
 | IM | 交互卡片 | 回调验签 | 核实程度 |
 | --- | --- | --- | --- |
 | Slack | Block Kit 按钮 | 有：X-Slack-Signature，HMAC-SHA256 | 已读官方文档 |
 | Teams | Adaptive Card（Action.Execute） | 有：Bot Connector 的 JWT，RS256，按公开密钥校验 | 已读官方文档 |
-| 飞书 | 消息卡片回传交互 | 事件回调有 X-Lark-Signature（SHA-256，配合 Encrypt Key）；卡片回调是否同样签名未读到 | 官方文档部分核实 |
-| 企业微信 | 模板卡片按钮事件 | 官方文档提到“回调和回复的加解密方案”，具体签名方式未读到 | 官方文档部分核实 |
-| 钉钉 | 互动卡片 | 只找到第三方文章，未读到官方文档 | 未核实 |
+| 飞书 | 消息卡片回传交互（card.action.trigger） | 有：X-Lark-Signature = SHA-256(时间戳 + nonce + Encrypt Key + 请求体)，另核对 Verification Token；内容可用 AES-256-CBC 加密 | 已读官方 SDK（lark-oapi 1.12.0） |
+| 企业微信 | 模板卡片按钮事件 | 有：msg_signature = SHA-1(Token、时间戳、nonce、密文排序后拼接)；内容用 AES-256-CBC 加密，核对企业 ID | 已读开源 SDK（wechatpy 1.8.18，非官方） |
+| 钉钉 | 互动卡片（回传请求） | 有：x-ddpaas-signature = HMAC-SHA256(apiSecret, 时间戳)，只覆盖时间戳，不覆盖内容 | 官方文档的转载页和官方 SDK（dingtalk-stream 0.24.3） |
 | LINE WORKS | Bot 按钮（Postback 事件） | X-WORKS-Signature，HMAC-SHA256（来自第三方文章，可能是旧版 API）；官方页需要 JavaScript，未读到正文 | 未核实 |
 
-未核实的几家在定一期范围前要读官方文档或实测。来源：[Slack](https://docs.slack.dev/authentication/verifying-requests-from-slack)、[Teams](https://learn.microsoft.com/en-us/azure/bot-service/rest-api/bot-framework-rest-connector-authentication)、[飞书](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-/encrypt-key-encryption-configuration-case)、[企业微信](https://developer.work.weixin.qq.com/document/path/101031)、[LINE WORKS](https://developers.worksmobile.com/en/docs/bot-callback-postback)。
+上面的结论来自文档和 SDK，四家都还没有在真实租户里测过，上线前要各测一次。来源：[Slack](https://docs.slack.dev/authentication/verifying-requests-from-slack)、[Teams](https://learn.microsoft.com/en-us/azure/bot-service/rest-api/bot-framework-rest-connector-authentication)、[飞书](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-/encrypt-key-encryption-configuration-case)、[企业微信](https://developer.work.weixin.qq.com/document/path/101031)、[LINE WORKS](https://developers.worksmobile.com/en/docs/bot-callback-postback)。
 
-**2027-01-01 已定：** 钉钉互动卡片支持按钮回调，可以在卡片里直接审批；LINE WORKS 按钮回调列为后续；某个租户的回调用不了时，退回“点链接进控制台审批”。部署时先测一次卡片回调，不通就切到链接方式。
+**2027-01-01 已定：** 钉钉互动卡片支持按钮回调，可以在卡片里直接审批；LINE WORKS 按钮回调列为后续；某个租户的回调用不了时，退回“点链接进控制台审批”。部署时先测一次卡片回调，不通就切到链接方式。在控制台“设置 → 流程审批通道”里给自己发测试卡片就能测，各家要准备什么见[开发说明](./07-runtime-core.md)。
 
 ## 4. 升级
 

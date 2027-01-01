@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 from ..common import now_iso, sha256
 from ..policy.fingerprint import fingerprint
 from ..policy.models import Agent, App, Bundle, Connector, Revocation, Rule, Server, Tool
-from . import db, risk
+from . import db, notify, risk
 from .presets import BUILTIN, CONTENT
 
 CONFIRM_MINUTES = 5
@@ -174,7 +174,28 @@ def submit(store, c: Connection, rule_id: str, version: int, actor: dict, reason
         id=cid, rule_id=rule_id, version=version, status="pending", author=actor["id"], author_name=actor["name"], reason=reason, created_at=now_iso()))
     set_stage(c, rule_id, version, stage="submitted")
     admin_event(store, c, actor, "rule.submit", rule_id, f"提交审批，版本 {version}：{reason}", change_id=cid)
+    notify.start(store, c, cid, rule_id, _change_facts(c, v, actor, reason), {actor["id"], v.author})
     return cid
+
+
+def _change_facts(c: Connection, v, actor: dict, reason: str) -> list[list[str]]:
+    """审批卡片和邮件上的内容：发起人、对象、改了什么、理由、测试依据。"""
+    mode = {"observe": "观察", "alert": "告警", "block": "阻断"}
+    old, new = get_version(c, v.rule_id, v.previous), v.doc
+    change = f"新规则，{mode[new['mode']]}模式" if not old else f"{mode[old.doc['mode']]} → {mode[new['mode']]}" if old.doc["mode"] != new["mode"] else f"内容有修改，仍是{mode[new['mode']]}模式"
+    rep = c.execute(select(db.reports.c.doc).where(db.reports.c.id == v.report_id)).scalar() or {}
+    sh = shadow_stats(c, v.rule_id, v.version)["total"]
+    tested = f"样本 {len(rep.get('rows') or [])} 条" + (f"，误拦 {rep['false_rate']:.0%}" if rep.get("false_rate") is not None else "")
+    return [["发起人", actor["name"]], ["规则", f"{new['name']}（版本 {v.version}）"], ["变化", change], ["沙箱测试", tested],
+            ["影子运行", f"看过 {sh['evaluated']} 次，会拦 {sh['stop'] + sh['confirm']} 次"], ["理由", reason]]
+
+
+def timeout_change(store, c: Connection, change_id: str):
+    """全部审批人超时：按驳回处理，要改出新版本再提交。"""
+    ch = c.execute(select(db.changes).where(db.changes.c.id == change_id)).first()
+    c.execute(update(db.changes).where(db.changes.c.id == change_id).values(status="timeout", decided_name="系统", decided_at=now_iso(), comment="超时无人处理，按驳回处理"))
+    set_stage(c, ch.rule_id, ch.version, stage="rejected")
+    store.bump(c)
 
 
 def _passed(c: Connection, v):
@@ -183,7 +204,8 @@ def _passed(c: Connection, v):
         raise Problem(409, "这个版本没有通过沙箱测试，不能生效")
 
 
-def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, comment: str):
+def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, comment: str, **via):
+    """via：从 IM 来的决定，存档通道、IM 账号、审批单号和验签结果。"""
     ch = c.execute(select(db.changes).where(db.changes.c.id == change_id)).first()
     if not ch:
         raise Problem(404, "没有这张审批单")
@@ -203,7 +225,7 @@ def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, com
     else:
         set_stage(c, ch.rule_id, ch.version, stage="rejected")
         store.bump(c)
-    admin_event(store, c, actor, f"change.{status}", ch.rule_id, f"版本 {ch.version} {'通过' if approve else '驳回'}：{comment}", change_id=change_id)
+    admin_event(store, c, actor, f"change.{status}", ch.rule_id, f"版本 {ch.version} {'通过' if approve else '驳回'}：{comment}", change_id=change_id, **via)
 
 
 def to_observe(store, c: Connection, rule_id: str, actor: dict, reason: str) -> bool:
@@ -562,6 +584,13 @@ def redeem(store, c: Connection, cid: str, req: dict) -> bool:
 
 # ---------- 统计 ----------
 
+def _channels_down(c: Connection) -> list[str]:
+    """正在用的通道里，哪些推送不出去。没在用的不提示。"""
+    down = set(c.execute(select(db.channel_state.c.id).where(db.channel_state.c.status == "down")).scalars())
+    used = {d["channel"] for d in db.all_docs(c, db.notify_routes) if d["enabled"]}
+    return [d["name"] for d in db.all_docs(c, db.im_channels) if d["id"] in down & used] + (["邮件"] if "mail" in down else [])
+
+
 def overview(c: Connection) -> dict:
     e, since = db.events, (datetime.now(UTC) - timedelta(days=7)).isoformat()
     cp = e.c.event_type == "checkpoint"
@@ -575,6 +604,7 @@ def overview(c: Connection) -> dict:
         "latency_p95": round(lat[int(len(lat) * 0.95)], 1) if lat else None,
         "open_alerts": count(select(func.count()).select_from(db.alerts).where(db.alerts.c.status == "open")),
         "pending_changes": count(select(func.count()).select_from(db.changes).where(db.changes.c.status == "pending")),
+        "channels_down": _channels_down(c),
         "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")),
         "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) for t in s["tools"]),
         "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps)],

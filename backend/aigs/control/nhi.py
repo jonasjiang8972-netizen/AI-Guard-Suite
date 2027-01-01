@@ -15,7 +15,7 @@ from sqlalchemy.engine import Connection
 
 from ..common import keyed_hash, now_iso
 from ..credentials import CredentialError, parse_ref
-from . import db, risk
+from . import db, notify, risk
 from .service import SYSTEM, Problem, _confirm_event, admin_event
 
 KINDS = {"api_key": "API key", "pat": "个人访问令牌", "service_password": "服务账号密码", "refresh_token": "refresh token", "other": "其他"}
@@ -42,8 +42,8 @@ def identity_event(store, c: Connection, action: str, target: str, detail: str, 
         "user_id": actor["id"], "user_name": actor["name"], "decision": "allow", "effect": "passed", **kw})
 
 
-def notice(store, c: Connection, title: str, target: str, detail: str, level: str = "medium", e: dict | None = None):
-    """提醒负责人处理的事：进审计，并在事件里生成一条告警。通知到人要等通知通道（FR-35、FR-51）。"""
+def notice(store, c: Connection, title: str, target: str, detail: str, level: str = "medium", e: dict | None = None, owner: str = "", not_via: str = ""):
+    """提醒负责人处理的事：进审计，在事件里生成一条告警，并按通知设置发给负责人或默认收件人（FR-51）。"""
     e = e or {}
     identity_event(store, c, "notice", target, f"{title}：{detail}", trace_id=e.get("trace_id"), agent_id=e.get("agent_id"), app_id=e.get("app_id"))
     a, key = db.alerts, f"identity|{title}|{target}"[:400]
@@ -56,6 +56,8 @@ def notice(store, c: Connection, title: str, target: str, detail: str, level: st
         c.execute(insert(a).values(id=uuid.uuid4().hex[:12], key=key, status="open", severity=level, rule_id="", rule_name="", checkpoint=e.get("checkpoint") or "C0", title=title,
                                    app_id=e.get("app_id") or "", agent_id=e.get("agent_id") or target[:128], user_name=e.get("user_name") or "", server="", tool="", mode="", effect="passed",
                                    count=1, first_ts=common["last_ts"], trace_id=e.get("trace_id") or "", event_id="", covered_by="", signature=f"identity|{title}"[:100], **common))
+        # 同一件事没处理完之前只通知一次
+        notify.owner_notice(store, c, title, target, detail, owner, not_via)
 
 
 # ---------- 使用情况 ----------
@@ -287,6 +289,9 @@ def _users_of(c: Connection) -> dict[str, list[dict]]:
     for a in db.all_docs(c, db.agents):
         for server, ref in (a.get("credentials") or {}).items():
             out.setdefault(ref, []).append({"kind": "agent", "id": a["id"], "server": server, "owner": a.get("owner", ""), "retired": a["status"] == "retired"})
+    for d in db.all_docs(c, db.im_channels):
+        for ref in {d.get(k) for k in ("secret_ref", "token_ref", "key_ref")} - {"", None}:
+            out.setdefault(ref, []).append({"kind": "channel", "id": d["id"], "owner": ""})
     return out
 
 
@@ -451,7 +456,7 @@ def retire(store, c: Connection, agent_id: str, actor: dict, reason: str) -> dic
     db.put_doc(c, db.agents, agent_id, {**doc, "status": "retired"})
     for x in own:
         recycle(store, c, x["id"], actor, f"{agent_id} 下线")
-        notice(store, c, "凭据待回收", x["name"] or x["ref"], f"{agent_id} 已下线，请负责人 {x['owner'] or '（没有负责人）'} 在凭据产品里轮换或删除，再回来确认", "medium")
+        notice(store, c, "凭据待回收", x["name"] or x["ref"], f"{agent_id} 已下线，请负责人 {x['owner'] or '（没有负责人）'} 在凭据产品里轮换或删除，再回来确认", "medium", owner=x["owner"] or "")
     store.bump(c)
     admin_event(store, c, actor, "agent.retire", agent_id, f"{reason}（{len(own)} 条凭据待回收）")
     return {"credentials": len(own)}
@@ -472,7 +477,7 @@ def sweep(store, c: Connection, orphan_days: int):
             c.execute(insert(act).values(kind="agent", id=a["id"], first_ts=now_iso(), last_ts=None, calls=0))
         elif a["status"] != "retired" and not row.noticed and (row.last_ts or row.first_ts) < _ago(days=orphan_days):
             c.execute(update(act).where(act.c.kind == "agent", act.c.id == a["id"]).values(noticed=now_iso()))
-            notice(store, c, "孤儿身份", a["id"], f"{a['name']} 已连续 {orphan_days} 天没有调用，请负责人 {a.get('owner') or '（没有负责人）'} 确认是否下线")
+            notice(store, c, "孤儿身份", a["id"], f"{a['name']} 已连续 {orphan_days} 天没有调用，请负责人 {a.get('owner') or '（没有负责人）'} 确认是否下线", owner=a.get("owner") or "")
     t = db.credentials
     for r in c.execute(select(t).where(t.c.status != "recycled")).all():
         if r.status == "recycling":
@@ -483,8 +488,9 @@ def sweep(store, c: Connection, orphan_days: int):
             key, title = (f"{state}:{r.expires_at or r.rotated_at or r.created_at}", "凭据到期或需要轮换") if state else ("", "")
         if key and r.noticed != key:
             c.execute(update(t).where(t.c.id == r.id).values(noticed=key))
-            notice(store, c, title, r.name or r.ref, f"{text}，负责人：{r.owner or '没有填'}", "high" if key.startswith("expired") else "medium")
+            notice(store, c, title, r.name or r.ref, f"{text}，负责人：{r.owner or '没有填'}", "high" if key.startswith("expired") else "medium", owner=r.owner or "")
     c.execute(delete(db.usage_hours).where(db.usage_hours.c.hour < _ago(days=35)[:13]))
+    c.execute(delete(db.deliveries).where(db.deliveries.c.created_at < _ago(days=90)))
     c.execute(delete(db.sts_keys).where(db.sts_keys.c.seen_at < _ago(days=7)))
 
 

@@ -47,6 +47,16 @@ class Settings:
     # SIEM：syslog://host:514、syslog+tcp://host:514 或 http(s)://...，留空则不转发
     siem_url: str = field(default_factory=lambda: os.environ.get("AIGS_SIEM_URL", ""))
     siem_token_env: str = field(default_factory=lambda: os.environ.get("AIGS_SIEM_TOKEN_ENV", ""))
+    # 邮件：客户的 SMTP 中继。密码是凭据引用（env:变量名 或 vault:…），不直接写在这里
+    smtp_host: str = field(default_factory=lambda: os.environ.get("AIGS_SMTP_HOST", ""))
+    smtp_port: int = field(default_factory=lambda: int(os.environ.get("AIGS_SMTP_PORT", "587")))
+    smtp_security: str = field(default_factory=lambda: os.environ.get("AIGS_SMTP_SECURITY", "starttls"))  # starttls、ssl 或 none
+    smtp_user: str = field(default_factory=lambda: os.environ.get("AIGS_SMTP_USER", ""))
+    smtp_password_ref: str = field(default_factory=lambda: os.environ.get("AIGS_SMTP_PASSWORD_REF", ""))
+    smtp_from: str = field(default_factory=lambda: os.environ.get("AIGS_SMTP_FROM", ""))
+    # 控制台对外的地址，用在 IM 卡片和邮件的链接里
+    console_url: str = field(default_factory=lambda: os.environ.get("AIGS_CONSOLE_URL", "").rstrip("/"))
+
     console_dir: str = field(default_factory=lambda: os.environ.get("AIGS_CONSOLE_DIR", ""))
     # 仅演示用：控制台显示演示账号登录入口。生产环境不要设置
     demo_idp_url: str = field(default_factory=lambda: os.environ.get("AIGS_DEMO_IDP_URL", ""))

@@ -11,7 +11,7 @@ from .scenarios import ALL
 from .seed import seed
 from .stack import Stack
 
-PORTS = {"control": 8080, "ai": 8081, "mcp": 8082, "detection": 8083, "idp": 8090, "llm": 8091, "vault": 8092}
+PORTS = {"control": 8080, "ai": 8081, "mcp": 8082, "detection": 8083, "idp": 8090, "llm": 8091, "vault": 8092, "im": 8093}
 
 
 def main() -> int:
@@ -42,6 +42,7 @@ def main() -> int:
         return 1 if failed else 0
     print(f"\n控制台：{st.url('control')}" + ("" if console.exists() else "（还没有构建，先在 console/ 执行 npm ci && npm run build）"))
     print(f"AI 网关：{st.url('ai')}/v1    MCP 网关：{st.url('mcp')}/mcp/<服务编号>")
+    print(f"演示用 IM 和邮箱：{st.url('im')}")
     print("演示应用 key（重启后失效）：" + "  ".join(f"{k}={v}" for k, v in keys.items()))
     print("按 Ctrl+C 停止")
     try:

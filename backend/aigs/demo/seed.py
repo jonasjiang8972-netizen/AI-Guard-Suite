@@ -50,6 +50,7 @@ GRANTS = [
     {"id": "c4.internal-price", "name": "输出：内部价格", "checkpoint": "C4", "kind": "content", "mode": "block", "severity": "high",
      "scope": {"destinations": ["customer", "external_mail", "saas"]}, "keywords": ["内部底价", "渠道返点"], "action": "deny"},
 ]
+IM = {"name": "集团 IM（演示）", "kind": "generic", "mode": "card", "secret_ref": "vault:corp-vault/im-demo#secret"}
 # 演示前把相关预置策略切到阻断（教程"验收演示脚本"）；输入类规则只对 A1 阻断，用来展示同一规则按应用分开设置
 BLOCK = ["c0.unregistered-server", "c0.unreviewed-server", "c2.default-deny", "c2.shadow-agent", "c3.injection", "c4.secret", "c4.pii-outside"]
 BLOCK_A1 = ["c1.injection", "c1.sensitive"]
@@ -99,8 +100,21 @@ def seed(st: Stack) -> dict[str, str]:
             publish(sec, approver, {**_core(current[rid]), "mode": "block"}, "演示前切到阻断")
         for rid in BLOCK_A1:
             publish(sec, approver, {**_core(current[rid]), "overrides": [{"apps": ["A1"], "mode": "block"}]}, "先对 A1 阻断，其余应用继续观察")
+        _approval(st, sysadmin, sec)
     st.sync()
     return keys
+
+
+def _approval(st: Stack, sysadmin, sec):
+    """接上 IM：系统管理员建通道，三个人各自给自己发卡片、在 IM 里点一下完成绑定，安全管理员定审批顺序。"""
+    sysadmin.put("/api/im-channels/demo-im", json={**IM, "url": st.url("im") + "/push"})
+    for uid, im in (("zhou.appr", "im-zhou"), ("wu.appr", "im-wu"), ("qian.sys", "im-qian")):
+        with st.api(uid) as me:
+            me.post("/api/im-channels/demo-im/test", json={"im_user": im})
+        st.im.press(st.im.wait(im), "approve").raise_for_status()
+    sec.put("/api/approval-settings/rule_change", json={
+        "channel": "demo-im", "timeout_minutes": 60, "cc": ["sec-team@hengyuan.example"], "levels": [{"title": "主负责人", "user_id": "zhou.appr"}, {"title": "A 岗", "user_id": "wu.appr"}]})
+    sec.put("/api/approval-settings/notice", json={"channel": "demo-im", "users": ["qian.sys"], "emails": ["secops@hengyuan.example"]})
 
 
 def _core(rule: dict) -> dict:

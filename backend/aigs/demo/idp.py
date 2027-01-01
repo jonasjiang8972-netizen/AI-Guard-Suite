@@ -8,7 +8,8 @@ from fastapi import FastAPI, HTTPException
 ISSUER = "https://idp.demo.invalid"
 USERS = {
     "sun.sec": {"name": "孙岚", "title": "安全管理员", "roles": ["secadmin"], "department": "信息安全部"},
-    "zhou.appr": {"name": "周衡", "title": "流程审批人（客户安全负责人）", "roles": ["approver"], "department": "信息安全部"},
+    "zhou.appr": {"name": "周衡", "title": "流程审批人（主负责人）", "roles": ["approver"], "department": "信息安全部"},
+    "wu.appr": {"name": "吴宁", "title": "流程审批人（A 岗）", "roles": ["approver"], "department": "信息安全部"},
     "qian.sys": {"name": "钱越", "title": "系统管理员", "roles": ["sysadmin"], "department": "信息中心"},
     "zhao.op": {"name": "赵敏", "title": "操作员（SOC 值班）", "roles": ["operator"], "department": "信息安全部"},
     "li.audit": {"name": "李正", "title": "审计管理员", "roles": ["auditor"], "department": "内审部"},
