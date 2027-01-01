@@ -253,6 +253,16 @@ tenants = _doc("tenants")
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
 kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
 
+# 已有流量的应用，关键设置的改动等安全管理员确认
+app_changes = Table("app_changes", md, Column("app_id", String(64), primary_key=True), Column("changes", JSON, nullable=False), Column("by", String(128)), Column("by_name", String(128)), Column("at", String(32)))
+# 子令牌的签名密钥，私钥是密文
+signing_keys = Table("signing_keys", md, Column("kid", String(64), primary_key=True), Column("jwk", JSON, nullable=False), Column("secret", JSON, nullable=False), Column("active_at", String(32)), Column("retire_at", String(32)))
+# 控制台会话。只存会话编号的哈希
+sessions = Table(
+    "sessions", md, Column("id", String(64), primary_key=True), Column("user_id", String(128), index=True), Column("claims", JSON, nullable=False), Column("created_at", String(32)),
+    Column("seen_at", String(32)), Column("expires_at", String(32), index=True), Column("agent", String(200)),
+)
+
 leases = Table("leases", md, Column("name", String(40), primary_key=True), Column("node", String(32)), Column("until", Float))
 
 INDEXED = [c.name for c in events.c if c.name not in ("seq", "payload", "prev_hash", "hash")]

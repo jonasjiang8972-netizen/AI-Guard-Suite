@@ -63,7 +63,7 @@ def test_gateway_renews_its_public_key(tmp_path):
         return httpx.Response(200, json={})
 
     async def go():
-        rt = Runtime("mcp", Settings(data_dir=str(tmp_path)), control_transport=httpx.MockTransport(handler))
+        rt = Runtime("mcp-gateway", Settings(data_dir=str(tmp_path)), control_transport=httpx.MockTransport(handler))
         await rt.register_key()
         rt.policy.bundle.sts_keys = [rt.sts.jwk]
         await rt.register_key()
@@ -103,7 +103,7 @@ def test_control_plane_key_is_published_by_gateway(demo):
     """控制面自己签的令牌（读工具清单用），后端要能从网关取到公钥来校验。"""
     st, _ = demo
     assert call(st, "qian.sys", "POST", "/api/servers/erp-mcp/discover").status_code == 200
-    assert len(httpx.get(st.url("mcp") + "/sts/jwks", trust_env=False).json()["keys"]) >= 2
+    assert len(httpx.get(st.url("mcp") + "/sts/jwks", trust_env=False).json()["keys"]) == 1  # 网关和控制面共用一把
 
 
 def test_exchange_and_vault_keep_working_without_control_plane(demo):

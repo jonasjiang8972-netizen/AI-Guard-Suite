@@ -231,3 +231,5 @@ class Bundle(BaseModel):
     disabled_users: list[str] = []
     # 各网关和控制面的令牌服务公钥
     sts_keys: list[dict] = []
+    # 共用的签名密钥，私钥是密文，只发给 MCP 网关
+    signing: list[dict] = []

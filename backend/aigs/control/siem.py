@@ -3,13 +3,16 @@ import json
 import logging
 import os
 import socket
+import ssl
 import threading
+from contextlib import suppress
 from datetime import datetime
 from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy import select
 
+from .. import __version__
 from . import db
 
 log = logging.getLogger("aigs.siem")
@@ -34,15 +37,22 @@ def to_cef(e: dict) -> str:
         "cs5Label": "mode", "cs5": e.get("mode"), "cs6Label": "contentHash", "cs6": e.get("content_hash"), "aigsTenant": e.get("tenant"), "msg": e.get("detail"),
     }
     body = " ".join(f"{k}={_ext(v)}" for k, v in ext.items() if v not in (None, ""))
-    return f"CEF:0|AIGS|AI Guard Suite|0.1.0|{_head(sig)}|{_head(name)}|{SEVERITY.get(e.get('severity'), 1)}|{body}"
+    return f"CEF:0|AIGS|AI Guard Suite|{__version__}|{_head(sig)}|{_head(name)}|{SEVERITY.get(e.get('severity'), 1)}|{body}"
 
 
 class Forwarder(threading.Thread):
     def __init__(self, store: db.Store, url: str, token_env: str = ""):
         super().__init__(daemon=True, name="siem")
         self.store, self.url, self.token_env = store, urlparse(url), token_env
-        if self.url.scheme not in ("syslog", "syslog+tcp", "http", "https"):
-            raise RuntimeError("AIGS_SIEM_URL 只支持 syslog://、syslog+tcp://、http(s)://")
+        if self.url.scheme not in ("syslog", "syslog+tcp", "syslog+tls", "http", "https"):
+            raise RuntimeError("AIGS_SIEM_URL 只支持 syslog://、syslog+tcp://、syslog+tls://、http(s)://")
+        self.tls = None
+        if self.url.scheme == "syslog+tls":
+            # 一定校验对方证书。客户要求双向认证时，再带上自己的证书
+            self.tls = ssl.create_default_context(cafile=os.environ.get("AIGS_SIEM_CA") or None)
+            self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            if cert := os.environ.get("AIGS_SIEM_CERT", ""):
+                self.tls.load_cert_chain(cert, os.environ.get("AIGS_SIEM_CERT_KEY") or None)
         self.stop_flag = threading.Event()
         self.healthy = True
 
@@ -53,7 +63,14 @@ class Forwarder(threading.Thread):
             return
         host = socket.gethostname()
         lines = [f"<134>1 {e['ts']} {host} aigs - - - {to_cef(e)}".encode() for e in payloads]
-        addr = (self.url.hostname, self.url.port or 514)
+        addr = (self.url.hostname, self.url.port or (6514 if self.tls else 514))
+        if self.tls:
+            # RFC 5425：每条前面写长度，内容里有换行也不会断开
+            with socket.create_connection(addr, timeout=5) as raw, self.tls.wrap_socket(raw, server_hostname=self.url.hostname) as s:
+                s.sendall(b"".join(str(len(x)).encode() + b" " + x for x in lines))
+                with suppress(OSError):  # 等对方确认关闭，说明前面的都收到了；有的接收端不回，不算失败
+                    s.unwrap()
+            return
         if self.url.scheme == "syslog+tcp":
             with socket.create_connection(addr, timeout=5) as s:
                 s.sendall(b"".join(x + b"\n" for x in lines))

@@ -41,7 +41,7 @@ function Edit({ kind, item, domains, onClose, onSaved }: { kind: string; item: a
     const body: any = {}
     for (const [k, , t] of FORMS[kind]) body[k] = t === 'bool' ? !!v[k] : t === 'list' ? v[k] ?? [] : t === 'refs' ? v[k] ?? {} : String(v[k] ?? '').trim()
     setBusy(true)
-    try { await api(`/api/${kind}/${encodeURIComponent(body.id)}`, 'PUT', body); toast('已保存'); onSaved(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { const r = await api(`/api/${kind}/${encodeURIComponent(body.id)}`, 'PUT', body); toast(r.pending?.length ? `已保存。${r.pending.join('、')}要等安全管理员确认后才改` : '已保存'); onSaved(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return <Modal visible title={item.id ? `编辑 ${item.id}` : `新建${/^\w/.test(LABEL[kind]) ? ' ' : ''}${LABEL[kind]}`} okText="保存" confirmLoading={busy} onOk={save} onCancel={onClose} style={{ width: 720, maxWidth: '94vw' }}>
     <Form form={form} layout="vertical" initialValues={{ ...DEFAULTS[kind], ...item }} className="two">{FORMS[kind].map(([k, label, t, hint]) => <Form.Item key={k} field={k} label={label} className={t === 'refs' ? 'wide' : undefined} triggerPropName={t === 'bool' ? 'checked' : undefined} rules={REQUIRED.includes(k) ? [{ required: true, message: `请填写${label}` }] : []}>
@@ -77,6 +77,18 @@ function Server({ s, domains, user, reload }: { s: any; domains: any[]; user: Us
         {t.status !== 'blocked' && <Button type="text" size="small" status="danger" onClick={() => ask({ title: `封禁 ${t.name}`, action: '封禁', danger: true, done: `${t.name} 已封禁`, impact: <p>所有 Agent 都不能再调用这个工具，不受观察模式影响。</p>, run: async reason => { await patch(t, { status: 'blocked', reason }); reload() } })}>封禁</Button>}</> }] : [])]} /></Card>
 }
 
+/** 已有流量的应用改了地址，或放宽了检查，要安全管理员确认。 */
+function Held({ app, user, onClose, onDone }: { app: any; user: User; onClose: () => void; onDone: () => void }) {
+  const [note, setNote] = useState(''), [error, setError] = useState(''), toast = useToast(), w = app.waiting
+  const decide = async (approve: boolean) => { setError(''); try { await api(`/api/apps/${app.id}/review`, 'POST', { approve, comment: note }); toast(approve ? '已确认，几秒内在网关生效' : '已驳回，继续用原来的设置'); onDone(); onClose() } catch (e) { setError((e as Error).message) } }
+  const now: Record<string, string> = { 模型地址: app.upstream_base_url || '没有', 检测出故障时: (FAILURE as any)[app.on_failure], 员工令牌: app.require_user_token ? '要求' : '不要求', 来源网段: app.allowed_sources?.join('、') || '不限' }
+  return <Modal visible title={`${app.id} ${app.name} 的改动`} onCancel={onClose} style={{ width: 640, maxWidth: '94vw' }} footer={w.by === user.id ? <Button onClick={onClose}>关闭</Button> : <><Button status="danger" onClick={() => decide(false)}>驳回</Button><Button type="primary" onClick={() => decide(true)}>确认</Button></>}><div className="stack">
+    <p>{w.by_name} 提出，<Time v={w.at} />。确认前按原来的设置运行。</p>
+    <div className="diff">{w.changes.map(([k, v]: string[]) => <div key={k}><p>{k}</p><p>现在：<del>{now[k]}</del></p><p>改成：<ins>{v}</ins></p></div>)}</div>
+    {w.changes.some((x: string[]) => x[0] === '模型地址') && <Alert type="warning" content="换了地址，员工的提问会发到新地址。先确认它属于谁。" />}
+    {w.by === user.id ? <Alert type="info" content="这是你提出的改动，要另一位安全管理员确认。" /> : <Input.TextArea aria-label="说明" placeholder="说明（驳回时必填）" value={note} onChange={setNote} maxLength={500} />}<Failed error={error} /></div></Modal>
+}
+
 const SEARCH: Record<string, SearchField[]> = {
   apps: [['id|name', '应用'], ['owner', '负责人'], ['template', '类型', TEMPLATE]],
   agents: [['id|name', 'Agent'], ['owner', '负责人'], ['status', '状态', { active: '正常', suspended: '已冻结', retired: '已下线' }]],
@@ -87,15 +99,16 @@ export const Assets = (p: { user: User; arg: string }) => p.arg.split('/')[0] ==
 function List({ user, arg }: { user: User; arg: string }) {
   const tab = LABEL[arg] ? arg : 'apps'
   const { data: d, error, reload } = useData('/api/assets', 10000)
-  const [edit, setEdit] = useState<{ kind: string; item: any } | null>(null), [key, setKey] = useState<{ id: string; key: string } | null>(null), [problem, setProblem] = useState(''), [q, setQ] = useState<any>({})
+  const [edit, setEdit] = useState<{ kind: string; item: any } | null>(null), [key, setKey] = useState<{ id: string; key: string } | null>(null), [problem, setProblem] = useState(''), [held, setHeld] = useState<any>(null), [q, setQ] = useState<any>({})
   const ask = useAsk()
   const sys = may(user, 'assets'), sec = may(user, 'admission')
   if (!d) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation text={{ rows: 6 }} />}</Card>
   const owner = { title: '负责人', dataIndex: 'owner', render: (v: string) => v || <span className="caution">没有负责人</span> }
   const place = { title: '资源域', dataIndex: 'domain_id', render: (v: string) => d.domains.find((x: any) => x.id === v)?.name ?? (v || <span className="muted">没有归属</span>) }
   const columns: Record<string, any[]> = {
-    apps: [{ title: '应用', render: (_: any, a: any) => <><strong>{a.id}</strong> {a.name}</> }, { title: '类型', dataIndex: 'template', render: (v: string) => (TEMPLATE as any)[v] }, owner, place, { title: '数据级别', dataIndex: 'data_level' }, { title: '模型', dataIndex: 'model' }, { title: '输出去向', dataIndex: 'destination', render: (v: string) => DEST[v] }, { title: '网关 key', dataIndex: 'has_key', render: (v: boolean) => <Badge status={v ? 'success' : 'default'} text={v ? '已生成' : '未生成'} /> },
-      ...(sys ? [{ title: '操作', width: 200, render: (_: any, a: any) => <><Button type="text" size="small" onClick={() => setEdit({ kind: 'apps', item: a })}>编辑</Button><Button type="text" size="small" onClick={() => ask({ title: `给 ${a.id} 生成网关 key`, action: '生成', done: '已生成新 key', needReason: false, impact: <p>{a.has_key ? '旧 key 会立即失效，应用要换上新 key 才能继续调用。' : '应用用这个 key 访问 AI 网关。'}key 只显示一次。</p>, run: async () => { setKey({ id: a.id, key: (await api(`/api/apps/${a.id}/key`, 'POST')).key }); reload() } })}>生成 key</Button></> }] : [])],
+    apps: [{ title: '应用', render: (_: any, a: any) => <><strong>{a.id}</strong> {a.name}{a.waiting && <div className="caution">{a.waiting.changes.map((x: string[]) => x[0]).join('、')}的改动等安全管理员确认</div>}</> }, { title: '类型', dataIndex: 'template', render: (v: string) => (TEMPLATE as any)[v] }, owner, place, { title: '数据级别', dataIndex: 'data_level' }, { title: '模型', dataIndex: 'model' }, { title: '输出去向', dataIndex: 'destination', render: (v: string) => DEST[v] }, { title: '网关 key', dataIndex: 'has_key', render: (v: boolean) => <Badge status={v ? 'success' : 'default'} text={v ? '已生成' : '未生成'} /> },
+      ...(sec ? [{ title: '操作', width: 120, render: (_: any, a: any) => a.waiting && <Button type="text" size="small" onClick={() => setHeld(a)}>查看改动</Button> }] : []),
+      ...(sys ? [{ title: '操作', width: 200, render: (_: any, a: any) => <><Button type="text" size="small" onClick={() => setEdit({ kind: 'apps', item: { ...a, ...a.waiting?.values } })}>编辑</Button><Button type="text" size="small" onClick={() => ask({ title: `给 ${a.id} 生成网关 key`, action: '生成', done: '已生成新 key', needReason: false, impact: <p>{a.has_key ? '旧 key 会立即失效，应用要换上新 key 才能继续调用。' : '应用用这个 key 访问 AI 网关。'}key 只显示一次。</p>, run: async () => { setKey({ id: a.id, key: (await api(`/api/apps/${a.id}/key`, 'POST')).key }); reload() } })}>生成 key</Button></> }] : [])],
     agents: [{ title: 'Agent', render: (_: any, a: any) => <><strong>{a.id}</strong> {a.name}</> }, { title: '所属应用', dataIndex: 'app_id' }, owner, { title: '用途', dataIndex: 'purpose' }, { title: '可用服务', dataIndex: 'allowed_servers', render: (v: string[]) => v.length ? <span className="mono">{v.join('、')}</span> : <span className="muted">不限</span> }, { title: '状态', dataIndex: 'status', render: (v: string) => <Status v={v} /> },
       ...(sys || sec ? [{ title: '操作', width: 140, render: (_: any, a: any) => <>{sys && <Button type="text" size="small" onClick={() => setEdit({ kind: 'agents', item: a })}>编辑</Button>}
         {sec && (a.status === 'active' ? <Button type="text" size="small" status="danger" onClick={() => ask({ title: `冻结 ${a.id}`, action: '冻结', danger: true, done: `${a.id} 已冻结`, impact: <p>{a.name} 的所有 MCP 调用会立即被拒绝，包括员工通过它发起的任务。</p>, run: async reason => { await api(`/api/agents/${a.id}/suspend`, 'POST', { reason }); reload() } })}>冻结</Button>
@@ -111,6 +124,7 @@ function List({ user, arg }: { user: User; arg: string }) {
   return <><Failed error={error || problem} />
     <Card><Title>{LABEL[tab]}</Title>{SEARCH[tab] && <Search fields={SEARCH[tab]} onSearch={setQ} />}{bar}{tab !== 'servers' && <Table rowKey={tab === 'discovered' ? 'key' : 'id'} data={rows} columns={columns[tab]} pagination={pages()} scroll={{ x: 900 }} noDataElement={empty[tab]} />}</Card>
     {tab === 'servers' && (d.servers.length ? d.servers.map((s: any) => <Server key={s.id} s={s} domains={d.domains} user={user} reload={reload} />) : <Card><Empty description="还没有登记 MCP 服务。新建后读取工具清单，再审核。" /></Card>)}
+    {held && <Held app={held} user={user} onClose={() => setHeld(null)} onDone={reload} />}
     {edit && <Edit {...edit} domains={d.domains} onClose={() => setEdit(null)} onSaved={reload} />}
     <Modal title={`${key?.id} 的网关 key`} visible={!!key} closable={false} maskClosable={false} escToExit={false} footer={<Button type="primary" onClick={() => setKey(null)}>我已保存</Button>}><Alert type="warning" content="请现在复制并存进凭据系统，关闭后无法再次查看。" /><Typography.Paragraph copyable className="secret mono" style={{ marginTop: 16 }}>{key?.key}</Typography.Paragraph></Modal></>
 }

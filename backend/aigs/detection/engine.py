@@ -126,7 +126,7 @@ class Engine:
             found.append(Finding("hidden_text", "不可见标签字符", tags[0], tags[-1] + 1, 0.9))
         return found, languages(unicodedata.normalize("NFKC", text))
 
-    async def _models(self, todo: list[tuple[dict, str]], external: bool) -> str:
+    async def _models(self, todo: list[tuple[dict, str]], external: bool, prompt: str = "") -> str:
         """结构化返回动辄几百个短字段，逐个送模型会把算力打满。短的先合并成一段问一次，有问题再逐个问。"""
         groups: list[list[tuple[dict, str]]] = []
         size = MERGE_CHARS + 1
@@ -140,7 +140,7 @@ class Engine:
 
         async def ask(text: str) -> list[Finding]:
             async with gate:
-                found, st = await self._model(text, external)
+                found, st = await self._model(text, external, prompt)
             if st != "ok":
                 status[0] = st
             return found
@@ -157,14 +157,14 @@ class Engine:
         await asyncio.gather(*(one(g) for g in groups))
         return status[0]
 
-    async def _model(self, text: str, external: bool) -> tuple[list[Finding], str]:
+    async def _model(self, text: str, external: bool, prompt: str = "") -> tuple[list[Finding], str]:
         """第二层每条都跑；判为可疑，或来自外部的长文本，再交第三层裁判。第三层的结论覆盖第二层。"""
         verdict, tier = None, ""
         for i, g in enumerate(self.guards[:2]):
             if i == 1 and verdict[0] == "Safe" and not (external and len(text) > 2000):
                 break
             try:
-                verdict, tier = await g.judge(self.http, text), g.name
+                verdict, tier = await g.judge(self.http, text, prompt), g.name
             except (httpx.HTTPError, ValueError, KeyError, IndexError):
                 return self._verdict(verdict, tier, text), "partial"
         return self._verdict(verdict, tier, text), "ok"
@@ -179,7 +179,7 @@ class Engine:
             out.append(Finding(cat, f"{verdict[0]}: {c}", 0, len(text), guard.SCORE[verdict[0]], tier))
         return out
 
-    async def detect(self, items: list[dict], detectors: list[str], keywords: list[str]) -> dict:
+    async def detect(self, items: list[dict], detectors: list[str], keywords: list[str], prompt: str = "") -> dict:
         wanted = set(detectors)
         out, status = [], "ok"
         total = sum(len(i["text"]) for i in items)
@@ -192,7 +192,7 @@ class Engine:
             out.append({"id": item["id"], "findings": findings, "languages": langs})
         if self.guards and wanted & {"injection", "indirect"}:
             todo = [(o, i["text"]) for o, i in zip(out, items, strict=True) if len(i["text"]) >= 4]
-            status = await self._models(todo, "indirect" in wanted)
+            status = await self._models(todo, "indirect" in wanted, prompt)
         for o in out:
             o["findings"] = [f.dict() for f in o["findings"]]
         return {"items": out, "status": status}

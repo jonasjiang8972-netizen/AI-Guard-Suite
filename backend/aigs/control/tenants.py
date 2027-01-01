@@ -86,12 +86,12 @@ class Registry(Dispatcher):
             if app:
                 self.prepare(app.state.store, d.id)
 
-    async def mine(self, authorization: str) -> list[dict]:
+    async def mine(self, request) -> list[dict]:
         """这个人能进哪些租户。"""
         out = []
         for tid, app in self.apps.items():
             try:
-                await app.state.person(authorization)
+                await app.state.person(request)
             except Exception:
                 continue
             with app.state.store.read() as c:

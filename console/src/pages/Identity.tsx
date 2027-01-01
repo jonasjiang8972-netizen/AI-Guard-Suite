@@ -140,13 +140,21 @@ function Vaults({ d, user, reload }: { d: any; user: User; reload: () => void })
       <p className="muted">登录凭据产品用的 Role ID、Secret ID 或令牌，在网关和控制面的环境变量里配置，这里只填变量名。</p><Failed error={error} /></Modal>}</>
 }
 
+/** 换给后端用的子令牌，用这把密钥签名。 */
+function Signing({ d, user, reload }: { d: any; user: User; reload: () => void }) {
+  const ask = useAsk(), now = new Date().toISOString(), live = d.signing.filter((k: any) => k.active_at <= now).at(-1)?.kid
+  return <div className="stack"><p>网关把员工的令牌换成只给一个后端用的短期子令牌，用下面的密钥签名。几个网关共用一把，每 {d.rotate_days} 天自动换一次：新密钥提前一天公布，后端不用改配置。</p>
+    <Table rowKey="kid" data={d.signing} pagination={false} columns={[{ title: '密钥编号', dataIndex: 'kid', render: v => <span className="mono">{v}</span> }, { title: '启用时间', dataIndex: 'active_at', render: v => <Time v={v} /> }, { title: '状态', render: (_, k: any) => <Badge status={k.kid === live ? 'success' : 'default'} text={k.kid === live ? '使用中' : k.active_at > now ? '已公布，还没启用' : '已停用，等待撤下'} /> }]} />
+    {may(user, 'revoke') && <div><Button status="danger" onClick={() => ask({ title: '立即更换签名密钥', action: '更换', danger: true, done: '已更换，几秒内在网关生效', impact: <p>怀疑私钥泄露时才用。旧密钥马上作废，正在进行的调用可能失败一次；后端如果缓存了公钥，要等它重新读取。</p>, run: async reason => { await api('/api/identity/signing-key', 'POST', { reason }); reload() } })}>立即更换</Button></div>}</div>
+}
+
 export function Identity({ user, arg }: { user: User; arg: string }) {
   const { data: d, error, reload } = useData('/api/identity', 10000)
-  const tab = ['agents', 'credentials', 'secrets', 'users', 'vaults'].includes(arg) ? arg : 'agents'
+  const tab = ['agents', 'credentials', 'secrets', 'users', 'vaults', 'signing'].includes(arg) ? arg : 'agents'
   if (!d) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation text={{ rows: 6 }} />}</Card>
   const live = d.agents.filter((a: any) => a.status !== 'retired'), used = d.credentials.filter((c: any) => c.status !== 'recycled')
   const stats: [string, number, string, any][] = [['没有有效负责人的 Agent', live.filter((a: any) => a.owner_state !== 'ok').length, 'agents', <IconUser />], ['孤儿身份', live.filter((a: any) => a.orphan).length, 'agents', <IconExclamationCircle />], ['到期、该轮换或待回收的凭据', used.filter((c: any) => c.due || c.status === 'recycling').length, 'credentials', <IconLock />], ['没处置的明文密钥', d.secrets.filter((s: any) => s.status === 'open').length, 'secrets', <IconCloseCircle />]]
-  const P = { agents: Agents, credentials: Credentials, secrets: Secrets, users: Users, vaults: Vaults }[tab as 'agents']
+  const P = { agents: Agents, credentials: Credentials, secrets: Secrets, users: Users, vaults: Vaults, signing: Signing }[tab as 'agents']
   return <><Failed error={error} retry={reload} /><Card><div className="stats">{stats.map(([l, n, t, icon]) => <a key={l} href={`#/assets/identity/${t}`}><span className="icon">{icon}</span><div><div className="label">{l}</div><div className="count num">{n}<small>项</small></div></div></a>)}</div></Card>
-    <Card><Title>身份与令牌</Title><Tabs activeTab={tab} onChange={k => { location.hash = `#/assets/identity/${k}` }} style={{ marginBottom: 16 }}>{[['agents', '非人身份'], ['credentials', '长期凭据'], ['secrets', '散落密钥'], ['users', '员工授权'], ['vaults', '凭据产品']].map(([k, l]) => <Tabs.TabPane key={k} title={l} />)}</Tabs><P key={tab} d={d} user={user} reload={reload} /></Card></>
+    <Card><Title>身份与令牌</Title><Tabs activeTab={tab} onChange={k => { location.hash = `#/assets/identity/${k}` }} style={{ marginBottom: 16 }}>{[['agents', '非人身份'], ['credentials', '长期凭据'], ['secrets', '散落密钥'], ['users', '员工授权'], ['vaults', '凭据产品'], ['signing', '签名密钥']].map(([k, l]) => <Tabs.TabPane key={k} title={l} />)}</Tabs><P key={tab} d={d} user={user} reload={reload} /></Card></>
 }

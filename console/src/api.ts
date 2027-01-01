@@ -1,46 +1,45 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-// 令牌只放内存和 sessionStorage，关掉标签页即失效
-const KEY = 'aigs-token'
-let token = ''
+// 登录状态在 HttpOnly 的 Cookie 里，页面脚本读不到。每个请求都带上这个头，别的网站伪造不了
+const PAGE = { 'X-AIGS-Console': '1' }
 // 其他租户的控制台在 /t/<编号>/ 下，接口也在同一个前缀下
 export const TENANT = location.pathname.match(/^\/t\/([^/]+)/)?.[1] ?? 'main'
-const BASE = TENANT === 'main' ? '' : `/t/${TENANT}`
-try { token = sessionStorage.getItem(KEY) ?? '' } catch { /* 隐私模式下不可用 */ }
+export const home = (tenant: string) => tenant === 'main' || !tenant ? '/' : `/t/${tenant}/`
+const BASE = home(TENANT).slice(0, -1)
+/** 去统一登录，登录后回到现在这一页。 */
+export const signIn = (tenant = TENANT, hint = '') => { location.href = `${home(tenant)}api/auth/login?${new URLSearchParams({ next: tenant === TENANT ? location.hash.replace(/^#\/?/, '') : '', ...(hint ? { login_hint: hint } : {}) })}` }
+// 登录过之后再遇到 401，就是会话过期了：刷新页面，回到登录页
+let signedIn = false
+export class Denied extends Error {}
 
-export const hasToken = () => token !== ''
-export function setToken(t: string) {
-  token = t
-  try { t ? sessionStorage.setItem(KEY, t) : sessionStorage.removeItem(KEY) } catch { /* 同上 */ }
-}
-
-export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T = any>(path: string, method = 'GET', body?: unknown, poll = false): Promise<T> {
   let r: Response
   try {
     r = await fetch(BASE + path, {
       method,
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { 'X-AIGS-Console': poll ? 'poll' : '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     })
   } catch {
     throw new Error('连不上控制面，请检查网络或服务状态')
   }
-  if (r.status === 401 && token) { setToken(''); location.reload() }
   const data = await r.json().catch(() => null)
+  if (r.status === 401) { if (signedIn) location.reload(); throw new Denied(data?.detail ?? '请先登录') }
+  if (path === '/api/me') signedIn = r.ok
   if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `请求失败（${r.status}）`)
   return data
 }
 
 /** 上传文本文件（盘点清单）。 */
 export async function upload<T = any>(path: string, text: string): Promise<T> {
-  const r = await fetch(BASE + path, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
+  const r = await fetch(BASE + path, { method: 'POST', headers: { ...PAGE, 'Content-Type': 'text/plain' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
   const data = await r.json().catch(() => null)
   if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `导入失败（${r.status}）`)
   return data
 }
 
 export async function download(path: string, name: string) {
-  const r = await fetch(BASE + path, { headers: { Authorization: `Bearer ${token}` } })
+  const r = await fetch(BASE + path, { headers: PAGE })
   if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail ?? '导出失败')
   const a = document.createElement('a')
   a.href = URL.createObjectURL(await r.blob())
@@ -56,10 +55,10 @@ export function useData<T = any>(path: string | null, every = 0) {
   const [at, setAt] = useState<Date | null>(null)
   const current = useRef(path)
   current.current = path
-  const load = useCallback(async () => {
+  const load = useCallback(async (poll = false) => {
     if (!path) return
     try {
-      const d = await api<T>(path)
+      const d = await api<T>(path, 'GET', undefined, poll)
       if (current.current === path) { setData(d); setError(''); setAt(new Date()) }
     } catch (e) {
       if (current.current === path) setError((e as Error).message)
@@ -69,11 +68,12 @@ export function useData<T = any>(path: string | null, every = 0) {
     load()
     if (!every) return
     // 标签页切到后台就不刷新，切回来马上刷新一次
-    const t = setInterval(() => { if (!document.hidden) load() }, every), back = () => { if (!document.hidden) load() }
+    const t = setInterval(() => { if (!document.hidden) load(true) }, every), back = () => { if (!document.hidden) load() }
     document.addEventListener('visibilitychange', back)
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', back) }
   }, [load, every])
-  return { data, error, at, reload: load }
+  const reload = useCallback(() => load(), [load])
+  return { data, error, at, reload }
 }
 
 export type User = { id: string; name: string; roles: string[]; perms: Record<string, 'view' | 'edit'>; modules: Record<string, boolean>; scopes: Record<string, string[] | null> }

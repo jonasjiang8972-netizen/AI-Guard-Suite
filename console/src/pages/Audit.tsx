@@ -7,7 +7,7 @@ import { CHECKPOINTS, DECISION, EFFECT, Effect, Failed, Mode, PATHS, Panel, Sear
 
 const FIELDS: SearchField[] = [['user_id', '用户编号'], ['agent_id', 'Agent'], ['app_id', '应用'], ['server', 'MCP 服务'], ['tool', '工具'], ['trace_id', '链路编号'],
   ['checkpoint', '检查点', Object.fromEntries(CHECKPOINTS.map(([c, l]) => [c, `${c} ${l}`]))], ['decision', '判定', DECISION], ['effect', '实际结果', EFFECT], ['time', '时间', 'range']]
-const IDENTITY: Record<string, string> = { notice: '提醒', 'credential.log': '凭据状态', 'credential.save': '凭据登记信息', 'secret.handle': '明文密钥处置', 'user.disabled': '员工账号禁用', 'user.enabled': '员工账号恢复',
+const IDENTITY: Record<string, string> = { 'console.login': '登录控制台', 'console.logout': '退出控制台', 'signing.new': '生成签名密钥', 'signing.drop': '撤下签名密钥', 'signing.replace': '更换签名密钥', 'app.review': '确认应用改动', notice: '提醒', 'credential.log': '凭据状态', 'credential.save': '凭据登记信息', 'secret.handle': '明文密钥处置', 'user.disabled': '员工账号禁用', 'user.enabled': '员工账号恢复',
   push: '推送', result: '审批结果', escalate: '超时升级', timeout: '超时驳回', degrade: '降级', skip: '跳过', bind: '绑定 IM 账号', unbind: '解除绑定', 'channel.down': '通道中断', 'channel.up': '通道恢复', 'callback.rejected': '回调被丢弃', 'callback.duplicate': '重复点击', 'callback.ignored': '点击没有处理',
   request: '发起授权', confirm: '确认', reject: '驳回', view: '查看原文', revoke: '提前收回', expire: '到期失效', 'perm.request': '提出权限变更', 'perm.reject': '驳回权限变更', 'tenant.save': '租户', 'tenant.status': '停用或恢复租户', 'audit.archive': '审计归档', 'access.assign': '分配角色', 'access.unassign': '收回角色', 'access.perms': '调整权限分派', 'access.commercial': '商用设置', 'masking.save': '脱敏项', 'domain.save': '资源域', 'domain.delete': '删除资源域' }
 const TITLE: Record<string, string> = { checkpoint: '检查点记录', confirmation: '操作确认', identity: '身份与凭据', approval: '流程审批记录', unmask: '双人授权', admin: '管理员操作' }
