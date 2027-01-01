@@ -1,0 +1,38 @@
+# 单机部署。控制面目前只支持单实例；两个网关和检测引擎无状态，可以各自加副本。
+# 对外只开放控制台（8080）和两个网关（8081、8082），检测引擎只在内部网络。TLS 由客户现有负载均衡终结。
+x-service: &service
+  build: { context: .., dockerfile: deploy/Dockerfile }
+  image: aigs:0.1.0
+  env_file: .env
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  control:
+    <<: *service
+    command: uvicorn --factory aigs.control.app:create_app --host 0.0.0.0 --port 8080 --no-access-log
+    environment: { AIGS_DETECTION_URL: "http://detection:8083" }
+    volumes: ["control-data:/data"]
+    ports: ["8080:8080"]
+  detection:
+    <<: *service
+    command: uvicorn --factory aigs.detection.service:create_app --host 0.0.0.0 --port 8083 --no-access-log
+  ai-gateway:
+    <<: *service
+    command: uvicorn --factory aigs.gateway.ai:create_app --host 0.0.0.0 --port 8081 --no-access-log
+    environment: &gw { AIGS_CONTROL_URL: "http://control:8080", AIGS_DETECTION_URL: "http://detection:8083" }
+    volumes: ["ai-data:/data"]
+    ports: ["8081:8081"]
+    depends_on: [control, detection]
+  mcp-gateway:
+    <<: *service
+    command: uvicorn --factory aigs.gateway.mcp:create_app --host 0.0.0.0 --port 8082 --no-access-log
+    environment: *gw
+    volumes: ["mcp-data:/data"]
+    ports: ["8082:8082"]
+    depends_on: [control, detection]
+
+volumes: { control-data: {}, ai-data: {}, mcp-data: {} }

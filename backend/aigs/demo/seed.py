@@ -1,0 +1,89 @@
+"""按教程步骤 1 至 6 给演示环境建资产和策略：全部走正式接口，包括"提交 + 另一人审批"。"""
+from .stack import Stack
+
+APPS = [
+    {"id": "A1", "name": "官网与 App 智能客服", "owner": "客服中心", "data_level": "L2", "template": "external", "destination": "customer", "model": "demo-model",
+     "on_failure": "open", "block_message": "抱歉，这个问题我暂时无法回答。您可以换个说法，或联系人工客服。"},
+    {"id": "A2", "name": "CRM 内置 AI 助手", "owner": "销售部", "data_level": "L3", "template": "saas", "destination": "saas", "model": "厂商托管"},
+    {"id": "A3", "name": "工单与审批流程 Agent", "owner": "信息部 工单系统组", "data_level": "L3", "template": "internal", "model": "demo-model"},
+    {"id": "A4", "name": "研发编码助手", "owner": "研发部", "data_level": "L3", "template": "dev", "model": "公有云模型 API"},
+    {"id": "A5", "name": "低代码平台业务 Agent", "owner": "数字化办公室", "data_level": "L2", "template": "internal", "model": "平台内置路由"},
+]
+AGENTS = [
+    {"id": "cs-bot", "name": "客服 Agent", "app_id": "A1", "owner": "客服中心", "purpose": "查询订单和物流", "client_id": "cs-bot", "allowed_servers": ["order-mcp"]},
+    {"id": "crm-connector", "name": "CRM 连接器", "app_id": "A2", "owner": "销售部", "purpose": "读取合同", "client_id": "crm-connector", "allowed_servers": ["contract-mcp"]},
+    {"id": "ticket-agent", "name": "工单 Agent", "app_id": "A3", "owner": "信息部 工单系统组", "purpose": "工单分派与回复", "client_id": "ticket-agent",
+     "allowed_servers": ["mail-mcp", "db-mcp", "weather-mcp"]},
+    {"id": "night-batch", "name": "夜间批处理 Agent", "app_id": "A3", "owner": "信息部 工单系统组", "purpose": "夜间汇总工单", "client_id": "night-batch", "allowed_servers": ["db-mcp", "mail-mcp"]},
+    {"id": "lowcode-agent", "name": "低代码 Agent", "app_id": "A5", "owner": "数字化办公室", "purpose": "业务自动化", "client_id": "lowcode-agent"},
+]
+SERVERS = [
+    {"id": "order-mcp", "name": "订单服务", "owner": "电商组", "data_level": "L3"},
+    {"id": "mail-mcp", "name": "邮件服务", "owner": "信息部", "data_level": "L3", "untrusted_content": True},
+    {"id": "contract-mcp", "name": "合同库", "owner": "法务部", "data_level": "L4"},
+    {"id": "db-mcp", "name": "报表库", "owner": "数据组", "data_level": "L3"},
+    {"id": "weather-mcp", "name": "第三方天气服务", "owner": "信息部", "data_level": "L1", "external": True},
+]
+GRANTS = [
+    {"id": "c2.order-query", "name": "客服查询本人订单", "checkpoint": "C2", "kind": "tool_grant", "mode": "block", "severity": "high",
+     "scope": {"agents": ["cs-bot"], "tools": ["order-mcp/order.query"], "user_roles": ["customer"]},
+     "allow_if": [{"arg": "customerId", "op": "equals_claim", "value": "customer_id"}]},
+    {"id": "c2.mail-read", "name": "工单 Agent 读取邮件", "checkpoint": "C2", "kind": "tool_grant", "mode": "block",
+     "scope": {"agents": ["ticket-agent"], "tools": ["mail-mcp/mail.read"], "user_roles": ["ticket_staff"]}},
+    {"id": "c2.mail-send", "name": "工单 Agent 发送邮件", "checkpoint": "C2", "kind": "tool_grant", "mode": "block", "severity": "high",
+     "scope": {"agents": ["ticket-agent", "night-batch"], "tools": ["mail-mcp/mail.send"], "user_roles": ["ticket_staff"]}, "allow_autonomous": True,
+     "confirm_if": [{"arg": "to", "op": "domain_not_in", "value": ["hengyuan.example"]}]},
+    {"id": "c2.contract-get", "name": "CRM 读取合同", "checkpoint": "C2", "kind": "tool_grant", "mode": "block",
+     "scope": {"agents": ["crm-connector"], "tools": ["contract-mcp/contract.get"], "user_roles": ["*"]}, "allow_autonomous": True},
+    {"id": "c2.db-query", "name": "报表库只读查询", "checkpoint": "C2", "kind": "tool_grant", "mode": "block", "severity": "high",
+     "scope": {"tools": ["db-mcp/db.query"], "user_roles": ["ticket_staff"]}, "allow_autonomous": True, "allow_if": [{"arg": "sql", "op": "sql_readonly"}]},
+    {"id": "c2.weather", "name": "查询天气", "checkpoint": "C2", "kind": "tool_grant", "mode": "block",
+     "scope": {"tools": ["weather-mcp/weather.get"], "user_roles": ["*"]}, "allow_autonomous": True},
+    {"id": "c3.contract-fields", "name": "合同返回字段白名单", "checkpoint": "C3", "kind": "field_filter", "mode": "block",
+     "scope": {"tools": ["contract-mcp/contract.get"]}, "allowed_fields": ["contractId", "title", "status", "amount", "contact"], "mask_fields": ["amount", "contact.phone"]},
+    {"id": "c4.internal-price", "name": "输出：内部价格", "checkpoint": "C4", "kind": "content", "mode": "block", "severity": "high",
+     "scope": {"destinations": ["customer", "external_mail", "saas"]}, "keywords": ["内部底价", "渠道返点"], "action": "deny"},
+]
+# 演示前把相关预置策略切到阻断（教程"验收演示脚本"）；输入类规则只对 A1 阻断，用来展示同一规则按应用分开设置
+BLOCK = ["c0.unregistered-server", "c0.unreviewed-server", "c2.default-deny", "c2.shadow-agent", "c3.injection", "c4.secret", "c4.pii-outside"]
+BLOCK_A1 = ["c1.injection", "c1.sensitive"]
+
+
+def seed(st: Stack) -> dict[str, str]:
+    """返回各应用的 key（只在生成时可见一次）。"""
+    keys = {}
+    sysadmin, sec, approver = st.api("qian.sys"), st.api("sun.sec"), st.api("zhou.appr")
+    with sysadmin, sec, approver:
+        for a in APPS:
+            up = {"upstream_base_url": st.url("llm") + "/v1"} if a["id"] in ("A1", "A3") else {}
+            sysadmin.put(f"/api/apps/{a['id']}", json={**a, **up})
+            if up:
+                keys[a["id"]] = sysadmin.post(f"/api/apps/{a['id']}/key").json()["key"]
+        for a in AGENTS:
+            sysadmin.put(f"/api/agents/{a['id']}", json=a)
+        for s in SERVERS:
+            sysadmin.put(f"/api/servers/{s['id']}", json={**s, "upstream_url": st.mcp_upstream(s["id"])})
+            doc = sysadmin.post(f"/api/servers/{s['id']}/discover").json()
+            for t in doc["tools"]:
+                risky = {"high_risk": True, "outbound": True, "on_failure": "closed"} if t["name"] == "mail.send" else {"high_risk": True} if t["name"] == "db.query" else {}
+                sec.patch(f"/api/servers/{s['id']}/tools/{t['name']}", json={"status": "approved", "fingerprint": t["fingerprint"], "reason": "登记审核通过", **risky})
+            sec.post(f"/api/servers/{s['id']}/approve", json={"reason": "登记审核通过"})
+
+        def publish(rule: dict, reason: str):
+            ch = sec.post("/api/rules", json={"rule": rule, "reason": reason}).json()["change_id"]
+            approver.post(f"/api/changes/{ch}/decision", json={"approve": True, "comment": "同意"})
+
+        for g in GRANTS:
+            publish(g, "演示环境授权")
+        current = {r["id"]: r for r in sec.get("/api/rules").json()}
+        for rid in BLOCK:
+            publish({**_core(current[rid]), "mode": "block"}, "演示前切到阻断")
+        for rid in BLOCK_A1:
+            publish({**_core(current[rid]), "overrides": [{"apps": ["A1"], "mode": "block"}]}, "先对 A1 阻断，其余应用继续观察")
+    st.sync()
+    return keys
+
+
+def _core(rule: dict) -> dict:
+    from ..policy.models import Rule
+    return {k: v for k, v in rule.items() if k in Rule.model_fields and k != "version"}

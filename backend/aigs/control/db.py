@@ -1,0 +1,184 @@
+import json
+import threading
+from pathlib import Path
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    Float,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    create_engine,
+    event,
+    insert,
+    select,
+)
+from sqlalchemy.engine import Connection
+
+from ..common import keyed_hash, now_iso
+from ..settings import Settings
+
+md = MetaData()
+
+
+def _doc(name: str) -> Table:
+    """资产类表：主键加 JSON 文档，字段定义以 policy/models.py 为准。"""
+    return Table(name, md, Column("id", String(64), primary_key=True), Column("doc", JSON, nullable=False), Column("updated_at", String(32)))
+
+
+apps, agents, servers = _doc("apps"), _doc("agents"), _doc("servers")
+
+rules = Table(
+    "rules", md, Column("id", String(64), primary_key=True), Column("active_version", Integer),
+    Column("latest_version", Integer, nullable=False), Column("created_at", String(32)),
+)
+# 版本只增不改（FR-49）
+rule_versions = Table(
+    "rule_versions", md, Column("rule_id", String(64), primary_key=True), Column("version", Integer, primary_key=True),
+    Column("doc", JSON, nullable=False), Column("source", String(32)), Column("previous", Integer), Column("author", String(128)),
+    Column("author_name", String(128)), Column("reason", Text), Column("created_at", String(32)),
+    Column("approved_by", String(128)), Column("activated_at", String(32)),
+)
+changes = Table(
+    "changes", md, Column("id", String(32), primary_key=True), Column("rule_id", String(64)), Column("version", Integer),
+    Column("status", String(16)), Column("author", String(128)), Column("author_name", String(128)), Column("reason", Text),
+    Column("created_at", String(32)), Column("decided_by", String(128)), Column("decided_name", String(128)),
+    Column("decided_at", String(32)), Column("comment", Text),
+)
+events = Table(
+    "events", md, Column("seq", Integer, primary_key=True, autoincrement=True), Column("id", String(64), unique=True, nullable=False),
+    Column("ts", String(32), index=True), Column("event_type", String(32), index=True), Column("trace_id", String(64), index=True),
+    Column("checkpoint", String(4)), Column("app_id", String(64)), Column("agent_id", String(128)), Column("user_id", String(128)),
+    Column("server", String(64)), Column("tool", String(128)), Column("decision", String(16)), Column("effect", String(16)),
+    Column("mode", String(8)), Column("rule_id", String(64)), Column("severity", String(8)), Column("latency_ms", Float),
+    Column("payload", Text, nullable=False), Column("prev_hash", String(64)), Column("hash", String(64)),
+)
+Index("ix_events_filter", events.c.app_id, events.c.agent_id, events.c.ts)
+rule_hits = Table(
+    "rule_hits", md, Column("n", Integer, primary_key=True, autoincrement=True), Column("event_id", String(64)),
+    Column("rule_id", String(64), index=True), Column("ts", String(32), index=True), Column("mode", String(8)), Column("enforced", Boolean),
+)
+alerts = Table(
+    "alerts", md, Column("id", String(32), primary_key=True), Column("key", String(400), index=True), Column("status", String(20), index=True),
+    Column("severity", String(8)), Column("rule_id", String(64)), Column("rule_name", String(128)), Column("checkpoint", String(4)),
+    Column("title", String(300)), Column("app_id", String(64)), Column("agent_id", String(128)), Column("user_name", String(128)),
+    Column("server", String(64)), Column("tool", String(128)), Column("mode", String(8)), Column("effect", String(16)), Column("count", Integer),
+    Column("first_ts", String(32)), Column("last_ts", String(32), index=True), Column("trace_id", String(64)), Column("event_id", String(64)),
+    Column("handled_by", String(128)), Column("note", Text),
+)
+confirmations = Table(
+    "confirmations", md, Column("id", String(32), primary_key=True), Column("status", String(16), index=True), Column("created_at", String(32)),
+    Column("expires_at", String(32)), Column("user_id", String(128), index=True), Column("user_name", String(128)), Column("app_id", String(64)),
+    Column("agent_id", String(128)), Column("server", String(64)), Column("tool", String(128)), Column("args_hash", String(64)),
+    Column("key_params", JSON), Column("reason", Text), Column("rule_id", String(64)), Column("trace_id", String(64)),
+    Column("token_hash", String(64)), Column("decided_at", String(32)), Column("redeemed_at", String(32)),
+)
+discovered = Table(
+    "discovered", md, Column("key", String(200), primary_key=True), Column("kind", String(16)), Column("name", String(160)),
+    Column("source", String(32)), Column("status", String(16)), Column("count", Integer), Column("first_ts", String(32)),
+    Column("last_ts", String(32)), Column("detail", Text),
+)
+heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
+kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
+
+INDEXED = [c.name for c in events.c if c.name not in ("seq", "payload", "prev_hash", "hash")]
+
+
+class Store:
+    """控制面存储。首批用 SQLite 单实例；表结构只用通用类型，换 PostgreSQL 只改连接串。"""
+
+    def __init__(self, settings: Settings):
+        self.hash_key = settings.hash_key
+        url = settings.db_url
+        if not url:
+            Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
+            url = f"sqlite:///{Path(settings.data_dir).resolve() / 'control.db'}"
+        self.engine = create_engine(url)
+        if url.startswith("sqlite"):
+            @event.listens_for(self.engine, "connect")
+            def _pragma(conn, _):
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+        md.create_all(self.engine)
+        # 审计链要求顺序写入，所有写事务串行
+        self.lock = threading.RLock()
+
+    def read(self):
+        return self.engine.connect()
+
+    def write(self):
+        return _Tx(self)
+
+    def get_kv(self, c: Connection, k: str, default: str = "") -> str:
+        v = c.execute(select(kv.c.v).where(kv.c.k == k)).scalar()
+        return default if v is None else v
+
+    def set_kv(self, c: Connection, k: str, v: str):
+        if c.execute(kv.update().where(kv.c.k == k).values(v=v)).rowcount == 0:
+            c.execute(insert(kv).values(k=k, v=v))
+
+    def bump(self, c: Connection) -> int:
+        rev = int(self.get_kv(c, "revision", "0")) + 1
+        self.set_kv(c, "revision", str(rev))
+        return rev
+
+    def append_event(self, c: Connection, e: dict) -> bool:
+        """写入审计链：每条记录的哈希包含上一条的哈希，中间改一条或删一条都能校验出来。"""
+        if c.execute(select(events.c.seq).where(events.c.id == e["id"])).first():
+            return False
+        last = c.execute(select(events.c.hash).order_by(events.c.seq.desc()).limit(1)).scalar() or ""
+        payload = json.dumps(e, ensure_ascii=False, sort_keys=True)
+        c.execute(insert(events).values(
+            **{k: e.get(k) for k in INDEXED}, payload=payload, prev_hash=last, hash=keyed_hash(self.hash_key, last + payload)))
+        # 记住链尾，删掉最后几条也能发现
+        self.set_kv(c, "chain_count", str(int(self.get_kv(c, "chain_count", "0")) + 1))
+        return True
+
+    def verify_chain(self, c: Connection) -> dict:
+        prev, n = "", 0
+        for row in c.execute(select(events.c.seq, events.c.payload, events.c.prev_hash, events.c.hash).order_by(events.c.seq)):
+            if row.prev_hash != prev or keyed_hash(self.hash_key, prev + row.payload) != row.hash:
+                return {"ok": False, "checked": n, "broken_at": row.seq}
+            prev = row.hash
+            n += 1
+        expect = int(self.get_kv(c, "chain_count", "0"))
+        return {"ok": n == expect, "checked": n, "broken_at": None if n == expect else n + 1}
+
+
+class _Tx:
+    def __init__(self, store: Store):
+        self.store = store
+
+    def __enter__(self) -> Connection:
+        self.store.lock.acquire()
+        try:
+            self.ctx = self.store.engine.begin()
+            return self.ctx.__enter__()
+        except BaseException:
+            self.store.lock.release()
+            raise
+
+    def __exit__(self, *a):
+        try:
+            return self.ctx.__exit__(*a)
+        finally:
+            self.store.lock.release()
+
+
+def put_doc(c: Connection, table: Table, doc_id: str, doc: dict):
+    values = {"doc": doc, "updated_at": now_iso()}
+    if c.execute(table.update().where(table.c.id == doc_id).values(**values)).rowcount == 0:
+        c.execute(insert(table).values(id=doc_id, **values))
+
+
+def get_doc(c: Connection, table: Table, doc_id: str) -> dict | None:
+    return c.execute(select(table.c.doc).where(table.c.id == doc_id)).scalar()
+
+
+def all_docs(c: Connection, table: Table) -> list[dict]:
+    return list(c.execute(select(table.c.doc).order_by(table.c.id)).scalars())

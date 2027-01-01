@@ -1,0 +1,108 @@
+"""在一个进程里启动整套服务：演示、测试共用。正式部署时各服务独立运行，见 deploy/。"""
+import logging
+import os
+import secrets
+import socket
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import uvicorn
+
+from ..control.app import create_app as control_app
+from ..detection.service import create_app as detection_app
+from ..gateway.ai import create_app as ai_app
+from ..gateway.mcp import create_app as mcp_app
+from ..gateway.runtime import Runtime
+from ..settings import Settings
+from .idp import ISSUER, DemoIdp
+from .upstreams import DemoState, llm_app, mcp_servers
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
+
+NAMES = ["control", "ai", "mcp", "detection", "idp", "llm"]
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Service:
+    def __init__(self, app, port: int, host: str = "127.0.0.1"):
+        self.app, self.port, self.host = app, port, host
+        self.start()
+
+    def start(self):
+        self.server = uvicorn.Server(uvicorn.Config(self.app, host=self.host, port=self.port, log_level="warning", access_log=False))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread.start()
+        deadline = time.time() + 30
+        while not self.server.started:
+            if time.time() > deadline or not self.thread.is_alive():
+                raise RuntimeError(f"端口 {self.port} 上的服务没有启动")
+            time.sleep(0.02)
+
+    def stop(self):
+        self.server.should_exit = True
+        self.thread.join(10)
+
+
+class Stack:
+    def __init__(self, data_dir: str, ports: dict[str, int] | None = None, console_dir: str = "", poll: float = 0.2, **overrides):
+        self.ports = ports or {n: free_port() for n in NAMES}
+        self.state, self.idp = DemoState(), DemoIdp()
+        url = lambda n: f"http://127.0.0.1:{self.ports[n]}"  # noqa: E731
+        os.environ.setdefault("AIGS_SERVICE_TOKEN", secrets.token_urlsafe(32))
+        os.environ.setdefault("AIGS_HASH_KEY", secrets.token_urlsafe(32))
+        self.settings = replace(
+            Settings(), control_url=url("control"), detection_url=url("detection"), data_dir=data_dir, idp_issuers=ISSUER, idp_jwks_urls=url("idp") + "/jwks",
+            policy_poll_seconds=poll, demo_idp_url=url("idp"), console_dir=console_dir, location="演示环境", **overrides)
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        self.services: dict[str, Service] = {}
+        self._add("idp", self.idp.app())
+        self._add("llm", llm_app(self.state))
+        self.mcp = mcp_servers(self.state)
+        self.mcp_ports = {n: free_port() for n in self.mcp}
+        for name, srv in self.mcp.items():
+            self.services[name] = Service(srv.streamable_http_app(), self.mcp_ports[name])
+        self._add("detection", detection_app(self.settings))
+        self._add("control", control_app(self.settings))
+        self._add("ai", ai_app(Runtime("ai-gateway", self.settings)))
+        self._add("mcp", mcp_app(Runtime("mcp-gateway", self.settings)))
+
+    def _add(self, name: str, app):
+        self.services[name] = Service(app, self.ports[name])
+
+    def url(self, name: str) -> str:
+        return f"http://127.0.0.1:{self.ports[name]}"
+
+    def mcp_upstream(self, name: str) -> str:
+        return f"http://127.0.0.1:{self.mcp_ports[name]}/mcp"
+
+    def stop(self):
+        for s in reversed(list(self.services.values())):
+            s.stop()
+
+    def api(self, user: str) -> httpx.Client:
+        return httpx.Client(base_url=self.url("control"), headers={"Authorization": f"Bearer {self.idp.user(user)}"}, timeout=20, event_hooks={"response": [_raise]})
+
+    def sync(self, timeout: float = 15):
+        """等两个网关都拿到最新策略。"""
+        want = httpx.get(self.url("control") + "/internal/bundle", headers={"X-AIGS-Service": self.settings.service_token}).json()["revision"]
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if all(httpx.get(self.url(n) + "/healthz").json()["policy_revision"] >= want for n in ("ai", "mcp")):
+                return
+            time.sleep(0.05)
+        raise RuntimeError("网关没有在规定时间内同步到最新策略")
+
+
+def _raise(r: httpx.Response):
+    if r.status_code >= 400:
+        r.read()
+        raise RuntimeError(f"{r.request.method} {r.request.url.path} -> {r.status_code} {r.text}")
