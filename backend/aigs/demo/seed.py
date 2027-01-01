@@ -129,8 +129,12 @@ def _access(st: Stack, sec):
     with st.api("gao.op") as me:
         me.get("/api/me")
     with st.api("he.super") as boss:
-        boss.post("/api/access/assignments", json={"user_id": "gao.op", "user_name": "高远", "role": "operator", "domains": ["ecommerce"], "reason": "电商子公司值班"})
+        ask = [boss.post("/api/access/assignments", json={"user_id": "gao.op", "user_name": "高远", "role": "operator", "domains": ["ecommerce"], "reason": "电商子公司值班"}).json()["id"]]
+        ask.append(boss.post("/api/group/tenants", json={"id": "east", "name": "华东制造子公司", "superadmin": "lin.super", "auditor": "tang.audit", "reason": "子公司单独管理自己的策略和审计"}).json()["id"])
         boss.put("/api/commercial", json={"licence": {"customer": "恒远集团（虚构）", "number": "DEMO-0001", "edition": "演示版", "versions": "0.1.x", "expires_on": "2027-12-31"}, "reason": "登记演示许可证"})
+    with st.api("li.audit") as audit:  # 给人加权限、新建租户，都要第二个人确认
+        for rid in ask:
+            audit.post(f"/api/access/requests/{rid}/decision", json={"approve": True, "comment": "已核对"})
     sec.put("/api/masking/A3", json={"days": 7, "reason": "演示双人授权"})
 
 

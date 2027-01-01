@@ -212,6 +212,7 @@ class Revocation(BaseModel):
 
 
 class Bundle(BaseModel):
+    tenant: dict | None = None
     """控制面下发给数据面的完整策略快照。"""
 
     revision: int = 0

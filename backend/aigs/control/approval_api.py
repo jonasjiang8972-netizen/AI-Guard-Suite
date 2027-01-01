@@ -56,7 +56,7 @@ def register(app, store, settings, need, hub: Hub):
             if ch.url and (not old or old.get("url") != ch.url) and (why := netcheck.problem(ch.url, True)):
                 raise Problem(422, why)
             for ref in ch.refs():
-                nhi.check_ref(c, ref)
+                nhi.check_ref(store, c, ref)
                 nhi.adopt(store, c, ref, "", f"{ch.name} 通知通道")
             db.put_doc(c, db.im_channels, cid, ch.model_dump())
             if old and any(old.get(k) != getattr(ch, k) for k in IDENTITY):

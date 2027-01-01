@@ -17,6 +17,7 @@ from urllib.parse import quote
 import httpx
 
 from .policy.models import Connector
+from .tenancy import env_prefix
 
 _VAULT = re.compile(r"^vault:([a-z0-9][a-z0-9_\-]{0,31})/([^#\s]{1,300})#([A-Za-z0-9_.\-]{1,64})$")
 _ENV = re.compile(r"^env:([A-Za-z_][A-Za-z0-9_]{0,127})$")
@@ -46,6 +47,15 @@ def parse_ref(ref: str) -> tuple[str, ...]:
             raise CredentialError("凭据路径不正确")
         return "vault", m.group(1), m.group(2), m.group(3)
     raise CredentialError("凭据只能写引用（env:变量名，或 vault:连接器/路径#字段），不能直接填密钥")
+
+
+def check_env(name: str, tenant: str):
+    """环境变量是整个部署共用的。名字里带上租户，一个租户才引用不到另一个租户的密钥。"""
+    mine = env_prefix("T", tenant)
+    if tenant != "main" and not name.startswith(mine):
+        raise CredentialError(f"这个租户只能用 {mine} 开头的环境变量")
+    if tenant == "main" and name.startswith("T_"):
+        raise CredentialError("T_ 开头的环境变量是留给各个租户的")
 
 
 def _from_env(name: str, ref: str) -> str:
@@ -148,8 +158,8 @@ class VaultClient:
 class Credentials:
     """按引用取凭据。停用的引用一律不给。"""
 
-    def __init__(self, transport=None):
-        self.transport = transport
+    def __init__(self, transport=None, tenant: str = "main"):
+        self.transport, self.tenant = transport, tenant
         self.clients: dict[str, VaultClient] = {}
         self.blocked: set[str] = set()
         self.cache: dict[str, tuple[float, Fetched]] = {}
@@ -166,6 +176,7 @@ class Credentials:
             raise CredentialError(f"凭据引用 {ref} 已停用")
         kind, *rest = parse_ref(ref)
         if kind == "env":
+            check_env(rest[0], self.tenant)
             return Fetched(_from_env(rest[0], ref))
         conn, path, field = rest
         client = self.clients.get(conn)

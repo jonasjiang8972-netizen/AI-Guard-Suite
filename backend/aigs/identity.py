@@ -37,7 +37,7 @@ class Identity:
 
 
 class TokenVerifier:
-    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles", console_issuers: str = ""):
+    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles", console_issuers: str = "", tenant_claim: str = "aigs_tenant"):
         iss = [x.strip() for x in issuers.split(",") if x.strip()]
         urls = [x.strip() for x in jwks_urls.split(",") if x.strip()]
         if len(iss) != len(urls):
@@ -45,8 +45,29 @@ class TokenVerifier:
         self.jwks_by_issuer = dict(zip(iss, urls, strict=True))
         self.audience = audience
         self.roles_claim = roles_claim
-        self.console_issuers = [x.strip() for x in console_issuers.split(",") if x.strip()]
+        self._console = [x.strip() for x in console_issuers.split(",") if x.strip()]
+        self.tenant, self.tenant_claim = None, tenant_claim
+        self.configure(None)
         self._keys: dict[str, tuple[float, dict]] = {}
+
+    def configure(self, tenant: dict | None):
+        """tenant 是控制面下发的租户信息。有自己身份系统的租户，以它的第一个签发方为主。"""
+        if tenant == self.tenant and tenant is not None:
+            return
+        self.tenant = tenant
+        own = [i for i in (tenant or {}).get("issuers") or [] if i in self.jwks_by_issuer]
+        self.primary = own[0] if own else next(iter(self.jwks_by_issuer), "")
+        self.console_issuers = own or self._console or [self.primary]
+
+    def belongs(self, claims: dict) -> bool:
+        """这个员工是不是这个租户的。令牌里写了租户就以它为准；没写时，看是谁签发的。"""
+        t = self.tenant or {"id": "main"}
+        tags = claims.get(self.tenant_claim)
+        if tags:
+            return t["id"] in ([tags] if isinstance(tags, str) else tags)
+        if t["id"] == "main":
+            return claims.get("iss") not in (t.get("foreign") or [])
+        return claims.get("iss") in (t.get("issuers") or [])
 
     async def _key(self, issuer: str, kid: str):
         fetched, keys = self._keys.get(issuer, (0.0, {}))
@@ -84,15 +105,15 @@ class TokenVerifier:
             raise IdentityError("令牌校验未通过") from e
 
     def _place(self, claims: dict, issuer: str) -> dict:
-        """编号只在一个签发方里唯一。第一个签发方的保持原样，其余的加上签发方，免得两边的 1001 被当成同一个人。"""
-        if issuer == next(iter(self.jwks_by_issuer)):
+        """编号只在一个签发方里唯一。主签发方的保持原样，其余的加上签发方，免得两边的 1001 被当成同一个人。"""
+        if issuer == self.primary:
             return claims
         suffix = "@" + issuer.split("://", 1)[-1].rstrip("/")
         return {**claims, "raw_sub": claims["sub"], **{k: f"{claims[k]}{suffix}" for k in ("sub", "client_id", "azp") if claims.get(k)}}
 
     def console_roles(self, claims: dict) -> list[str]:
         """能当控制台角色用的。默认只认第一个签发方：合作方的身份系统里有人叫 secadmin，不等于他是我们的安全管理员。"""
-        return self.roles(claims) if claims.get("iss") in (self.console_issuers or [next(iter(self.jwks_by_issuer))]) else []
+        return self.roles(claims) if claims.get("iss") in self.console_issuers and self.belongs(claims) else []
 
     def roles(self, claims: dict) -> list[str]:
         value = claims.get(self.roles_claim) or []
@@ -145,6 +166,10 @@ async def classify(verifier: TokenVerifier, authorization: str, agent_header: st
         if not is_agent_token(claims):
             raise IdentityError("X-AIGS-Agent-Token 里不是 Agent 身份")
         agent_claims = claims
+    # 别的租户的员工带着有效令牌也不行：角色名可能一样，不能让子公司甲的“工单员”用上子公司乙的授权
+    for claims in (user_claims, agent_claims if agent_claims and agent_claims.get(verifier.tenant_claim) else None):
+        if claims and not verifier.belongs(claims):
+            raise IdentityError("令牌不属于这个租户")
     if agent_claims:
         ident.agent_client_id = _client_id(agent_claims) or agent_claims["sub"]
         ident.agent_iat = _iat(agent_claims)

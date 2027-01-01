@@ -4,6 +4,8 @@ import time
 
 import httpx
 
+from .. import metrics
+
 MAX_ITEMS = 20_000
 _LONE = re.compile(r"[\ud800-\udfff]")
 
@@ -35,11 +37,13 @@ class DetectionClient:
         if not any(texts):
             return {"items": [{"id": str(i), "findings": [], "languages": []} for i in range(len(texts))], "status": "ok"}
         if self.state == "open":
+            metrics.DETECT_FAILED.labels("breaker").inc()
             raise DetectionUnavailable("熔断中")
         if len(texts) > MAX_ITEMS:
             raise DetectionOversize("内容条数超过检测上限")
         # 半个代理字符编不进 UTF-8，不换掉的话请求发不出去，会被当成引擎故障，连续几次还会触发熔断
         texts = [_LONE.sub("\ufffd", t) for t in texts]
+        began = time.perf_counter()
         try:
             resp = await self.http.post("/v1/detect", json={
                 "items": [{"id": str(i), "text": t} for i, t in enumerate(texts)],
@@ -53,10 +57,14 @@ class DetectionClient:
             if self.failures >= self.max_failures:
                 # 到期后放一个请求过去试探；再失败会立刻重新熔断，因为计数没有清零
                 self.open_until = time.monotonic() + self.open_seconds
+            metrics.DETECT_FAILED.labels("timeout" if isinstance(e, httpx.TimeoutException) else "error").inc()
             raise DetectionUnavailable("检测超时" if isinstance(e, httpx.TimeoutException) else "检测引擎不可用") from e
+        finally:
+            metrics.DETECT_SECONDS.observe(time.perf_counter() - began)
         self.failures = 0
         if data["status"] == "too_large":
             raise DetectionOversize("内容超过检测上限")
         if strict and data["status"] == "partial":
+            metrics.DETECT_FAILED.labels("partial").inc()
             raise DetectionUnavailable("检测模型不可用，只完成了规则检测")
         return data

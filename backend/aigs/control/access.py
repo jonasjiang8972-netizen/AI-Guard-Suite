@@ -44,6 +44,8 @@ class Fn:
     scoped: bool = False
     # 制衡用的，超管也不能改
     locked: bool = False
+    # 只有集团（主租户）才有
+    group: bool = False
     note: str = ""
     # 变更权可以给哪些角色。审计只读，所以默认不含审计
     edit_choices: tuple[str, ...] = (OPERATOR, SYSADMIN, SECADMIN)
@@ -68,6 +70,7 @@ FUNCTIONS: dict[str, Fn] = {
     "adminlog": Fn("查看管理员操作记录", (AUDITOR,), None, locked=True),
     "masking": Fn("脱敏项：哪些应用保存原文、保存几天", (SECADMIN, AUDITOR), (SECADMIN,)),
     "unmask": Fn("未脱敏数据授权", (SECADMIN, AUDITOR), (SECADMIN, AUDITOR), locked=True, note="安全管理员发起，审计管理员确认"),
+    "group": Fn("集团：各租户汇总、新建和停用租户", (SYSADMIN, SECADMIN, AUDITOR, SUPER), (SUPER,), locked=True, group=True, note="只有汇总数字，看不到子公司的明细，也不能改它的策略"),
     "access": Fn("角色分配与权限分派", (SUPER, AUDITOR), (SUPER,), locked=True),
     "commercial": Fn("许可证与模块开关", (SUPER,), (SUPER,), note="变更权固定归受限超级管理员；查看权可以分给指定人员"),
 }
@@ -131,6 +134,7 @@ class Access:
     roles: dict[str, frozenset | None]
     perms: dict[str, dict]
     modules: dict[str, bool]
+    group: bool = True
     _cache: dict = field(default_factory=dict)
 
     def scope(self, fn: str, act: str):
@@ -142,6 +146,8 @@ class Access:
 
     def _scope(self, fn: str, act: str):
         f = FUNCTIONS[fn]
+        if f.group and not self.group:
+            return False
         if f.module and not self.modules[f.module]:
             return False
         got = []
@@ -169,8 +175,8 @@ class Access:
         return out
 
 
-def resolve(c: Connection, user_id: str, idp: list[str]) -> Access:
-    return Access(user_id, roles_of(c, user_id, idp), table(c), modules(c))
+def resolve(c: Connection, user_id: str, idp: list[str], group: bool = True) -> Access:
+    return Access(user_id, roles_of(c, user_id, idp), table(c), modules(c), group)
 
 
 def holds(c: Connection, user_id: str, role: str) -> bool:
@@ -250,7 +256,8 @@ def clash(roles: set[str]) -> str:
     return "系统管理员和安全管理员不能是同一个人" if APART <= roles else ""
 
 
-def assign(store, c: Connection, actor: dict, v: dict) -> str:
+def assign(store, c: Connection, actor: dict, v: dict, dry: bool = False, by: str = "") -> str:
+    """dry：只检查能不能分配，并返回一句说明，提交申请时用。"""
     uid, role = v["user_id"].strip(), v["role"]
     if uid == actor["id"]:
         raise Problem(403, "不能给自己分配角色，请由另一位受限超级管理员操作")
@@ -271,10 +278,13 @@ def assign(store, c: Connection, actor: dict, v: dict) -> str:
         raise Problem(409, "他已经长期拥有这个角色的全部范围")
     aid = uuid.uuid4().hex[:12]
     name = p.name if p else v.get("user_name") or uid
+    where = "全部范围" if v["domains"] is None else "资源域 " + "、".join(v["domains"])
+    text = f"给 {name} 分配{ROLES[role]}（{where}，{'长期' if not v['expires_at'] else '到 ' + v['expires_at'][:16]}）"
+    if dry:
+        return text
     c.execute(insert(t).values(id=aid, user_id=uid, user_name=name, role=role, domains=v["domains"], expires_at=v["expires_at"], reason=v["reason"],
                                granted_by=actor["id"], granted_name=actor["name"], created_at=now_iso()))
-    where = "全部范围" if v["domains"] is None else "资源域 " + "、".join(v["domains"])
-    super_event(store, c, actor, "access.assign", uid, f"给 {name} 分配{ROLES[role]}（{where}，{'长期' if not v['expires_at'] else '到 ' + v['expires_at'][:16]}）：{v['reason']}")
+    super_event(store, c, actor, "access.assign", uid, f"{text}：{v['reason']}" + (f"。确认人：{by}" if by else ""))
     return aid
 
 
@@ -289,7 +299,7 @@ def unassign(store, c: Connection, actor: dict, aid: str, reason: str):
     super_event(store, c, actor, "access.unassign", row.user_id, f"收回 {row.user_name} 的{ROLES[row.role]}：{reason}")
 
 
-def save_perms(store, c: Connection, actor: dict, fn: str, cells: dict, reason: str):
+def save_perms(store, c: Connection, actor: dict, fn: str, cells: dict, reason: str, dry: bool = False, by: str = "") -> str:
     f = FUNCTIONS.get(fn)
     if not f:
         raise Problem(404, "没有这项功能")
@@ -305,15 +315,65 @@ def save_perms(store, c: Connection, actor: dict, fn: str, cells: dict, reason: 
         new[act] = {"roles": [r for r in ROLES if r in cell["roles"]], "users": sorted({u.strip() for u in cell["users"] if u.strip()})}
     saved = doc(c, "perms")
     before = table(c)[fn]
-    db.put_doc(c, db.settings, "perms", {**saved, fn: {**saved.get(fn, {}), **new}})
     text = lambda x: "、".join([*(ROLES[r] for r in x["roles"]), *x["users"]]) or "无"  # noqa: E731
     diff = "；".join(f"{'可变更' if a == 'edit' else '可查看'}：{text(before[a])} → {text(x)}" for a, x in new.items() if text(before[a]) != text(x))
-    super_event(store, c, actor, "access.perms", fn, f"{f.label}。{diff or '没有变化'}。原因：{reason}")
+    if dry:
+        if not diff:
+            raise Problem(409, "没有变化")
+        return f"调整“{f.label}”的权限。{diff}"
+    db.put_doc(c, db.settings, "perms", {**saved, fn: {**saved.get(fn, {}), **new}})
+    super_event(store, c, actor, "access.perms", fn, f"{f.label}。{diff or '没有变化'}。原因：{reason}" + (f"。确认人：{by}" if by else ""))
+    return ""
 
 
-def reset_perms(store, c: Connection, actor: dict, reason: str):
+# ---------- 给人加权限要第二个人确认 ----------
+
+REQUEST_DAYS = 7
+
+
+def ask(store, c: Connection, actor: dict, kind: str, payload: dict, summary: str, target: str, reason: str) -> str:
+    """受限超级管理员提出，另一位受限超级管理员或审计管理员确认后才生效。一个人不能给任何人加权限，包括通过别人给自己加。"""
+    t, rid = db.access_requests, uuid.uuid4().hex[:12]
+    c.execute(insert(t).values(id=rid, kind=kind, payload=payload, summary=summary, reason=reason, status="pending", target=target, requested_by=actor["id"], requested_name=actor["name"], created_at=now_iso()))
+    admin_event(store, c, actor, "perm.request", target, f"{summary}，等待确认：{reason}", request_id=rid)
+    for role in (AUDITOR, SUPER):
+        notify.to_role(store, c, role, "有一项权限变更等待确认", [["发起人", actor["name"]], ["内容", summary], ["理由", reason]], "settings/access/requests")
+    return rid
+
+
+def settle(store, c: Connection, rid: str, approve: bool, actor: dict, comment: str, apply) -> dict:
+    """apply(row, requester, by)：真正去做这件事，返回要告诉页面的内容。"""
+    t = db.access_requests
+    row = c.execute(select(t).where(t.c.id == rid)).first()
+    if not row:
+        raise Problem(404, "没有这条申请")
+    if row.status != "pending":
+        raise Problem(409, "这条申请已经处理过，或已过期")
+    if actor["id"] == row.requested_by and approve:
+        raise Problem(403, "发起人不能自己确认，请由另一位受限超级管理员或审计管理员确认")
+    if actor["id"] == row.target and approve:
+        raise Problem(403, "不能确认给自己的权限")
+    c.execute(update(t).where(t.c.id == rid).values(status="approved" if approve else "rejected", decided_by=actor["id"], decided_name=actor["name"], decided_at=now_iso(), comment=comment))
+    if not approve:
+        admin_event(store, c, actor, "perm.reject", row.target or "", f"{'撤回' if actor['id'] == row.requested_by else '驳回'}：{row.summary}。{comment}", request_id=rid)
+        return {"ok": True}
+    return {"ok": True, **(apply(row, {"id": row.requested_by, "name": row.requested_name, "roles": [SUPER]}, actor["name"]) or {})}
+
+
+def lapse(c: Connection):
+    t = db.access_requests
+    old = (datetime.now(UTC) - timedelta(days=REQUEST_DAYS)).isoformat()
+    c.execute(update(t).where(t.c.status == "pending", t.c.created_at < old).values(status="expired", decided_at=now_iso()))
+
+
+def waiting(c: Connection, user_id: str) -> int:
+    t = db.access_requests
+    return c.execute(select(func.count()).select_from(t).where(t.c.status == "pending", t.c.requested_by != user_id, or_(t.c.target.is_(None), t.c.target != user_id))).scalar() or 0
+
+
+def reset_perms(store, c: Connection, actor: dict, reason: str, by: str = ""):
     db.put_doc(c, db.settings, "perms", {})
-    super_event(store, c, actor, "access.perms", "", f"全部恢复出厂配置。原因：{reason}")
+    super_event(store, c, actor, "access.perms", "", f"全部恢复出厂配置。原因：{reason}" + (f"。确认人：{by}" if by else ""))
 
 
 def save_commercial(store, c: Connection, actor: dict, licence: dict | None, on: dict[str, bool], reason: str):

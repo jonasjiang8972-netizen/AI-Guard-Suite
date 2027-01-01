@@ -1,0 +1,67 @@
+# 告警规则，客户用自己的 Prometheus 加载。阈值是起点，按试运行的数据调整。处置办法见 docs/04-deployment-ops.md 第 8 节。
+groups:
+  - name: aigs
+    rules:
+      - alert: AigsInstanceDown
+        expr: up{job=~"aigs.*"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "{{ $labels.instance }} 抓不到指标超过 1 分钟" }
+      - alert: AigsDetectionBypassed
+        expr: max by (tenant, component) (aigs_detection_breaker_open) == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "{{ $labels.component }} 的检测已熔断，设为放行的应用现在没有检测" }
+      - alert: AigsDetectionFailing
+        expr: sum(rate(aigs_detection_failures_total[5m])) / clamp_min(sum(rate(aigs_detection_seconds_count[5m])), 0.01) > 0.01
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "没有完成的检测超过 1%" }
+      - alert: AigsDetectionSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(aigs_detection_seconds_bucket[5m]))) > 0.15
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "检测耗时 P95 超过 150 毫秒，考虑扩容" }
+      - alert: AigsPolicyStale
+        # -1 表示启动后还没同步过
+        expr: aigs_policy_age_seconds > 300 or aigs_policy_age_seconds < 0
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.component }} 超过 5 分钟没有和控制面同步，新规则和吊销没有生效" }
+      - alert: AigsAuditBacklog
+        expr: aigs_audit_queue_events > 10000
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.component }} 有 {{ $value }} 条审计没有上报" }
+      - alert: AigsAuditDiskError
+        expr: increase(aigs_audit_disk_errors_total[5m]) > 0
+        labels: { severity: critical }
+        annotations: { summary: "{{ $labels.component }} 的审计写不进本地磁盘，先查磁盘空间" }
+      - alert: AigsAuditTampered
+        expr: aigs_audit_chain_ok == 0
+        labels: { severity: critical }
+        annotations: { summary: "租户 {{ $labels.tenant }} 的审计链校验不通过" }
+      - alert: AigsAuditNotVerified
+        expr: time() - aigs_audit_chain_verified_timestamp > 2 * 86400
+        labels: { severity: warning }
+        annotations: { summary: "租户 {{ $labels.tenant }} 两天没有校验审计链" }
+      - alert: AigsSiemLag
+        expr: max by (tenant) (aigs_siem_lag_events) > 5000
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "租户 {{ $labels.tenant }} 有 {{ $value }} 条审计没有转发到 SIEM" }
+      - alert: AigsNoBackgroundWorker
+        expr: sum by (tenant, task) (aigs_lease_held) == 0
+        for: 3m
+        labels: { severity: warning }
+        annotations: { summary: "租户 {{ $labels.tenant }} 的后台任务 {{ $labels.task }} 没有实例在做" }
+      - alert: AigsNotificationFailing
+        expr: max by (tenant) (delta(aigs_deliveries{status="failed"}[1h])) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "租户 {{ $labels.tenant }} 有审批卡片或邮件发不出去" }
+      - alert: AigsHighRiskAlertsOpen
+        expr: max by (tenant) (aigs_open_alerts{risk="high"}) > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations: { summary: "租户 {{ $labels.tenant }} 有高风险告警超过 30 分钟没有处理" }

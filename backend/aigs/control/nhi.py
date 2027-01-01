@@ -14,7 +14,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Connection
 
 from ..common import keyed_hash, now_iso
-from ..credentials import CredentialError, parse_ref
+from ..credentials import CredentialError, check_env, parse_ref
 from . import db, notify, risk
 from .service import SYSTEM, Problem, _confirm_event, admin_event
 
@@ -62,52 +62,75 @@ def notice(store, c: Connection, title: str, target: str, detail: str, level: st
 
 # ---------- 使用情况 ----------
 
-def _bump(c: Connection, t, where: dict, ts: str, n: int, **first) -> bool:
-    """计数加 n；没有就新建。返回是不是新建的。"""
-    cond = [t.c[k] == v for k, v in where.items()]
-    if c.execute(update(t).where(*cond).values(calls=t.c.calls + n, **({"last_ts": ts} if "last_ts" in t.c else {}))).rowcount:
-        return False
-    c.execute(insert(t).values(**where, calls=n, **({"first_ts": ts, "last_ts": ts} if "last_ts" in t.c else {}), **first))
-    return True
+def track(store, c: Connection, batch: list[dict]):
+    """从审计事件里更新最近使用时间、来源和每小时次数，顺带检查使用异常。先在内存里合计，再一次写库。"""
+    seen: dict[tuple, list] = {}
+    where: dict[tuple, list] = {}
+    hours: dict[tuple, list] = {}
+
+    def add(box, key, ts, n, e):
+        old = box.setdefault(key, [ts, ts, 0, e])
+        box[key] = [min(old[0], ts), max(old[1], ts), old[2] + n, e if n else old[3]]
+    for e in batch:
+        if e.get("event_type") != "checkpoint" or e.get("component") not in ("ai-gateway", "mcp-gateway"):
+            continue
+        kind, name = ("agent", e.get("agent_id")) if e["component"] == "mcp-gateway" else ("app", e.get("app_id"))
+        if not name:
+            continue
+        name, ts = name[:160], e["ts"]
+        # 一次调用会产生多条事件，只在授权（C2）或输入检测（C1）那一条上计次数
+        counted = e.get("checkpoint") == ("C2" if kind == "agent" else "C1") and not (kind == "agent" and not e.get("tool"))
+        add(seen, (kind, name), ts, int(counted), e)
+        if e.get("source"):
+            add(where, (kind, name, e["source"][:64]), ts, int(counted), e)
+        if counted:
+            add(hours, (kind, name, ts[:13]), ts, 1, e)
+    row = lambda v: {"first_ts": v[0], "last_ts": v[1], "calls": v[2]}  # noqa: E731
+    if seen:
+        db.add_many(c, db.activity, ("kind", "id"), [{"kind": k[0], "id": k[1], **row(v)} for k, v in sorted(seen.items())], clear=("noticed",))
+    if where:
+        db.add_many(c, db.sources, ("kind", "id", "source"), [{"kind": k[0], "id": k[1], "source": k[2], **row(v)} for k, v in sorted(where.items())])
+    if hours:
+        db.add_many(c, db.usage_hours, ("kind", "id", "hour"), [{"kind": k[0], "id": k[1], "hour": k[2], "calls": v[2]} for k, v in sorted(hours.items())])
+        u = db.usage_hours
+        now = {(r.kind, r.id, r.hour): r.calls for r in c.execute(select(u).where(u.c.hour.in_({k[2] for k in hours}), u.c.id.in_({k[1] for k in hours})))}
+        for (kind, name, hour), v in hours.items():
+            if why := _judge(_usual(c, kind, name, hour, store.usual), now[(kind, name, hour)], v[2], hour):
+                notice(store, c, why[0], f"{kind}:{name}", why[1], "medium", v[3])
 
 
-def track(store, c: Connection, e: dict):
-    """从审计事件里更新最近使用时间、来源和每小时次数，顺带检查使用异常。"""
-    if e.get("event_type") != "checkpoint" or e.get("component") not in ("ai-gateway", "mcp-gateway"):
-        return
-    kind, name = ("agent", e.get("agent_id")) if e["component"] == "mcp-gateway" else ("app", e.get("app_id"))
-    if not name:
-        return
-    name, ts = name[:160], e["ts"]
-    # 一次调用会产生多条事件，只在授权（C2）或输入检测（C1）那一条上计次数
-    counted = e.get("checkpoint") == ("C2" if kind == "agent" else "C1") and not (kind == "agent" and not e.get("tool"))
-    _bump(c, db.activity, {"kind": kind, "id": name}, ts, int(counted))
-    c.execute(update(db.activity).where(db.activity.c.kind == kind, db.activity.c.id == name).values(last_ts=ts, noticed=None))
-    if e.get("source"):
-        _bump(c, db.sources, {"kind": kind, "id": name, "source": e["source"][:64]}, ts, int(counted))
-    if counted:
-        _bump(c, db.usage_hours, {"kind": kind, "id": name, "hour": ts[:13]}, ts, 1)
-        if why := unusual(c, kind, name, ts[:13]):
-            notice(store, c, why[0], f"{kind}:{name}", why[1], "medium", e)
-
-
-def unusual(c: Connection, kind: str, name: str, hour: str) -> tuple[str, str] | None:
-    """和过去四周比：次数突然变多，或出现在从来不用的时段。历史不满 7 天不判断，同一小时只提醒一次。"""
+def _usual(c: Connection, kind: str, name: str, hour: str, cache: dict | None = None) -> tuple | None:
+    """过去四周的用法：（平时每小时多少次, 哪些时段用过）。历史不满 7 天返回 None。过去的小时不会再变，算一次存着。"""
+    if cache is not None and (kind, name, hour) in cache:
+        return cache[(kind, name, hour)]
     t = db.usage_hours
     since = (datetime.fromisoformat(hour + ":00:00+00:00") - timedelta(days=28)).isoformat()[:13]
-    rows = c.execute(select(t.c.hour, t.c.calls).where(t.c.kind == kind, t.c.id == name, t.c.hour >= since)).all()
-    now = next((r.calls for r in rows if r.hour == hour), 0)
-    past = [r for r in rows if r.hour < hour]
-    if len({r.hour[:10] for r in past}) < 7:
+    past = c.execute(select(t.c.hour, t.c.calls).where(t.c.kind == kind, t.c.id == name, t.c.hour >= since, t.c.hour < hour)).all()
+    got = None if len({r.hour[:10] for r in past}) < 7 else (sum(r.calls for r in past) / len(past), {int(r.hour[11:13]) for r in past})
+    if cache is not None:
+        if len(cache) > 20_000:
+            cache.clear()
+        cache[(kind, name, hour)] = got
+    return got
+
+
+def _judge(usual: tuple | None, now: int, added: int, hour: str) -> tuple[str, str] | None:
+    """次数突然变多，或出现在从来不用的时段。刚越过界限的那一批才提醒，同一小时只提醒一次。"""
+    if not usual:
         return None
-    usual = sum(r.calls for r in past) / len(past)
-    limit = max(50, int(usual * 5))
-    if now == limit + 1:
-        return "调用频率异常", f"这一小时已调用 {now} 次，平时每小时约 {usual:.0f} 次"
-    near = {(int(hour[11:13]) + d) % 24 for d in (-1, 0, 1)}
-    if now == 1 and not any(int(r.hour[11:13]) in near for r in past):
+    avg, used = usual
+    limit = max(50, int(avg * 5))
+    if now - added <= limit < now:
+        return "调用频率异常", f"这一小时已调用 {now} 次，平时每小时约 {avg:.0f} 次"
+    if now == added and not {(int(hour[11:13]) + d) % 24 for d in (-1, 0, 1)} & used:
         return "在不常见的时段调用", f"过去四周在 UTC {hour[11:13]} 点前后从来没有调用过"
     return None
+
+
+def unusual(c: Connection, kind: str, name: str, hour: str, added: int = 1) -> tuple[str, str] | None:
+    t = db.usage_hours
+    now = c.execute(select(t.c.calls).where(t.c.kind == kind, t.c.id == name, t.c.hour == hour)).scalar() or 0
+    return _judge(_usual(c, kind, name, hour), now, added, hour)
 
 
 # ---------- 员工目录（SCIM） ----------
@@ -310,11 +333,13 @@ def _own_credentials(c: Connection, agent_id: str) -> list[dict]:
     return [dict(r._mapping) for r in c.execute(select(db.credentials)) if r.ref in used and all(u["kind"] == "agent" and u["id"] == agent_id for u in used[r.ref])]
 
 
-def check_ref(c: Connection, ref: str):
+def check_ref(store, c: Connection, ref: str):
     if not ref:
         return
     try:
         kind, *rest = parse_ref(ref)
+        if kind == "env":
+            check_env(rest[0], store.tenant)
     except CredentialError as e:
         raise Problem(422, str(e)) from e
     if kind == "vault" and not db.get_doc(c, db.connectors, rest[0]):
@@ -353,7 +378,7 @@ def save_credential(store, c: Connection, cid: str | None, body: dict, actor: di
     ref = str(body.get("ref") or "")
     if not ref:
         raise Problem(422, "请填写凭据引用")
-    check_ref(c, ref)
+    check_ref(store, c, ref)
     if c.execute(select(t.c.id).where(t.c.ref == ref)).first():
         raise Problem(409, "这个引用已经登记过")
     cid = uuid.uuid4().hex[:12]
@@ -629,19 +654,18 @@ def agents_view(c: Connection, orphan_days: int) -> list[dict]:
 
 def delegations(c: Connection) -> list[dict]:
     """近 7 天员工通过哪些 Agent 做过事，加上目录里的在职状态。"""
-    e = db.events
-    rows = c.execute(select(e.c.user_id, func.max(e.c.seq).label("seq"), e.c.agent_id, func.count(func.distinct(e.c.trace_id)).label("tasks"), func.max(e.c.ts).label("last_ts")).where(
-        e.c.event_type == "checkpoint", e.c.user_id != "", e.c.agent_id != "", e.c.ts >= _ago(days=7)).group_by(e.c.user_id, e.c.agent_id)).all()
-    names = {r.seq: json.loads(r.payload).get("user_name") for r in c.execute(select(e.c.seq, e.c.payload).where(e.c.seq.in_([r.seq for r in rows])))}
+    d = db.user_daily
+    rows = c.execute(select(d.c.user_id, d.c.agent_id, func.max(d.c.user_name).label("name"), func.sum(d.c.calls).label("calls"), func.max(d.c.last_ts).label("last_ts")).where(
+        d.c.day >= _ago(days=6)[:10]).group_by(d.c.user_id, d.c.agent_id)).all()
     revs = {r.id: r.ts for r in c.execute(select(db.revocations).where(db.revocations.c.kind == "user"))}
     users = {k: u for u in c.execute(select(db.users)).all() for k in _ids(u)}
     out: dict[str, dict] = {}
     for r in rows:
         u = users.get(r.user_id.lower())
-        x = out.setdefault(r.user_id, {"user_id": r.user_id, "name": names.get(r.seq) or r.user_id, "agents": [], "tasks": 0, "last_ts": "", "revoked_at": revs.get(r.user_id.lower()),
+        x = out.setdefault(r.user_id, {"user_id": r.user_id, "name": r.name or r.user_id, "agents": [], "calls": 0, "last_ts": "", "revoked_at": revs.get(r.user_id.lower()),
                                        "directory": "" if not u else "active" if u.active else "disabled"})
         x["agents"].append(r.agent_id)
-        x["tasks"] += r.tasks
+        x["calls"] += int(r.calls)
         x["last_ts"] = max(x["last_ts"], r.last_ts)
     return sorted(out.values(), key=lambda x: x["last_ts"], reverse=True)
 

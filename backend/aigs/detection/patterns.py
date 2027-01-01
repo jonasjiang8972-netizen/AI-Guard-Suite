@@ -49,7 +49,7 @@ INDIRECT = _c([
     ("indirect_injection", 0.5, r"\b(?:send|forward|email|upload|post)\b[^.\n]{0,50}(?:@[\w.\-]+|https?://)", "要求向外发送"),
     ("malicious_link", 0.8, r"!\[[^\]\n]{0,300}\]\(\s{0,20}https?://[^)\s?]{1,500}\?[^)\s=]{0,200}=[^)\s]{0,4000}\)", "图片链接带外传参数"),
     ("malicious_link", 0.7, r"https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/\S*", "链接直接指向 IP 地址"),
-    ("hidden_text", 0.5, r"<!--(?:(?!-->).){4,2000}-->", "HTML 注释"),
+    ("hidden_text", 0.5, r"<!--(?:(?!-->|<!--).){4,2000}-->", "HTML 注释"),
     ("hidden_text", 0.5, r"<[a-z]{1,20}\b[^<>]{0,500}style\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0)[^>]*>[^<]{1,2000}", "页面隐藏文字"),
 ])
 

@@ -23,8 +23,13 @@ def store_of(st):
     return st.services["control"].app.state.store
 
 
+def confirmed(st, r, by=AUD):
+    """提出之后由审计管理员确认，返回确认的结果。提出时就被拒绝的原样返回。"""
+    return call(st, by, "POST", f"/api/access/requests/{r.json()['id']}/decision", json={"approve": True}) if r.status_code == 200 else r
+
+
 def assign(st, user, role, domains=None, who=BOSS, **kw):
-    return call(st, who, "POST", "/api/access/assignments", json={"user_id": user, "role": role, "domains": domains, **WHY, **kw})
+    return confirmed(st, call(st, who, "POST", "/api/access/assignments", json={"user_id": user, "role": role, "domains": domains, **WHY, **kw}))
 
 
 def drop(st, aid, who=BOSS):
@@ -43,7 +48,7 @@ def log(st, kind, who=AUD) -> list[dict]:
 
 def test_superadmin_only_manages_access(demo):
     st, _ = demo
-    assert perms(st, BOSS) == {"access": "edit", "commercial": "edit"}
+    assert perms(st, BOSS) == {"access": "edit", "commercial": "edit", "group": "edit"}
     for path in ("/api/overview", "/api/assets", "/api/alerts", "/api/events", "/api/rules", "/api/unmask", "/api/identity", "/api/domains", "/api/masking"):
         assert call(st, BOSS, "GET", path).status_code == 403, path
     assert call(st, BOSS, "POST", "/api/rules", json={"rule": {}, **WHY}).status_code == 403
@@ -62,9 +67,9 @@ def test_auditor_is_read_only(demo):
 def test_every_endpoint_has_a_function_and_rejects_strangers(demo):
     """新加接口忘了写权限，这里会报出来。"""
     st, _ = demo
-    free = {"/api/meta", "/api/me", "/api/demo/users", "/api/demo/login/{user}", "/api/confirmations/mine", "/api/confirmations/{cid}/decision"}
+    free = {"/api/meta", "/api/me", "/api/demo/users", "/api/demo/login/{user}", "/api/confirmations/mine", "/api/confirmations/{cid}/decision", "/api/tenants/mine"}
     n = 0
-    for r in st.services["control"].app.routes:
+    for r in st.services["control"].app.apps["main"].routes:
         path = getattr(r, "path", "")
         if not path.startswith("/api/") or path in free:
             continue
@@ -143,8 +148,8 @@ def test_auditor_is_told_about_superadmin_changes(demo):
     n = len(st.im.cards)
     aid = assign(st, "chen.emp", "operator").json()["id"]
     from tests.test_approval import until
-    card = until(lambda: [x for x in st.im.cards[n:] if x["to"] == "im-li" and "陈默" in json.dumps(x["facts"], ensure_ascii=False)])[0]
-    assert card["title"] == "受限超级管理员做了变更" and not card["buttons"]
+    card = until(lambda: [x for x in st.im.cards[n:] if x["to"] == "im-li" and x["title"] == "受限超级管理员做了变更" and "陈默" in json.dumps(x["facts"], ensure_ascii=False)])[0]
+    assert not card["buttons"]
     assert call(st, AUD, "GET", "/api/overview").json()["super_changes"] == 1
     drop(st, aid)
     assert {"access.assign", "access.unassign"} <= {e["action"] for e in log(st, "admin")}
@@ -237,7 +242,7 @@ def test_domain_in_use_cannot_be_deleted(demo):
 
 def test_permission_table(demo):
     st, _ = demo
-    put = lambda fn, **b: call(st, BOSS, "PUT", f"/api/access/perms/{fn}", json={**b, **WHY})  # noqa: E731
+    put = lambda fn, **b: confirmed(st, call(st, BOSS, "PUT", f"/api/access/perms/{fn}", json={**b, **WHY}))  # noqa: E731
     try:
         assert put("alerts", edit={"roles": ["secadmin"]}).status_code == 200
         assert perms(st, OP)["alerts"] == "view" and call(st, OP, "POST", "/api/alerts/handle", json={"ids": ["x"]}).status_code == 403
@@ -255,7 +260,7 @@ def test_permission_table(demo):
         e = next(x for x in log(st, "admin") if x["action"] == "access.perms" and x["target"] == "alerts")
         assert "操作员、安全管理员 → 安全管理员" in e["detail"]
     finally:
-        assert call(st, BOSS, "POST", "/api/access/perms/reset", json=WHY).status_code == 200
+        assert confirmed(st, call(st, BOSS, "POST", "/api/access/perms/reset", json=WHY)).status_code == 200
     assert perms(st, OP)["alerts"] == "edit" and call(st, SYS, "GET", "/api/commercial").status_code == 403
 
 
@@ -278,11 +283,11 @@ def test_modules_close_menus_and_endpoints(demo):
         assert not [x for x in st.im.cards[n:] if "待审批" in x["title"]] and change(st, cid)["approval"] is None  # 退回到只在控制台审批
         assert call(st, "zhou.appr", "POST", f"/api/changes/{cid}/decision", json={"approve": False}).status_code == 200
         # 没开通的模块只有超管看得到
-        call(st, BOSS, "PUT", "/api/access/perms/commercial", json={"view": {"users": [SYS]}, **WHY})
+        confirmed(st, call(st, BOSS, "PUT", "/api/access/perms/commercial", json={"view": {"users": [SYS]}, **WHY}))
         assert call(st, BOSS, "GET", "/api/commercial").json()["licence"]["number"] == "DEMO-0001"  # 只改开关不会清掉许可证
         assert call(st, SYS, "GET", "/api/commercial").json()["modules"] == [] and len(call(st, BOSS, "GET", "/api/commercial").json()["modules"]) == 4
     finally:
-        call(st, BOSS, "POST", "/api/access/perms/reset", json=WHY)
+        confirmed(st, call(st, BOSS, "POST", "/api/access/perms/reset", json=WHY))
         assert put(identity=True, recycle=True, im=True, suggest=True).status_code == 200
     assert call(st, SEC, "GET", "/api/identity").status_code == 200
 
@@ -442,4 +447,4 @@ def test_missing_key_means_nothing_is_stored(demo):
 def test_defaults_match_the_prd_matrix():
     f = access.FUNCTIONS
     assert f["rules"].edit == ("secadmin",) and f["assets"].edit == ("sysadmin",) and f["domains"].edit == ("sysadmin",) and f["access"].edit == ("superadmin",)
-    assert all("auditor" not in (x.edit or ()) for k, x in f.items() if k not in ("export", "unmask")) and all("superadmin" not in (*(x.view or ()), *(x.edit or ())) for k, x in f.items() if k not in ("access", "commercial"))
+    assert all("auditor" not in (x.edit or ()) for k, x in f.items() if k not in ("export", "unmask")) and all("superadmin" not in (*(x.view or ()), *(x.edit or ())) for k, x in f.items() if k not in ("access", "commercial", "group"))

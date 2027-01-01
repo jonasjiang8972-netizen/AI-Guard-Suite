@@ -1,5 +1,6 @@
 """控制面业务逻辑：规则版本、测试与审批、告警、资产登记、操作确认。"""
 import json
+import os
 import re
 import secrets
 import uuid
@@ -187,7 +188,7 @@ def _change_facts(c: Connection, v, actor: dict, reason: str) -> list[list[str]]
     sh = shadow_stats(c, v.rule_id, v.version)["total"]
     tested = f"样本 {len(rep.get('rows') or [])} 条" + (f"，误拦 {rep['false_rate']:.0%}" if rep.get("false_rate") is not None else "")
     return [["发起人", actor["name"]], ["规则", f"{new['name']}（版本 {v.version}）"], ["变化", change], ["沙箱测试", tested],
-            ["影子运行", f"看过 {sh['evaluated']} 次，会拦 {sh['stop'] + sh['confirm']} 次"], ["理由", reason]]
+            ["影子运行", f"看过 {sh['evaluated']} 次，会拦 {sh['stop'] + sh['confirm']} 次" + (f"。{short}" if (short := shadow_short(c, v)) else "")], ["理由", reason]]
 
 
 def timeout_change(store, c: Connection, change_id: str):
@@ -369,15 +370,28 @@ def shadow_stats(c: Connection, rule_id: str, version: int) -> dict:
     rows = [dict(x._mapping) for x in c.execute(select(t.c.day, t.c.app_id, *(func.sum(t.c[k]).label(k) for k in keys)).where(
         t.c.rule_id == rule_id, t.c.version == version).group_by(t.c.day, t.c.app_id).order_by(t.c.day, t.c.app_id))]
     return {
-        "since": need_version(c, rule_id, version).shadow_from, "total": {k: sum(x[k] for x in rows) for k in keys}, "rows": rows,
+        "since": (v := need_version(c, rule_id, version)).shadow_from, "short": shadow_short(c, v), "total": {k: sum(x[k] for x in rows) for k in keys}, "rows": rows,
         "records": [dict(x._mapping) for x in c.execute(select(r).where(r.c.rule_id == rule_id, r.c.version == version).order_by(r.c.ts.desc()).limit(50))]}
+
+
+def shadow_short(c: Connection, v) -> str:
+    """影子运行的数据够不够下结论。只提示，不拦：流量很少的工具可能永远到不了这个量，由审批人判断。"""
+    t, want, days = db.shadow_counts, int(os.environ.get("AIGS_SHADOW_MIN_REQUESTS", "500")), int(os.environ.get("AIGS_SHADOW_MIN_DAYS", "3"))
+    if not v.shadow_from:
+        return ""
+    seen = c.execute(select(func.coalesce(func.sum(t.c.evaluated), 0)).where(t.c.rule_id == v.rule_id, t.c.version == v.version)).scalar()
+    ran = (datetime.now(UTC) - datetime.fromisoformat(v.shadow_from)).total_seconds() / 86400
+    short = [x for x in (f"只看过 {seen} 次请求（建议至少 {want} 次）" if seen < want else "", f"只跑了 {ran:.1f} 天（建议至少 {days} 天）" if ran < days else "") if x]
+    return "影子运行的数据偏少：" + "，".join(short) if short else ""
 
 
 # ---------- 下发 ----------
 
 def bundle(store, c: Connection) -> Bundle:
     from . import nhi
+    from .tenants import info
     return Bundle(
+        tenant=info(c),
         revision=int(store.get_kv(c, "revision", "0")), generated_at=now_iso(), apps=[App(**x) for x in db.all_docs(c, db.apps)],
         agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c),
         connectors=[Connector(**x) for x in db.all_docs(c, db.connectors)],
@@ -394,70 +408,116 @@ def _public(server: dict) -> dict:
 # ---------- 事件入库 ----------
 
 def ingest(store, batch: list[dict]) -> int:
+    """网关上报的一批事件。整批合起来写：高峰时每秒几百条，逐条写库跟不上。"""
     from . import nhi
-    n = 0
+    shadow: dict[str, list[dict]] = {"shadow_counts": [], "shadow_record": []}
+    events, snaps, boxes = [], {}, {}
+    for e in batch:
+        if e.get("event_type") in shadow:
+            shadow[e.pop("event_type")].append(e)
+            continue
+        if snap := e.pop("tool_snapshot", None):
+            snaps[e["id"]] = snap
+        if box := e.pop("original", None):
+            boxes[e["id"]] = box
+        events.append(e)
     with store.write() as c:
-        for e in batch:
-            if e.get("event_type") in ("shadow_counts", "shadow_record"):
-                t = db.shadow_counts if e.pop("event_type") == "shadow_counts" else db.shadow_records
-                if not c.execute(select(t.c.id).where(t.c.id == e["id"])).first():
-                    c.execute(insert(t).values(**{k: v for k, v in e.items() if k in t.c}))
-                continue
-            snap, box = e.pop("tool_snapshot", None), e.pop("original", None)
-            days = int((db.get_doc(c, db.apps, e.get("app_id") or "") or {}).get("keep_original_days") or 0) if box else 0
-            if days:
-                e["has_original"] = True  # 密文不进审计链，也不转发 SIEM，这里只留个标记
-            if not store.append_event(c, e):
-                continue
-            if days:
-                until = (datetime.fromisoformat(e["ts"]) + timedelta(days=days)).isoformat()
-                c.execute(insert(db.originals).values(event_id=e["id"], app_id=e["app_id"], trace_id=e.get("trace_id"), ts=e["ts"], expires_at=until, **{k: box[k] for k in ("kid", "nonce", "data", "cut")}))
-            n += 1
-            for h in e.get("hits") or []:
-                c.execute(insert(db.rule_hits).values(event_id=e["id"], rule_id=h["rule_id"], ts=e["ts"], mode=h["mode"], enforced=h["enforced"]))
-            _discover(c, e)
-            nhi.track(store, c, e)
-            _alert(c, e)
-            if snap:
-                _tool_changed(store, c, snap)
-    return n
+        for kind, rows in shadow.items():
+            t = db.shadow_counts if kind == "shadow_counts" else db.shadow_records
+            if rows:
+                known = set(c.execute(select(t.c.id).where(t.c.id.in_([e["id"] for e in rows]))).scalars())
+                new = {e["id"]: {k.name: e.get(k.name) for k in t.c} for e in rows if e["id"] not in known}
+                db.insert_many(c, t, list(new.values()))
+        if not events:
+            return 0
+        apps, servers = ({d["id"]: d for d in db.all_docs(c, t)} for t in (db.apps, db.servers))
+        keep = {}
+        for e in events:
+            if e["id"] in boxes and (days := int((apps.get(e.get("app_id") or "") or {}).get("keep_original_days") or 0)):
+                e["has_original"], keep[e["id"]] = True, days  # 密文不进审计链，也不转发 SIEM，这里只留个标记
+        fresh = store.append_events(c, events)
+        db.insert_many(c, db.originals, [{
+            "event_id": e["id"], "app_id": e["app_id"], "trace_id": e.get("trace_id"), "ts": e["ts"], "expires_at": (datetime.fromisoformat(e["ts"]) + timedelta(days=keep[e["id"]])).isoformat(),
+            **{k: boxes[e["id"]][k] for k in ("kid", "nonce", "data", "cut")}} for e in fresh if e["id"] in keep])
+        db.insert_many(c, db.rule_hits, [{"event_id": e["id"], "rule_id": h["rule_id"], "ts": e["ts"], "mode": h["mode"], "enforced": h["enforced"]} for e in fresh for h in e.get("hits") or []])
+        _daily(c, fresh)
+        _discover(c, fresh)
+        nhi.track(store, c, fresh)
+        _alert(c, fresh, apps, servers)
+        for e in fresh:
+            if e["id"] in snaps:
+                _tool_changed(store, c, snaps[e["id"]])
+    return len(fresh)
 
 
-def _discover(c: Connection, e: dict):
-    if e.get("rule_id") == "c0.unregistered-server":
-        kind, name = "mcp_server", e["server"]
-    elif e.get("rule_id") == "c2.shadow-agent":
-        kind, name = "agent", e.get("agent_id") or f"匿名调用（{e['server']}）"
-    else:
+def _daily(c: Connection, batch: list[dict]):
+    keys, calls, users = ("day", "checkpoint", "decision", "effect", "app_id", "agent_id", "server"), {}, {}
+    for e in batch:
+        if e.get("event_type") != "checkpoint":
+            continue
+        k = (e["ts"][:10], *(e.get(x) or "" for x in keys[1:]))
+        old = calls.get(k)
+        calls[k] = {**dict(zip(keys, k, strict=True)), "calls": (old["calls"] if old else 0) + 1, "last_ts": max(e["ts"], old["last_ts"] if old else "")}
+        if e.get("user_id") and e.get("agent_id"):
+            k = (e["ts"][:10], e["user_id"], e["agent_id"])
+            old = users.get(k)
+            # 一次工具调用有好几条记录，只在授权那一条上计次数
+            users[k] = {"day": k[0], "user_id": k[1], "agent_id": k[2], "user_name": e.get("user_name") or "", "calls": (old["calls"] if old else 0) + int(e.get("checkpoint") == "C2"),
+                        "last_ts": max(e["ts"], old["last_ts"] if old else "")}
+    db.add_many(c, db.event_daily, keys, [calls[k] for k in sorted(calls)])
+    db.add_many(c, db.user_daily, ("day", "user_id", "agent_id"), [users[k] for k in sorted(users)], latest=("last_ts", "user_name"))
+
+
+def _discover(c: Connection, batch: list[dict]):
+    found: dict[str, dict] = {}
+    for e in batch:
+        if e.get("rule_id") == "c0.unregistered-server":
+            kind, name = "mcp_server", e["server"]
+        elif e.get("rule_id") == "c2.shadow-agent":
+            kind, name = "agent", e.get("agent_id") or f"匿名调用（{e['server']}）"
+        else:
+            continue
+        key = f"{kind}:{name}"[:200]
+        old = found.get(key)
+        found[key] = {"key": key, "kind": kind, "name": name, "source": "MCP 网关", "status": "new", "count": (old["count"] if old else 0) + 1,
+                      "first_ts": old["first_ts"] if old else e["ts"], "last_ts": e["ts"], "detail": e.get("detail", "")}
+    if found:
+        db.add_many(c, db.discovered, ("key",), list(found.values()), add="count", latest=("last_ts", "detail"))
+
+
+def _alert(c: Connection, batch: list[dict], apps: dict, servers: dict):
+    """同一种情况合成一条告警，只加次数。"""
+    groups: dict[str, list] = {}
+    for e in batch:
+        if e.get("event_type") != "checkpoint" or e.get("effect") == "pending":
+            continue
+        failed = e.get("effect") in ("fail_open", "fail_closed")
+        hard = e.get("effect") == "blocked" and not e.get("rule_id")
+        bad = e.get("decision") in ("deny", "confirm", "strip") and e.get("mode") in ("alert", "block")
+        log_only = e.get("mode") == "alert" and e.get("hits")
+        if not (failed or hard or bad or log_only or e.get("rule_id") in ALWAYS_ALERT):
+            continue
+        title = ("检测不可用，按故障策略放行" if e["effect"] == "fail_open" else "检测不可用，按故障策略拒绝") if failed else e.get("rule_name") or e.get("detail") or "拦截"
+        key = "|".join(str(e.get(k) or "") for k in ("rule_id", "effect", "app_id", "agent_id", "user_id", "server", "tool")) + ("" if e.get("rule_id") else "|" + title)
+        g = groups.setdefault(key, [0, e["ts"], title, e])
+        g[0], g[3] = g[0] + 1, e
+    if not groups:
         return
-    d, key = db.discovered, f"{kind}:{name}"[:200]
-    if c.execute(update(d).where(d.c.key == key).values(count=d.c.count + 1, last_ts=e["ts"], detail=e.get("detail", ""))).rowcount == 0:
-        c.execute(insert(d).values(key=key, kind=kind, name=name, source="MCP 网关", status="new", count=1, first_ts=e["ts"], last_ts=e["ts"], detail=e.get("detail", "")))
-
-
-def _alert(c: Connection, e: dict):
-    if e.get("event_type") != "checkpoint" or e.get("effect") == "pending":
-        return
-    failed = e.get("effect") in ("fail_open", "fail_closed")
-    hard = e.get("effect") == "blocked" and not e.get("rule_id")
-    bad = e.get("decision") in ("deny", "confirm", "strip") and e.get("mode") in ("alert", "block")
-    log_only = e.get("mode") == "alert" and e.get("hits")
-    if not (failed or hard or bad or log_only or e.get("rule_id") in ALWAYS_ALERT):
-        return
-    title = ("检测不可用，按故障策略放行" if e["effect"] == "fail_open" else "检测不可用，按故障策略拒绝") if failed else e.get("rule_name") or e.get("detail") or "拦截"
-    key = "|".join(str(e.get(k) or "") for k in ("rule_id", "effect", "app_id", "agent_id", "user_id", "server", "tool")) + ("" if e.get("rule_id") else "|" + title)
     a = db.alerts
-    row = c.execute(select(a.c.id).where(a.c.key == key, a.c.status.in_(["open", "reviewing"]))).first()
-    r = risk.assess(e, db.get_doc(c, db.servers, e.get("server") or ""), db.get_doc(c, db.apps, e.get("app_id") or ""))
-    common = {"last_ts": e["ts"], "trace_id": e.get("trace_id"), "event_id": e["id"], "risk": r["risk"], "suggestion": r["suggestion"], "risk_reason": r["reason"],
-              "factors": r["factors"], "covered_by": r["covered_by"], "signature": r["signature"]}
-    if row:
-        c.execute(update(a).where(a.c.id == row.id).values(count=a.c.count + 1, **common))
-    else:
-        c.execute(insert(a).values(
-            id=uuid.uuid4().hex[:12], key=key, status="open", severity=e.get("severity") or "medium", rule_id=e.get("rule_id"), rule_name=e.get("rule_name"),
-            checkpoint=e.get("checkpoint"), title=title, app_id=e.get("app_id"), agent_id=e.get("agent_id"), user_name=e.get("user_name"),
-            server=e.get("server"), tool=e.get("tool"), mode=e.get("mode"), effect=e.get("effect"), count=1, first_ts=e["ts"], **common))
+    live = {r.key: r.id for r in c.execute(select(a.c.key, a.c.id).where(a.c.key.in_(list(groups)), a.c.status.in_(["open", "reviewing"])))}
+    new = []
+    for key, (n, first, title, e) in groups.items():
+        r = risk.assess(e, servers.get(e.get("server") or ""), apps.get(e.get("app_id") or ""))
+        common = {"last_ts": e["ts"], "trace_id": e.get("trace_id"), "event_id": e["id"], "risk": r["risk"], "suggestion": r["suggestion"], "risk_reason": r["reason"],
+                  "factors": r["factors"], "covered_by": r["covered_by"], "signature": r["signature"]}
+        if key in live:
+            c.execute(update(a).where(a.c.id == live[key]).values(count=a.c.count + n, **common))
+        else:
+            new.append({
+                "id": uuid.uuid4().hex[:12], "key": key, "status": "open", "severity": e.get("severity") or "medium", "rule_id": e.get("rule_id"), "rule_name": e.get("rule_name"),
+                "checkpoint": e.get("checkpoint"), "title": title, "app_id": e.get("app_id"), "agent_id": e.get("agent_id"), "user_name": e.get("user_name"),
+                "server": e.get("server"), "tool": e.get("tool"), "mode": e.get("mode"), "effect": e.get("effect"), "count": n, "first_ts": first, **common})
+    db.insert_many(c, a, new)
 
 
 # ---------- 告警处理 ----------
@@ -623,15 +683,15 @@ def _channels_down(c: Connection) -> list[str]:
 
 
 def overview(c: Connection, scope) -> dict:
-    e, since = db.events, (datetime.now(UTC) - timedelta(days=7)).isoformat()
+    e, d, since = db.events, db.event_daily, (datetime.now(UTC) - timedelta(days=6)).isoformat()[:10]
+    mine = scope.cond(d)
+    rows = c.execute(select(d.c.day.label("d"), d.c.checkpoint, d.c.decision, d.c.effect, func.sum(d.c.calls).label("n")).where(d.c.day >= since, *mine)
+                     .group_by(d.c.day, d.c.checkpoint, d.c.decision, d.c.effect)).all()
     cp = and_(e.c.event_type == "checkpoint", *scope.cond(e))
-    day = func.substr(e.c.ts, 1, 10)
-    rows = c.execute(select(day.label("d"), e.c.checkpoint, e.c.decision, e.c.effect, func.count().label("n")).where(cp, e.c.ts >= since)
-                     .group_by(day, e.c.checkpoint, e.c.decision, e.c.effect)).all()
     lat = sorted(c.execute(select(e.c.latency_ms).where(cp, e.c.latency_ms.is_not(None), e.c.ts >= since).order_by(e.c.seq.desc()).limit(5000)).scalars())
     count = lambda q: c.execute(q).scalar() or 0  # noqa: E731
     return {
-        "series": [dict(r._mapping) for r in rows],
+        "series": [{**dict(r._mapping), "n": int(r.n)} for r in rows],
         "latency_p95": round(lat[int(len(lat) * 0.95)], 1) if lat else None,
         "open_alerts": count(select(func.count()).select_from(db.alerts).where(db.alerts.c.status == "open", *scope.cond(db.alerts))),
         "pending_changes": count(select(func.count()).select_from(db.changes).where(db.changes.c.status == "pending")),
@@ -639,6 +699,6 @@ def overview(c: Connection, scope) -> dict:
         "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")) if scope.all else 0,
         "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) if scope.has("servers", s["id"]) for t in s["tools"]),
         "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps) if scope.has("apps", a["id"])],
-        "last_by_app": {r[0]: r[1] for r in c.execute(select(e.c.app_id, func.max(e.c.ts)).where(cp).group_by(e.c.app_id)) if r[0]},
+        "last_by_app": {r[0]: r[1] for r in c.execute(select(d.c.app_id, func.max(d.c.last_ts)).where(*mine).group_by(d.c.app_id)) if r[0]},
         "components": [dict(r._mapping) for r in c.execute(select(db.heartbeats))],
     }

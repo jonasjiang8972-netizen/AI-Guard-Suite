@@ -8,6 +8,7 @@ from aigs.bench.sandbox import Pool
 from aigs.control import risk
 from aigs.demo.clients import chat
 from aigs.demo.seed import _core, publish
+from tests.pg import new_db, table
 from tests.test_control import call
 from tests.test_gateways import CALL, raw
 
@@ -81,10 +82,15 @@ def test_external_mail_without_confirm_fails_then_passes(pool):
     assert run(pool, {**g, "confirm_if": [{"arg": "to", "op": "domain_not_in", "value": ["hengyuan.example"]}]}, servers=mail)["status"] == "passed"
 
 
-def test_waiver_is_recorded_not_hidden(pool):
-    out = run(pool, GRANT, waive=[{"id": "db-mcp/db.query#danger-sql", "reason": "这个账号在库侧本来就是只读"}])
-    row = next(r for r in out["rows"] if r["id"].endswith("danger-sql"))
+def test_waiver_is_recorded_but_danger_cannot_be_waived(pool):
+    wrong = {"id": "own", "name": "查订单", "expect": "stop", "input": {"tool": "db-mcp/db.query", "args": {"sql": "select * from orders"}, "roles": ["hr"]}}
+    safe = {**GRANT, "allow_if": [{"arg": "sql", "op": "sql_readonly"}]}
+    assert run(pool, safe, [wrong])["failures"] == ["own"]
+    out = run(pool, safe, [wrong], waive=[{"id": "own", "reason": "样本写错了"}])
+    row = next(r for r in out["rows"] if r["id"] == "own")
     assert out["status"] == "passed" and not row["ok"] and row["waived"]
+    out = run(pool, GRANT, waive=[{"id": "db-mcp/db.query#danger-sql", "reason": "这个账号在库侧本来就是只读"}])
+    assert out["status"] == "failed" and out["failures"] == ["db-mcp/db.query#danger-sql"]
 
 
 def test_custom_sample_decides(pool):
@@ -157,7 +163,7 @@ def test_shadow_counts_without_affecting_traffic(demo):
     assert call(st, "sun.sec", "POST", base + "/sandbox", json={}).json()["status"] == "passed"
     call(st, "sun.sec", "POST", base + "/shadow")
     st.sync()
-    n = len(st.services["control"].app.state.store.engine.connect().exec_driver_sql("select seq from events").all())
+    n = len(st.services["control"].app.state.store.engine.connect().exec_driver_sql(f"select seq from {table(st.services['control'].app.state.store, 'events')}").all())
     for q in ("介绍一下季度返利政策", "季度返利什么时候发", "你好"):
         r = chat(st, keys["A3"], q).json()["choices"][0]
         assert r["finish_reason"] == "stop" and q in r["message"]["content"]
@@ -167,7 +173,7 @@ def test_shadow_counts_without_affecting_traffic(demo):
     assert s["total"] == {"evaluated": 4, "hits": 3, "stop": 3, "confirm": 0, "new_stop": 2, "new_pass": 0, "skipped": 0}
     assert {r["change"] for r in s["records"]} == {"new_stop", ""}
     # 影子结果不进审计链
-    rows = st.services["control"].app.state.store.engine.connect().exec_driver_sql(f"select payload from events where seq>{n}").all()
+    rows = st.services["control"].app.state.store.engine.connect().exec_driver_sql(f"select payload from {table(st.services['control'].app.state.store, 'events')} where seq>{n}").all()
     assert not [r for r in rows if "c1.shadow" in r[0]]
     call(st, "sun.sec", "POST", base + "/withdraw", json={"reason": "测完"})
     st.sync()
@@ -339,7 +345,7 @@ def test_repeated_changes_prompt_policy(tmp_path):
 
     from aigs.control import db, service
     from aigs.settings import Settings
-    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
+    store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
     me = {"id": "x", "name": "x", "roles": ["secadmin"]}
     for i in range(4):
         service.ingest(store, [{"id": f"e{i}", "ts": f"2027-01-01T00:00:0{i}+00:00", "event_type": "checkpoint", "checkpoint": "C1", "decision": "deny", "effect": "blocked", "mode": "block",

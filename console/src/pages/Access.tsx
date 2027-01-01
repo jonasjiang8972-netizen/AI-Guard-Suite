@@ -8,7 +8,7 @@ export const ROLE: Record<string, string> = { operator: '操作员', sysadmin: '
 const DOMAIN: Record<string, string> = { idc: 'IDC 机房', cloud: '云账号或 VPC', endpoint: '终端组', other: '其他' }
 
 /** 填表、提交、显示错误，几个弹窗都一样。 */
-function Dialog({ title, ok = '保存', init, save, done, onClose, children, width = 640 }: { title: string; ok?: string; init?: any; save: (v: any) => Promise<unknown>; done: string; onClose: () => void; children: ReactNode | ((v: any) => ReactNode); width?: number }) {
+export function Dialog({ title, ok = '保存', init, save, done, onClose, children, width = 640 }: { title: string; ok?: string; init?: any; save: (v: any) => Promise<unknown>; done: string; onClose: () => void; children: ReactNode | ((v: any) => ReactNode); width?: number }) {
   const [form] = Form.useForm(), [error, setError] = useState(''), [busy, setBusy] = useState(false), toast = useToast(), [v, setV] = useState<any>(init ?? {})
   async function submit() {
     let x: any
@@ -19,7 +19,7 @@ function Dialog({ title, ok = '保存', init, save, done, onClose, children, wid
   return <Modal visible title={title} okText={ok} confirmLoading={busy} onOk={submit} onCancel={onClose} style={{ width, maxWidth: '94vw' }} unmountOnExit>
     <Form form={form} layout="vertical" initialValues={init} onValuesChange={(_, all) => setV({ ...all })}>{typeof children === 'function' ? children(v) : children}</Form><Failed error={error} /></Modal>
 }
-const need = (message: string) => [{ required: true, message }]
+export const need = (message: string) => [{ required: true, message }]
 
 // ---------- 角色分配（P-12） ----------
 
@@ -41,11 +41,26 @@ function Roles({ user }: { user: User }) {
         impact: <p>{p?.idp_roles?.includes(a.role) ? <span className="caution">他在身份系统里也有这个角色。收回后以身份系统为准，范围变成全部。要彻底拿掉，请到身份系统里改。</span> : '收回后他不再有这个角色，已经打开的页面也会立即失去权限。'}记录会保留。</p>, run: async reason => { await api(`/api/access/assignments/${a.id}/revoke`, 'POST', { reason }); reload() } }) }}>收回</Button> }] : [])]} />
     <div style={{ marginTop: 24 }}><Title>登录过的人</Title></div>
     <Table rowKey="id" data={d.people} pagination={pages(10, true)} scroll={{ x: 760 }} columns={[{ title: '人员', render: (_, p: any) => <>{p.name}<div className="mono muted">{p.id}</div></> }, { title: '身份系统给的角色', render: (_, p: any) => p.idp_roles?.map((r: string) => ROLE[r]).join('、') || <span className="muted">没有</span> }, { title: '现在生效的角色', render: (_, p: any) => p.roles.map((r: string) => ROLE[r]).join('、') || <span className="muted">没有</span> }, { title: '最近登录', dataIndex: 'last_seen', width: 150, render: v => <Time v={v} /> }]} />
-    {adding && <Dialog title="分配角色" ok="分配" done="已分配，立即生效" onClose={() => setAdding(false)} init={{ role: 'operator', all: true, domains: [] }} save={async v => { await api('/api/access/assignments', 'POST', { user_id: v.user_id, role: v.role, domains: v.all || !d.scopable.includes(v.role) ? null : v.domains, expires_at: v.expires_at ? new Date(String(v.expires_at).replace(' ', 'T')).toISOString() : '', reason: v.reason }); reload() }}>{(v: any) => <>
+    {adding && <Dialog title="分配角色" ok="提交" done="已提交，等另一位受限超级管理员或审计管理员确认" onClose={() => setAdding(false)} init={{ role: 'operator', all: true, domains: [] }} save={async v => { await api('/api/access/assignments', 'POST', { user_id: v.user_id, role: v.role, domains: v.all || !d.scopable.includes(v.role) ? null : v.domains, expires_at: v.expires_at ? new Date(String(v.expires_at).replace(' ', 'T')).toISOString() : '', reason: v.reason }); reload() }}>{(v: any) => <>
       <Form.Item label="人员" field="user_id" extra="可以选登录过的人，也可以直接输入他在身份系统里的编号（令牌里的 sub）" rules={need('请选择或输入人员')}><Select showSearch allowCreate placeholder="姓名或编号" filterOption={(s, o: any) => `${o.props.value}${o.props.children}`.toLowerCase().includes(s.toLowerCase())} options={d.people.filter((p: any) => p.id !== user.id).map((p: any) => ({ value: p.id, label: `${p.name}（${p.id}）` }))} /></Form.Item>
       <Form.Item label="角色" field="role"><Select options={options(ROLE)} /></Form.Item>
       {d.scopable.includes(v.role) ? <><Form.Item label="范围" field="all"><Radio.Group type="button" options={[{ value: true, label: '全部' }, { value: false, label: '指定资源域' }]} /></Form.Item>{!v.all && <Form.Item field="domains" extra="只能看到和处理这些资源域里的资产、事件和审计。改规则、身份与令牌这类对全平台生效的功能用不了。" rules={need('请选资源域')}><Select mode="multiple" placeholder="选资源域" options={d.domains.map((x: any) => ({ value: x.id, label: x.name }))} /></Form.Item>}</> : <p className="muted" style={{ marginBottom: 20 }}>{ROLE[v.role]}管的是整个平台，没有范围限制。</p>}
       <Form.Item label="有效期" field="expires_at" extra="不填表示长期有效"><DatePicker showTime style={{ width: '100%' }} disabledDate={x => x.isBefore(Date.now() - 86400000)} /></Form.Item><Reason /></>}</Dialog>}</>
+}
+
+// ---------- 待确认的权限变更（P-12） ----------
+
+const ASK: Record<string, [string, any]> = { pending: ['待确认', 'warning'], approved: ['已确认', 'success'], rejected: ['没有通过', 'default'], expired: ['过期作废', 'default'] }
+
+function Requests({ user }: { user: User }) {
+  const { data: d, error, reload } = useData<any[]>('/api/access/requests', 5000), ask = useAsk()
+  if (!d) return <><Failed error={error} retry={reload} />{!error && <Skeleton animation />}</>
+  const decide = (r: any, approve: boolean, back = false) => ask({ title: approve ? '确认变更' : back ? '撤回申请' : '驳回申请', action: approve ? '确认' : back ? '撤回' : '驳回', danger: approve, needReason: !approve, done: approve ? '已确认，立即生效' : back ? '已撤回' : '已驳回',
+    impact: <p>{r.summary}{approve ? '。确认后立即生效。' : '。这次变更不会生效。'}</p>, run: async comment => { await api(`/api/access/requests/${r.id}/decision`, 'POST', { approve, comment: comment ?? '' }); reload() } })
+  return <><Failed error={error} retry={reload} /><p className="muted" style={{ marginBottom: 16 }}>分配角色、调整权限、新建租户，都由受限超级管理员提出，另一位受限超级管理员或审计管理员确认后生效。收回角色不用确认。7 天没人确认自动作废。</p>
+    <Table rowKey="id" data={d} pagination={pages()} scroll={{ x: 900 }} noDataElement={<Empty description="没有申请" />} columns={[{ title: '内容', render: (_, r: any) => <>{r.summary}<div className="muted">{r.reason}</div></> }, { title: '发起', width: 190, render: (_, r: any) => <>{r.requested_name}，<Time v={r.created_at} /></> },
+      { title: '状态', width: 200, render: (_, r: any) => <><Badge status={ASK[r.status][1]} text={ASK[r.status][0]} />{r.decided_name && <div className="muted">{r.decided_name}，<Time v={r.decided_at} /></div>}{r.comment && <div className="muted">{r.comment}</div>}</> },
+      { title: '操作', width: 130, render: (_, r: any) => r.status === 'pending' && (r.requested_by === user.id ? <Button type="text" size="small" onClick={() => decide(r, false, true)}>撤回</Button> : r.target === user.id ? <span className="muted">要由别人确认</span> : <><Button type="text" size="small" onClick={() => decide(r, true)}>确认</Button><Button type="text" size="small" status="danger" onClick={() => decide(r, false)}>驳回</Button></>) }]} /></>
 }
 
 // ---------- 双人授权（P-12） ----------
@@ -103,10 +118,10 @@ function Perms({ user }: { user: User }) {
   if (!d) return <><Failed error={error} retry={reload} />{!error && <Skeleton animation />}</>
   const who = (id: string) => d.people.find((p: any) => p.id === id)?.name ?? id, same = (a: any, b: any) => JSON.stringify([[...a.roles].sort(), a.users]) === JSON.stringify([[...b.roles].sort(), b.users])
   const changed = (f: any) => !same(f.view, f.default.view) || !same(f.edit, f.default.edit), cell = (f: any, a: 'view' | 'edit') => !(a === 'view' ? f.has_view : f.has_edit || f.edit.roles.length) ? <span className="muted">不适用</span> : names({ roles: f[a].roles, users: f[a].users.map(who) }) || <span className="caution">没有人</span>
-  return <><Failed error={error} retry={reload} /><div className="toolbar"><span className="muted">能变更的人也能查看。改动立即生效，并通知审计管理员。</span>{edit && d.functions.some(changed) && <Button onClick={() => ask({ title: '恢复出厂配置', action: '恢复', danger: true, done: '已恢复出厂配置', impact: <p>{d.functions.filter(changed).map((f: any) => f.label).join('、')} 会变回出厂配置。角色分配不受影响。</p>, run: async reason => { await api('/api/access/perms/reset', 'POST', { reason }); reload() } })}>恢复出厂配置</Button>}</div>
+  return <><Failed error={error} retry={reload} /><div className="toolbar"><span className="muted">能变更的人也能查看。改动要由另一位受限超级管理员或审计管理员确认后才生效。</span>{edit && d.functions.some(changed) && <Button onClick={() => ask({ title: '恢复出厂配置', action: '恢复', danger: true, done: '已提交，等待确认', impact: <p>{d.functions.filter(changed).map((f: any) => f.label).join('、')} 会变回出厂配置。角色分配不受影响。</p>, run: async reason => { await api('/api/access/perms/reset', 'POST', { reason }); reload() } })}>恢复出厂配置</Button>}</div>
     <Table rowKey="id" data={d.functions} pagination={false} scroll={{ x: 900 }} columns={[{ title: '功能', render: (_, f: any) => <>{f.label}{changed(f) && <> <Tooltip content={`出厂配置：可查看 ${names(f.default.view) || '无'}；可变更 ${names(f.default.edit) || '无'}`}><Tag size="small" color="orange">已调整</Tag></Tooltip></>}{f.note && <div className="muted">{f.note}</div>}</> }, { title: '可查看', render: (_, f: any) => cell(f, 'view') }, { title: '可变更', render: (_, f: any) => cell(f, 'edit') },
       ...(edit ? [{ title: '操作', width: 90, render: (_: any, f: any) => f.locked ? <Tooltip content="关系到权限制衡，不能调整"><IconLock style={{ color: 'var(--color-text-3)' }} aria-label="不能调整" /></Tooltip> : <Button type="text" size="small" onClick={() => setSel(f)}>调整</Button> }] : [])]} />
-    {sel && <Dialog title={`调整：${sel.label}`} done="已调整，立即生效" onClose={() => setSel(null)} init={{ vr: sel.view.roles, vu: sel.view.users, er: sel.edit.roles, eu: sel.edit.users }} save={async v => { await api(`/api/access/perms/${sel.id}`, 'PUT', { ...(sel.has_view ? { view: { roles: v.vr ?? [], users: v.vu ?? [] } } : {}), ...(sel.has_edit ? { edit: { roles: v.er ?? [], users: v.eu ?? [] } } : {}), reason: v.reason }); reload() }}>
+    {sel && <Dialog title={`调整：${sel.label}`} ok="提交" done="已提交，等另一位受限超级管理员或审计管理员确认" onClose={() => setSel(null)} init={{ vr: sel.view.roles, vu: sel.view.users, er: sel.edit.roles, eu: sel.edit.users }} save={async v => { await api(`/api/access/perms/${sel.id}`, 'PUT', { ...(sel.has_view ? { view: { roles: v.vr ?? [], users: v.vu ?? [] } } : {}), ...(sel.has_edit ? { edit: { roles: v.er ?? [], users: v.eu ?? [] } } : {}), reason: v.reason }); reload() }}>
       {([['view', 'v', '可查看'], ['edit', 'e', '可变更']] as const).filter(([a]) => sel[`has_${a}`]).map(([a, k, l]) => <div key={a}><Form.Item label={`${l}的角色`} field={`${k}r`}><Checkbox.Group options={sel[`${a}_choices`].map((r: string) => ({ value: r, label: ROLE[r] }))} /></Form.Item>
         <Form.Item label={`${l}的指定人员`} field={`${k}u`} extra={a === 'edit' ? '指定人员不受资源域限制。审计管理员和受限超级管理员指定了也不能变更。' : undefined}><Select mode="multiple" allowCreate placeholder="可以不填" options={d.people.map((p: any) => ({ value: p.id, label: p.name }))} /></Form.Item></div>)}<Reason /></Dialog>}</>
 }
@@ -139,7 +154,7 @@ function Domains({ user }: { user: User }) {
 }
 
 type Tab = [id: string, label: string, fn: string, view: (p: { user: User }) => ReactNode]
-const ACCESS: Tab[] = [['roles', '角色分配', 'access', Roles], ['unmask', '未脱敏数据授权', 'unmask', Unmask], ['originals', '保存原文', 'masking', Originals]]
+const ACCESS: Tab[] = [['roles', '角色分配', 'access', Roles], ['requests', '待确认的变更', 'access', Requests], ['unmask', '未脱敏数据授权', 'unmask', Unmask], ['originals', '保存原文', 'masking', Originals]]
 const PERMS: Tab[] = [['table', '权限分派', 'access', Perms], ['commercial', '商用设置', 'commercial', Commercial]]
 
 function Tabbed({ user, base, title, tabs, arg }: { user: User; base: string; title: string; tabs: Tab[]; arg: string }) {
