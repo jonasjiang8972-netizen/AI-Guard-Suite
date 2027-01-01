@@ -1,7 +1,7 @@
 import '@arco-design/web-react/es/_util/react-19-adapter'
 import '@arco-design/web-react/dist/css/arco.min.css'
-import { Avatar, Badge, Breadcrumb, Button, ConfigProvider, Dropdown, Form, Input, Layout, Menu, Tooltip } from '@arco-design/web-react'
-import { IconCheckCircle, IconDashboard, IconFile, IconLock, IconMenuFold, IconMenuUnfold, IconMoonFill, IconNotification, IconPoweroff, IconStorage, IconSunFill } from '@arco-design/web-react/icon'
+import { Alert, Avatar, Badge, Breadcrumb, Button, ConfigProvider, Dropdown, Form, Input, Layout, Link, Menu, Tooltip } from '@arco-design/web-react'
+import { IconCheckCircle, IconDashboard, IconFile, IconLock, IconMenuFold, IconMenuUnfold, IconMoonFill, IconNotification, IconPoweroff, IconSettings, IconStorage, IconSunFill } from '@arco-design/web-react/icon'
 import zhCN from '@arco-design/web-react/es/locale/zh-CN'
 import { type ComponentType, type ReactNode, StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -12,6 +12,7 @@ import { Audit } from './pages/Audit'
 import { Mine } from './pages/Mine'
 import { Overview } from './pages/Overview'
 import { Rules } from './pages/Rules'
+import { Settings } from './pages/Settings'
 import { Failed, Providers } from './ui'
 import './style.css'
 
@@ -23,7 +24,8 @@ const PAGES: Page[] = [
   { id: 'assets', label: '资产', icon: <IconStorage />, roles: READERS, view: Assets, children: [['apps', '应用'], ['agents', 'Agent'], ['servers', 'MCP 服务'], ['discovered', '待登记'], ['identity', '身份与令牌']] },
   { id: 'alerts', label: '事件', icon: <IconNotification />, roles: READERS, view: Alerts },
   { id: 'rules', label: '策略', icon: <IconLock />, roles: READERS, view: Rules, children: [['list', '规则'], ['bench', '测试台'], ['changes', '流程审批']] },
-  { id: 'audit', label: '审计', icon: <IconFile />, roles: READERS, view: Audit, children: [['checkpoint', '检查点记录'], ['confirmation', '操作确认', ['auditor']], ['identity', '身份与凭据'], ['admin', '管理员操作', ['auditor']]] },
+  { id: 'audit', label: '审计', icon: <IconFile />, roles: READERS, view: Audit, children: [['checkpoint', '检查点记录'], ['confirmation', '操作确认', ['auditor']], ['identity', '身份与凭据'], ['approval', '流程审批记录'], ['admin', '管理员操作', ['auditor']]] },
+  { id: 'settings', label: '设置', icon: <IconSettings />, roles: READERS, view: Settings, children: [['approval', '流程审批通道']] },
   { id: 'mine', label: '待我确认', icon: <IconCheckCircle />, roles: [], view: Mine },
 ]
 const Mark = () => <svg viewBox="0 0 32 32" aria-hidden><rect width="32" height="32" rx="7" fill="rgb(var(--primary-6))" /><path d="M5 16h22" stroke="#fff" strokeWidth="2.5" /><circle cx="10" cy="16" r="3.5" fill="#fff" /><rect x="18.5" y="12.5" width="7" height="7" rx="1.5" fill="#fff" /></svg>
@@ -86,6 +88,7 @@ function Shell({ user }: { user: User }) {
           {pages.map(p => p.children ? <Menu.SubMenu key={p.id} title={<>{p.icon}{p.label}</>}>{p.children.filter(c => !c[2] || can(user, ...c[2])).map(c => <Menu.Item key={`${p.id}/${c[0]}`}>{c[1]}{counts[`${p.id}/${c[0]}`] > 0 && <span className="count-tag" title="待处理">{counts[`${p.id}/${c[0]}`]}</span>}</Menu.Item>)}</Menu.SubMenu> : <Menu.Item key={p.id}>{p.icon}{p.label}</Menu.Item>)}
         </Menu></nav><button className="collapse" aria-label={collapsed ? '展开菜单' : '收起菜单'} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <IconMenuUnfold /> : <IconMenuFold />}</button></Layout.Sider>
       <div className="content" style={{ paddingLeft: width, flex: 1 }}><div className="inner"><Breadcrumb className="breadcrumb"><Breadcrumb.Item>{now.label}</Breadcrumb.Item>{sub && <Breadcrumb.Item>{sub[1]}</Breadcrumb.Item>}</Breadcrumb>
+        {todo.data?.channels_down?.length > 0 && <Alert type="warning" style={{ marginBottom: 16 }} content={<>{todo.data.channels_down.join('、')}推送失败，流程审批改用{todo.data.channels_down.includes('邮件') ? '' : '邮件和'}控制台待办。<Link href="#/settings/approval">去查看</Link></>} />}
         <main key={now.id + (sub?.[0] ?? '')}><View user={user} arg={arg} /></main></div><div className="footer">AI Guard Suite</div></div>
     </Layout></Layout>
 }

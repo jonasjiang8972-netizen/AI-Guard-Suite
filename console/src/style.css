@@ -43,3 +43,5 @@ p { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .content { transition: none; } }
 /* Arco 表格默认在任意字母处断行，英文名会被拆开 */
 .arco-table .arco-table-td, .arco-table .arco-table-cell, .arco-table .arco-table-cell-wrap-value { word-break: normal; overflow-wrap: anywhere; }
+.level { display: grid; grid-template-columns: 16px 140px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+@media (max-width: 600px) { .level { grid-template-columns: 16px 1fr; } .level > :nth-child(n+3) { grid-column: 2; } }

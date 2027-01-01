@@ -25,14 +25,14 @@ from ..policy.fingerprint import fingerprint
 from ..policy.models import Agent, App, Connector, Rule, Server, Tool
 from ..settings import Settings
 from ..sts import TokenService
-from . import db, identity_api, nhi, service
+from . import approval_api, approvals, db, identity_api, nhi, service
 from .service import Problem, admin_event
 from .siem import Forwarder
 
 log = logging.getLogger("aigs.control")
 
 OPERATOR, SYSADMIN, SECADMIN, AUDITOR, SUPER = "operator", "sysadmin", "secadmin", "auditor", "superadmin"
-APPROVER = "approver"  # 流程审批人。正式由 IM 角色认定，IM 接入前先用身份系统里的角色代替
+APPROVER = "approver"  # 流程审批人，角色由客户的身份系统给
 READERS = (OPERATOR, SYSADMIN, SECADMIN, AUDITOR, APPROVER)
 CONSOLE_ROLES = {*READERS, SUPER}
 
@@ -104,7 +104,7 @@ class ToolPatch(BaseModel):
     reason: str = ""
 
 
-def create_app(settings: Settings | None = None, detection_transport=None) -> FastAPI:
+def create_app(settings: Settings | None = None, detection_transport=None, im_transport=None) -> FastAPI:
     settings = settings or Settings()
     store = db.Store(settings)
     service.bootstrap(store)
@@ -127,6 +127,27 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     reload_connectors()
     publish_key(sts.jwk)
     forwarder = Forwarder(store, settings.siem_url, settings.siem_token_env) if settings.siem_url else None
+
+    async def find_sensitive(texts: list[str]) -> list[list[dict]]:
+        r = (await app.state.detection.post("/v1/detect", json={"detectors": ["sensitive"], "items": [{"id": str(i), "text": t} for i, t in enumerate(texts)]})).raise_for_status()
+        found = {x["id"]: x["findings"] for x in r.json()["items"]}
+        return [found.get(str(i), []) for i in range(len(texts))]
+
+    hub = approvals.Hub(store, settings, credentials, find_sensitive, im_transport)
+
+    async def deliver():
+        """发待发队列里的卡片和邮件，每 5 分钟看一次通道通不通。"""
+        due = time.monotonic() + 60
+        while True:
+            try:
+                busy = await hub.step()
+                if time.monotonic() > due:
+                    due = time.monotonic() + 300
+                    await hub.check_all()
+            except Exception:
+                busy = 0
+                log.exception("发送队列出错")
+            await asyncio.sleep(0.05 if busy == 20 else 1)
 
     async def sweep():
         while True:
@@ -168,6 +189,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     def _sweep():
         with store.write() as c:
             service.expire_confirmations(store, c)
+            approvals.expire(store, c)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -175,18 +197,21 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         task = asyncio.create_task(sweep())
         app.state.detection = httpx.AsyncClient(
             base_url=settings.detection_url, headers={"X-AIGS-Service": settings.service_token}, timeout=5, transport=detection_transport)
+        sender = asyncio.create_task(deliver())
         if forwarder:
             forwarder.start()
         yield
         task.cancel()
+        sender.cancel()
         pool.stop()
         if forwarder:
             forwarder.stop_flag.set()
+        await hub.aclose()
         await credentials.aclose()
         await app.state.detection.aclose()
 
     app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    app.state.store = store
+    app.state.store, app.state.hub, app.state.sweep = store, hub, _sweep
 
     @app.exception_handler(Problem)
     async def _problem(_, e: Problem):
@@ -396,6 +421,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         return {"ok": True}
 
     identity_api.register(app, store, settings, need, credentials, reload_connectors, check_credential, _csv)
+    approval_api.register(app, store, settings, need, hub)
 
     # ---------- MCP 准入 ----------
 
@@ -739,7 +765,8 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
                 rep = c.execute(select(db.reports).where(db.reports.c.id == new.report_id)).first()
                 out.append({**dict(ch._mapping), "rule_name": new.doc["name"], "version_author": new.author, "source": new.source,
                             "report": {"id": rep.id, "status": rep.status, **{k: rep.doc[k] for k in ("hit_rate", "false_rate", "waive", "notes")}, "total": len(rep.doc["rows"])} if rep else None,
-                            "shadow": service.shadow_stats(c, ch.rule_id, ch.version)["total"] if new.shadow_from else None, "new": new.doc, "old": old.doc if old else None})
+                            "shadow": service.shadow_stats(c, ch.rule_id, ch.version)["total"] if new.shadow_from else None, "new": new.doc, "old": old.doc if old else None,
+                            "approval": approval_api.progress(c, ch.id)})
             return out
 
     @app.post("/api/changes/{change_id}/decision")
@@ -892,7 +919,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     if root and (root / "index.html").exists():
         @app.get("/{path:path}")
         def console(path: str, request: Request):
-            if path.startswith(("api/", "internal/")):
+            if path.startswith(("api/", "internal/", "im/")):
                 raise HTTPException(404, "没有这个接口")
             f = (root / path).resolve()
             headers = {"x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",

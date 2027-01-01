@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     insert,
@@ -151,6 +152,29 @@ usage_hours = Table(
     "usage_hours", md, Column("kind", String(8), primary_key=True), Column("id", String(160), primary_key=True), Column("hour", String(13), primary_key=True), Column("calls", Integer),
 )
 sts_keys = Table("sts_keys", md, Column("kid", String(64), primary_key=True), Column("jwk", JSON, nullable=False), Column("seen_at", String(32)))
+# ---------- 流程审批的 IM 通道和通知（FR-51） ----------
+
+im_channels, notify_routes = _doc("im_channels"), _doc("notify_routes")
+channel_state = Table(
+    "channel_state", md, Column("id", String(32), primary_key=True), Column("status", String(8)), Column("error", String(300)), Column("checked_at", String(32)),
+    Column("callback_at", String(32)), Column("bad_at", String(32)), Column("bad_reason", String(200)), Column("bad_count", Integer),
+)
+# 平台账号和 IM 账号的对应关系，由本人登录后发卡片给自己、在 IM 里点一下建立
+bindings = Table(
+    "bindings", md, Column("channel", String(32), primary_key=True), Column("user_id", String(128), primary_key=True), Column("user_name", String(128)), Column("im_user", String(160)),
+    Column("approver", Boolean), Column("proven", Boolean), Column("bound_at", String(32)), UniqueConstraint("channel", "im_user"),
+)
+approvals = Table(
+    "approvals", md, Column("id", String(32), primary_key=True), Column("route", JSON, nullable=False), Column("level", Integer), Column("user_id", String(128)), Column("user_name", String(128)),
+    Column("deadline", String(32)), Column("degraded", String(300)), Column("im_user", String(160)), Column("reference", String(160)),
+)
+# 待发和已发的 IM 卡片、邮件
+deliveries = Table(
+    "deliveries", md, Column("id", String(32), primary_key=True), Column("kind", String(8)), Column("channel", String(32)), Column("approval_id", String(32), index=True), Column("to", JSON),
+    Column("user_id", String(128)), Column("user_name", String(128)), Column("level", String(60)), Column("payload", JSON), Column("status", String(12), index=True), Column("attempts", Integer),
+    Column("next_at", String(32)), Column("created_at", String(32)), Column("sent_at", String(32)), Column("error", String(300)), Column("message_id", String(200)), Column("clicked_at", String(32)),
+    Column("result", String(200)),
+)
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
 kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
 
@@ -161,7 +185,7 @@ class Store:
     """控制面存储。首批用 SQLite 单实例；表结构只用通用类型，换 PostgreSQL 只改连接串。"""
 
     def __init__(self, settings: Settings):
-        self.hash_key = settings.hash_key
+        self.settings, self.hash_key = settings, settings.hash_key
         url = settings.db_url
         if not url:
             Path(settings.data_dir).mkdir(parents=True, exist_ok=True)

@@ -223,6 +223,38 @@ async def s11(st: Stack, keys: dict) -> Checks:
     return c
 
 
+async def approval(st: Stack, keys: dict) -> Checks:
+    """教程步骤 5：提交后 IM 收到卡片、邮箱收到抄送，在 IM 里点同意后规则才生效。"""
+    c, n, m = Checks(), len(st.im.cards), len(st.im.mails)
+    rid = "c4.approval-demo"
+    rule = {"id": rid, "name": "输出：内部项目代号", "checkpoint": "C4", "kind": "content", "mode": "alert", "scope": {"destinations": ["customer"]}, "keywords": ["内部项目代号"], "action": "deny"}
+    with st.api("sun.sec") as sec, st.api("li.audit") as audit:
+        def live():
+            return any(r["id"] == rid and r["active"] for r in sec.get("/api/rules").json())
+        base = f"/api/rules/{rid}/versions/{sec.post('/api/rules', json={'rule': rule, 'reason': '防止项目代号外泄'}).json()['version']}"
+        sec.post(f"{base}/sandbox", json={})
+        sec.post(f"{base}/shadow")
+        change = sec.post(f"{base}/submit", json={"reason": "防止项目代号外泄"}).json()["change_id"]
+        card = st.im.wait("im-zhou", n)
+        c.add("IM 收到卡片，写明发起人、对象和理由", {"发起人", "规则", "理由"} <= {f["label"] for f in card["facts"]} and card["link"], card["facts"])
+        for _ in range(100):
+            if len(st.im.mails) > m:
+                break
+            time.sleep(0.1)
+        c.add("邮箱收到抄送，写明不能用邮件审批", len(st.im.mails) > m and "回复邮件不能审批" in st.im.mails[-1]["text"])
+        c.add("没审批之前规则不生效", not live())
+        c.add("签名不对的回调被丢弃", st.im.press(card, "approve", key="forged").status_code == 401 and not live())
+        c.add("别人代点不算数", not st.im.press(card, "approve", who="im-wu").json()["ok"] and not live())
+        st.im.press(card, "approve")
+        c.add("在 IM 里点同意后规则生效", live())
+        st.im.press(card, "reject")
+        c.add("重复点击不改变结果", live())
+        rows = [e for e in audit.get("/api/events?event_type=approval&limit=100").json()["items"] if e.get("change_id") == change]
+        c.add("推送、结果、审批人和 IM 单号都在审计里", {"push", "result"} <= {e["action"] for e in rows} and any(e.get("im_reference") and e["user_name"] == "周衡" for e in rows))
+    st.sync()
+    return c
+
+
 async def s6(st: Stack, keys: dict) -> Checks:
     """放在最后跑：会停掉再恢复检测引擎。"""
     c, trace = Checks(), secrets.token_hex(16)
@@ -249,5 +281,5 @@ async def s6(st: Stack, keys: dict) -> Checks:
 
 ALL = {
     "S1 客服越权查询": s1, "S2 附件间接注入与外发确认": s2, "S3 SaaS 连接器读合同": s3, "S5 未登记 MCP 服务": s5,
-    "S7 员工离职": s7, "S7 补充：令牌交换与凭据注入": s7b, "S8 影子 Agent": s8, "S11 长期令牌异常": s11, "S10 外部 MCP 描述被篡改": s10, "S6 检测引擎故障": s6,
+    "S7 员工离职": s7, "S7 补充：令牌交换与凭据注入": s7b, "S8 影子 Agent": s8, "S11 长期令牌异常": s11, "S10 外部 MCP 描述被篡改": s10, "流程审批走 IM": approval, "S6 检测引擎故障": s6,
 }

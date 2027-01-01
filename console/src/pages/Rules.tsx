@@ -143,10 +143,17 @@ function Detail({ r, user, reload }: { r: any; user: User; reload: () => void })
     {edit && <Editor rule={r} onClose={() => setEdit(false)} onSaved={back} />}</div>
 }
 
+const SENT: Record<string, string> = { queued: '正在发送', sent: '已送达', failed: '发送失败', cancelled: '已取消' }
+/** 审批单推给了谁、什么时候会转给下一位。 */
+function Progress({ a }: { a: any }) {
+  return <div style={{ marginTop: 8 }}>{a.degraded ? <p className="caution">{a.now && `${a.now} ${a.user_name} 没有收到 IM 卡片：`}{a.degraded}。请在这里处理，时限 <Time v={a.deadline} /></p> : <p>已推送给{a.now} {a.user_name}。<Time v={a.deadline} /> 前没有处理，就{a.next ? <>转给 {a.next}</> : '按驳回处理'}</p>}
+    <p className="muted">{a.deliveries.map((x: any, i: number) => <span key={i} title={x.error}>{i > 0 && '，'}{x.kind === 'mail' ? `${x.level}邮件` : `${x.level} ${x.user_name}`}：{x.result || SENT[x.status]}</span>)}</p></div>
+}
+
 function Changes({ user }: { user: User }) {
   const { data, error, reload } = useData<any[]>('/api/changes', 5000)
   const ask = useAsk()
-  const STATE: Record<string, string> = { approved: '已通过', rejected: '已驳回', superseded: '已被新版本替代' }
+  const STATE: Record<string, string> = { approved: '已通过', rejected: '已驳回', superseded: '已被新版本替代', timeout: '超时，按驳回处理' }
   if (!data) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation />}</Card>
   const pend = data.filter(c => c.status === 'pending')
   const decide = (c: any, approve: boolean) => ask({ title: approve ? '通过并生效' : '驳回', action: approve ? '通过' : '驳回', danger: approve && c.new.mode === 'block', done: approve ? '已通过，几秒内在网关生效' : '已驳回',
@@ -154,12 +161,12 @@ function Changes({ user }: { user: User }) {
   return <><Failed error={error} retry={reload} />{pend.length === 0 && <Card><Empty description="没有等待审批的变更" /></Card>}
     {pend.map(c => { const mine = can(user, 'approver') && c.author !== user.id && c.version_author !== user.id
       return <Card key={c.id}><Title extra={mine && <Space><Button onClick={() => decide(c, false)}>驳回</Button><Button type="primary" onClick={() => decide(c, true)}>通过</Button></Space>}>{c.rule_name}　版本 {c.version}</Title>
-        <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!mine && '。等待流程审批人处理，修改人不能审批自己的变更。'}</p>
+        <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!mine && '。等待流程审批人处理，修改人不能审批自己的变更。'}</p>{c.approval && <Progress a={c.approval} />}
         <div className="compare">{c.old && <div><Typography.Title heading={6}>现在</Typography.Title><Body r={c.old} /></div>}<div><Typography.Title heading={6}>{c.old ? '改为' : '新规则（现在没有这条）'}</Typography.Title><Body r={c.new} /></div></div>
         <Typography.Title heading={6}>测试依据</Typography.Title>
         <Facts rows={[['沙箱测试', c.report ? <>{c.report.status === 'passed' ? '通过' : '没有通过'}，{c.report.total} 条样本，应拦的拦住 {percent(c.report.hit_rate)}，误拦 {percent(c.report.false_rate)}。<Link href={`#/rules/bench/${c.rule_id}@${c.version}`}>看报告</Link>{c.report.waive.map((w: any) => <p key={w.id} className="caution">豁免 {w.id}：{w.reason}</p>)}</> : '没有报告'],
           ['影子运行', !c.shadow ? '没有运行' : c.shadow.evaluated === 0 ? <span className="caution">还没有相关请求经过，没有参考数据</span> : `看过 ${c.shadow.evaluated} 次请求，生效后会拦 ${c.shadow.stop + c.shadow.confirm} 次，其中新增拦截 ${c.shadow.new_stop}、新增放行 ${c.shadow.new_pass}`]]} /></Card> })}
-    <Card><Title>处理过的</Title><Table rowKey="id" data={data.filter(c => c.status !== 'pending')} pagination={pages(10, true)} scroll={{ x: 640 }} noDataElement="还没有处理过的变更。" columns={[{ title: '规则', dataIndex: 'rule_name' }, { title: '版本', dataIndex: 'version' }, { title: '结果', dataIndex: 'status', render: v => STATE[v] }, { title: '修改人', dataIndex: 'author_name' }, { title: '审批人', dataIndex: 'decided_name' }, { title: '时间', dataIndex: 'decided_at', render: v => <Time v={v} /> }]} /></Card></>
+    <Card><Title>处理过的</Title><Table rowKey="id" data={data.filter(c => c.status !== 'pending')} pagination={pages(10, true)} scroll={{ x: 640 }} noDataElement="还没有处理过的变更。" columns={[{ title: '规则', dataIndex: 'rule_name' }, { title: '版本', dataIndex: 'version' }, { title: '结果', dataIndex: 'status', render: v => STATE[v] }, { title: '修改人', dataIndex: 'author_name' }, { title: '审批人', dataIndex: 'decided_name' }, { title: '在哪里审批', render: (_, c: any) => c.status !== 'approved' && c.status !== 'rejected' ? '' : c.approval?.reference ? <>IM<div className="mono muted">{c.approval.reference}</div></> : '控制台' }, { title: '时间', dataIndex: 'decided_at', render: v => <Time v={v} /> }]} /></Card></>
 }
 
 const FIELDS: SearchField[] = [['name|id', '规则'], ['checkpoint', '检查点', Object.fromEntries(CHECKPOINTS.map(([c, l]) => [c, `${c} ${l}`]))], ['kind', '类型', KIND], ['mode', '模式', MODE]]

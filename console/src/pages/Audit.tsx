@@ -6,12 +6,13 @@ import { CHECKPOINTS, DECISION, EFFECT, Effect, Failed, Mode, PATHS, Panel, Sear
 
 const FIELDS: SearchField[] = [['user_id', '用户编号'], ['agent_id', 'Agent'], ['app_id', '应用'], ['server', 'MCP 服务'], ['tool', '工具'], ['trace_id', '链路编号'],
   ['checkpoint', '检查点', Object.fromEntries(CHECKPOINTS.map(([c, l]) => [c, `${c} ${l}`]))], ['decision', '判定', DECISION], ['effect', '实际结果', EFFECT], ['time', '时间', 'range']]
-const IDENTITY: Record<string, string> = { notice: '提醒', 'credential.log': '凭据状态', 'credential.save': '凭据登记信息', 'secret.handle': '明文密钥处置', 'user.disabled': '员工账号禁用', 'user.enabled': '员工账号恢复' }
-const TITLE: Record<string, string> = { checkpoint: '检查点记录', confirmation: '操作确认', identity: '身份与凭据', admin: '管理员操作' }
+const IDENTITY: Record<string, string> = { notice: '提醒', 'credential.log': '凭据状态', 'credential.save': '凭据登记信息', 'secret.handle': '明文密钥处置', 'user.disabled': '员工账号禁用', 'user.enabled': '员工账号恢复',
+  push: '推送', result: '审批结果', escalate: '超时升级', timeout: '超时驳回', degrade: '降级', skip: '跳过', bind: '绑定 IM 账号', unbind: '解除绑定', 'channel.down': '通道中断', 'channel.up': '通道恢复', 'callback.rejected': '回调被丢弃', 'callback.duplicate': '重复点击', 'callback.ignored': '点击没有处理' }
+const TITLE: Record<string, string> = { checkpoint: '检查点记录', confirmation: '操作确认', identity: '身份与凭据', approval: '流程审批记录', admin: '管理员操作' }
 
 export function Audit({ user, arg }: { user: User; arg: string }) {
-  const [first, second] = arg.split('/'), tab = TITLE[first] && (first === 'checkpoint' || first === 'identity' || can(user, 'auditor')) ? first : 'checkpoint'
-  const plain = tab === 'admin' || tab === 'identity'
+  const [first, second] = arg.split('/'), tab = TITLE[first] && (first === 'checkpoint' || first === 'identity' || first === 'approval' || can(user, 'auditor')) ? first : 'checkpoint'
+  const plain = tab === 'admin' || tab === 'identity' || tab === 'approval'
   const open = TITLE[first] ? second ?? '' : first
   const [query, setQuery] = useState(''), [page, setPage] = useState(1), [size, setSize] = useState(20), [anchor, setAnchor] = useState(0)
   const [error, setError] = useState(''), [chain, setChain] = useState<any>(null), [busy, setBusy] = useState(false)
