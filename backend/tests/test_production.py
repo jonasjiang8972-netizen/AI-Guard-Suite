@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect, select, update
 
 from aigs.common import now_iso
 from aigs.control import archive, db, migrate, nhi, service, tenants
@@ -498,3 +498,21 @@ def test_alert_rules_use_real_metrics():
     known = {n + s for m in REGISTRY.collect() for n in (m.name,) for s in ("", "_total", "_bucket", "_count", "_sum")}
     used = set(re.findall(r"\baigs_[a-z_]+", text))
     assert used and not used - known
+
+
+def test_migrations_match_the_models(tmp_path):
+    """改了表结构却忘了加迁移：新装和升级出来的库会不一样。"""
+    from alembic.autogenerate import compare_metadata
+    from alembic.runtime.migration import MigrationContext
+    store = db.Store(Settings(data_dir=str(tmp_path), service_token="s" * 32, hash_key="h" * 32, db_url=new_db() if PG else ""))
+    with store.engine.connect() as c:
+        here = {t.name for t in db.md.sorted_tables}
+        assert here <= set(inspect(c).get_table_names(schema=store.schema))
+        for t in db.md.sorted_tables:
+            insp = inspect(c)
+            assert {x["name"] for x in insp.get_columns(t.name, schema=store.schema)} == {x.name for x in t.columns}, t.name
+            # 唯一约束自带的索引名由数据库生成，只比较我们命名的
+            assert {i.name for i in t.indexes} <= {x["name"] for x in insp.get_indexes(t.name, schema=store.schema)}, t.name
+        if not store.pg:
+            diff = compare_metadata(MigrationContext.configure(c, opts={"version_table": "schema_version"}), db.md)
+            assert not [d for d in diff if isinstance(d, tuple) and d[0].startswith(("add_", "remove_table", "remove_column"))]

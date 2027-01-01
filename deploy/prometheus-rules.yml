@@ -56,7 +56,7 @@ groups:
         labels: { severity: warning }
         annotations: { summary: "租户 {{ $labels.tenant }} 的后台任务 {{ $labels.task }} 没有实例在做" }
       - alert: AigsNotificationFailing
-        expr: max by (tenant) (aigs_deliveries{status="failed"}) > 0
+        expr: max by (tenant) (delta(aigs_deliveries{status="failed"}[1h])) > 0
         for: 10m
         labels: { severity: warning }
         annotations: { summary: "租户 {{ $labels.tenant }} 有审批卡片或邮件发不出去" }

@@ -7,3 +7,6 @@ data/
 .env
 node_modules/
 dist/
+deploy/secrets/
+deploy/tls/
+deploy/archive/

@@ -1,6 +1,7 @@
 # 高可用部署示例：控制面、检测引擎和两个网关各两份，前面一层 Nginx。
 #   docker compose -f deploy/docker-compose.ha.yml run --rm migrate   # 首次安装、升级、新建租户之后
 #   docker compose -f deploy/docker-compose.ha.yml up -d --build
+# 数据库密码：控制面的放 deploy/secrets/app/db-password，迁移的放 deploy/secrets/owner/db-owner-password，文件要让 uid 10001 读得到。
 # 一台机器上跑两份只能防进程故障。生产环境要把两份分到不同机器或可用区，PostgreSQL 用客户自己的主备集群。
 x-service: &service
   build: { context: .., dockerfile: deploy/Dockerfile }
@@ -49,6 +50,7 @@ services:
     command: python -m aigs.control.migrate
     env_file: .env
     environment: { AIGS_DB_URL: "${AIGS_DB_OWNER_URL:-${AIGS_DB_URL:-}}", AIGS_DB_PASSWORD_FILE: "${AIGS_DB_OWNER_PASSWORD_FILE:-}" }
+    volumes: ["./secrets/owner:/run/secrets:ro"]
 
   # 每天由客户的定时任务执行：docker compose run --rm archive
   archive:
@@ -57,11 +59,11 @@ services:
     restart: "no"
     command: python -m aigs.control.archive --out /archive
     env_file: .env
-    volumes: ["${AIGS_ARCHIVE_DIR:-./archive}:/archive"]
+    volumes: ["${AIGS_ARCHIVE_DIR:-./archive}:/archive", "./secrets/app:/run/secrets:ro"]
 
   # 两个实例在内部网络里共用 control 这个名字，网关访问时自动分摊
-  control-1: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-1:/data"] }
-  control-2: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-2:/data"] }
+  control-1: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-1:/data", "./secrets/app:/run/secrets:ro"] }
+  control-2: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-2:/data", "./secrets/app:/run/secrets:ro"] }
 
   detection:
     <<: *service

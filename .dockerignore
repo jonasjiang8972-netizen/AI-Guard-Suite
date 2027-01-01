@@ -12,3 +12,6 @@ console/dist
 **/data
 backend/tests
 docs
+deploy/secrets
+deploy/tls
+deploy/archive
