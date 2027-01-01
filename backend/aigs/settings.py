@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 def _need(name: str) -> str:
     value = os.environ.get(name, "")
     if not value:
-        raise RuntimeError(f"缺少环境变量 {name}，请参照 backend/.env.example 配置")
+        raise RuntimeError(f"缺少环境变量 {name}，请参照 deploy/.env.example 配置")
     return value
 
 
@@ -26,6 +26,14 @@ class Settings:
     idp_jwks_urls: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_JWKS_URLS", ""))
     idp_audience: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_AUDIENCE", "aigs"))
     roles_claim: str = field(default_factory=lambda: os.environ.get("AIGS_ROLES_CLAIM", "roles"))
+
+    # 平台令牌服务。后端用 issuer 和 MCP 网关的 /sts/jwks 校验子令牌
+    sts_issuer: str = field(default_factory=lambda: os.environ.get("AIGS_STS_ISSUER", "https://aigs.internal/sts"))
+    sts_ttl_seconds: int = field(default_factory=lambda: int(os.environ.get("AIGS_STS_TTL_SECONDS", "120")))
+    # 身份系统推送员工状态（SCIM）时用的令牌，留空则不开放这个接口
+    scim_token: str = field(default_factory=lambda: os.environ.get("AIGS_SCIM_TOKEN", ""))
+    # 多少天没有调用算孤儿身份
+    orphan_days: int = field(default_factory=lambda: int(os.environ.get("AIGS_ORPHAN_DAYS", "90")))
 
     policy_poll_seconds: float = field(default_factory=lambda: float(os.environ.get("AIGS_POLICY_POLL_SECONDS", "3")))
     detect_timeout_ms: int = field(default_factory=lambda: int(os.environ.get("AIGS_DETECT_TIMEOUT_MS", "300")))

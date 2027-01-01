@@ -3,8 +3,9 @@ import asyncio
 import json
 import time
 
+import jwt
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from mcp.server.mcpserver import MCPServer
 
 
@@ -13,7 +14,9 @@ class DemoState:
         self.sent_mails: list[dict] = []
         self.executed_sql: list[str] = []
         self.llm_requests: list[dict] = []
-        self.mcp_headers: list[dict] = []
+        # 工单系统自己的审计：它看到的是谁在操作
+        self.erp_audit: list[dict] = []
+        self.mail_auth: list[str] = []
 
 
 REPLIES = {
@@ -97,7 +100,94 @@ def mcp_servers(state: DemoState) -> dict[str, MCPServer]:
     def weather_get(city: str) -> str:
         return f"{city}：晴，12 度"
 
-    return {"order-mcp": order, "mail-mcp": mail, "contract-mcp": contract, "db-mcp": data, "weather-mcp": weather}
+    erp = MCPServer("erp-mcp", log_level="WARNING")
+
+    @erp.tool(name="ticket.assign", description="把工单分派给处理人")
+    def ticket_assign(ticketId: str, assignee: str) -> dict:
+        return {"ticketId": ticketId, "assignee": assignee, "status": "已分派"}
+
+    return {"erp-mcp": erp, "order-mcp": order, "mail-mcp": mail, "contract-mcp": contract, "db-mcp": data, "weather-mcp": weather}
+
+
+class RequireToken:
+    """支持 OAuth 的后端：只认平台令牌服务签发、发给自己的子令牌，并按 act 记下"谁通过哪个 Agent"。"""
+
+    def __init__(self, app, audience: str, jwks, issuer: str, state: DemoState):
+        self.app, self.audience, self.jwks, self.issuer, self.state = app, audience, jwks, issuer, state
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = {k.decode(): v.decode() for k, v in scope["headers"]}
+        try:
+            token = headers.get("authorization", "").removeprefix("Bearer ")
+            kid = jwt.get_unverified_header(token)["kid"]
+            key = next(k for k in (await self.jwks())["keys"] if k["kid"] == kid)
+            claims = jwt.decode(token, jwt.PyJWK(key).key, algorithms=["ES256"], audience=self.audience, issuer=self.issuer, options={"require": ["exp", "sub", "aud"]})
+        except (jwt.PyJWTError, StopIteration, KeyError):
+            return await JSONResponse({"error": "invalid_token"}, 401)(scope, receive, send)
+        if claims["scope"].startswith("tools:call:"):
+            self.state.erp_audit.append({"sub": claims["sub"], "act": (claims.get("act") or {}).get("sub", ""), "scope": claims["scope"], "ttl": claims["exp"] - claims["iat"], "token": token})
+        await self.app(scope, receive, send)
+
+
+class RequireKey:
+    """只认静态 key 的老系统。key 由网关现场从保险箱取来放进请求头。"""
+
+    def __init__(self, app, value, state: DemoState):
+        self.app, self.value, self.state = app, value, state
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            got = {k.decode(): v.decode() for k, v in scope["headers"]}.get("x-api-key", "")
+            self.state.mail_auth.append(got)
+            if got != self.value():
+                return await JSONResponse({"error": "bad key"}, 401)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+class DemoVault:
+    """模拟 Vault / OpenBao：只实现用到的 AppRole 登录和 KV v2 读取。"""
+
+    def __init__(self, role_id: str, secret_id: str):
+        self.role, self.token = (role_id, secret_id), "s.demo-vault-login"
+        self.data: dict[str, list[dict]] = {}
+        self.reads, self.logins, self.down = 0, 0, False
+
+    def put(self, path: str, **fields):
+        self.data.setdefault(path, []).append({"fields": fields, "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".123456789Z", "deleted": False})
+
+    def delete(self, path: str):
+        self.data[path][-1]["deleted"] = True
+
+    def app(self) -> FastAPI:
+        app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+        @app.post("/v1/auth/approle/login")
+        def login(body: dict):
+            self.logins += 1
+            if (body.get("role_id"), body.get("secret_id")) != self.role:
+                return JSONResponse({"errors": ["invalid role or secret ID"]}, 400)
+            return {"auth": {"client_token": self.token, "lease_duration": 3600, "renewable": True}}
+
+        @app.get("/v1/auth/token/lookup-self")
+        def lookup(request: Request):
+            return {"data": {"ttl": 3600}} if request.headers.get("x-vault-token") == self.token else JSONResponse({"errors": ["permission denied"]}, 403)
+
+        @app.get("/v1/secret/data/{path:path}")
+        def read(path: str, request: Request):
+            self.reads += 1
+            if self.down:
+                return JSONResponse({"errors": ["Vault is sealed"]}, 503)
+            if request.headers.get("x-vault-token") != self.token:
+                return JSONResponse({"errors": ["permission denied"]}, 403)
+            if path not in self.data:
+                return JSONResponse({"errors": []}, 404)
+            v, n = self.data[path][-1], len(self.data[path])
+            meta = {"created_time": v["at"], "custom_metadata": None, "deletion_time": v["at"] if v["deleted"] else "", "destroyed": False, "version": n}
+            return JSONResponse({"data": {"data": None if v["deleted"] else v["fields"], "metadata": meta}}, 404 if v["deleted"] else 200)
+
+        return app
 
 
 def poison(server: MCPServer):

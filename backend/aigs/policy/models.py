@@ -1,10 +1,21 @@
 """策略、资产的数据模型。一期不用策略描述语言（FR-48 分期），规则就是下面这些结构化字段。"""
+import ipaddress
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Mode = Literal["observe", "alert", "block"]
 Checkpoint = Literal["C0", "C1", "C2", "C3", "C4"]
+
+
+def check_sources(v: list[str]) -> list[str]:
+    out = []
+    for x in v:
+        try:
+            out.append(str(ipaddress.ip_network(x.strip(), strict=False)))
+        except ValueError as e:
+            raise ValueError(f"来源 {x} 不是正确的 IP 或网段") from e
+    return out
 
 
 class Scope(BaseModel):
@@ -100,7 +111,11 @@ class App(BaseModel):
     on_failure: Literal["open", "closed"] = "open"
     block_message: str = "抱歉，这个请求暂时无法处理。如有疑问请联系客服。"
     key_hash: str = ""
+    # 允许使用这个应用 key 的来源网段；不填表示不限。从别处来的调用按"来源异常"处理（FR-20）
+    allowed_sources: list[str] = []
     status: Literal["active", "suspended"] = "active"
+
+    _sources = field_validator("allowed_sources")(check_sources)
 
 
 class Agent(BaseModel):
@@ -111,7 +126,14 @@ class Agent(BaseModel):
     purpose: str = ""
     client_id: str
     allowed_servers: list[str] = []
-    status: Literal["active", "suspended"] = "active"
+    data_level: str = ""
+    # 这个 Agent 访问某个服务时用自己的凭据引用，不填就用服务上登记的那一份
+    credentials: dict[str, str] = {}
+    allowed_sources: list[str] = []
+    # retired：已下线。名下令牌作废，凭据进入待回收（FR-54）
+    status: Literal["active", "suspended", "retired"] = "active"
+
+    _sources = field_validator("allowed_sources")(check_sources)
 
 
 class Tool(BaseModel):
@@ -133,6 +155,13 @@ class Server(BaseModel):
     owner: str = ""
     upstream_url: str
     credential_ref: str = ""
+    # 网关怎么把凭据交给后端：Bearer、Basic（值写成 用户名:密码），或放进指定的请求头
+    credential_style: Literal["bearer", "basic", "header"] = "bearer"
+    credential_header: str = Field("X-API-Key", pattern=r"^[A-Za-z][A-Za-z0-9\-]{0,63}$")
+    # 接入三档（架构 §11）：只观察；共享账号加标注；完整令牌交换
+    token_tier: Literal["observe", "annotated", "exchange"] = "annotated"
+    # 子令牌的受众，不填就用服务地址
+    audience: str = ""
     data_level: str = ""
     external: bool = False
     # 返回网页、邮件、文档等外部内容的服务要查间接注入
@@ -141,6 +170,34 @@ class Server(BaseModel):
     verify_interval_s: int = 0
     status: Literal["approved", "pending", "blocked"] = "pending"
     tools: list[Tool] = []
+
+
+class Connector(BaseModel):
+    """凭据产品的连接器。自己的登录凭据也只写环境变量名。"""
+
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_\-]{0,31}$")
+    kind: Literal["vault"] = "vault"
+    name: str = ""
+    address: str = Field(pattern=r"^https?://[^\s]+$")
+    auth: Literal["approle", "token"] = "approle"
+    # 只能用 AIGS_VAULT_ 开头的变量，避免把平台的其他密钥发给填错的地址
+    role_id_env: str = Field("AIGS_VAULT_ROLE_ID", pattern=r"^AIGS_VAULT_[A-Z0-9_]{1,64}$")
+    secret_id_env: str = Field("AIGS_VAULT_SECRET_ID", pattern=r"^AIGS_VAULT_[A-Z0-9_]{1,64}$")
+    token_env: str = Field("AIGS_VAULT_TOKEN", pattern=r"^AIGS_VAULT_[A-Z0-9_]{1,64}$")
+    prefix: str = ""
+    # 以下是高级参数，都有默认值
+    mount: str = "secret"
+    namespace: str = ""
+    timeout_ms: int = Field(2000, ge=100, le=10_000)
+    cache_seconds: int = Field(0, ge=0, le=300)
+
+
+class Revocation(BaseModel):
+    """吊销记录：这个时间点之前签发的令牌一律不认。"""
+
+    kind: Literal["user", "agent"]
+    id: str
+    since: int
 
 
 class Bundle(BaseModel):
@@ -154,3 +211,11 @@ class Bundle(BaseModel):
     rules: list[Rule] = []
     # 影子运行中的候选版本：只记录，不生效
     shadow: list[Rule] = []
+    connectors: list[Connector] = []
+    # 停用的凭据引用，网关不再取用
+    blocked_refs: list[str] = []
+    revocations: list[Revocation] = []
+    # 身份系统里已禁用的员工，含各种标识（编号、登录名、邮箱），小写
+    disabled_users: list[str] = []
+    # 各网关和控制面的令牌服务公钥
+    sts_keys: list[dict] = []

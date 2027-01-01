@@ -20,10 +20,10 @@ type Page = { id: string; label: string; icon: ReactNode; roles: string[]; view:
 // 一级导航按前端 PRD §3；还没开发的页面不显示
 const PAGES: Page[] = [
   { id: 'overview', label: '总览', icon: <IconDashboard />, roles: READERS, view: Overview },
-  { id: 'assets', label: '资产', icon: <IconStorage />, roles: READERS, view: Assets, children: [['apps', '应用'], ['agents', 'Agent'], ['servers', 'MCP 服务'], ['discovered', '待登记']] },
+  { id: 'assets', label: '资产', icon: <IconStorage />, roles: READERS, view: Assets, children: [['apps', '应用'], ['agents', 'Agent'], ['servers', 'MCP 服务'], ['discovered', '待登记'], ['identity', '身份与令牌']] },
   { id: 'alerts', label: '事件', icon: <IconNotification />, roles: READERS, view: Alerts },
   { id: 'rules', label: '策略', icon: <IconLock />, roles: READERS, view: Rules, children: [['list', '规则'], ['bench', '测试台'], ['changes', '流程审批']] },
-  { id: 'audit', label: '审计', icon: <IconFile />, roles: READERS, view: Audit, children: [['checkpoint', '检查点记录'], ['confirmation', '操作确认', ['auditor']], ['admin', '管理员操作', ['auditor']]] },
+  { id: 'audit', label: '审计', icon: <IconFile />, roles: READERS, view: Audit, children: [['checkpoint', '检查点记录'], ['confirmation', '操作确认', ['auditor']], ['identity', '身份与凭据'], ['admin', '管理员操作', ['auditor']]] },
   { id: 'mine', label: '待我确认', icon: <IconCheckCircle />, roles: [], view: Mine },
 ]
 const Mark = () => <svg viewBox="0 0 32 32" aria-hidden><rect width="32" height="32" rx="7" fill="rgb(var(--primary-6))" /><path d="M5 16h22" stroke="#fff" strokeWidth="2.5" /><circle cx="10" cy="16" r="3.5" fill="#fff" /><rect x="18.5" y="12.5" width="7" height="7" rx="1.5" fill="#fff" /></svg>
@@ -70,7 +70,7 @@ function Shell({ user }: { user: User }) {
   const todo = useData<any>(can(user, ...READERS) ? '/api/overview' : null, 30000), mine = useData<any[]>('/api/confirmations/mine', 15000)
   const waiting = (mine.data ?? []).filter(x => x.status === 'pending').length
   useEffect(() => { document.title = `${sub?.[1] ?? now.label} | AI Guard Suite` }, [now, sub])
-  const counts: Record<string, number> = { 'assets/servers': todo.data?.pending_tools, 'assets/discovered': todo.data?.new_assets, 'rules/changes': todo.data?.pending_changes }
+  const counts: Record<string, number> = { 'assets/servers': todo.data?.pending_tools, 'assets/discovered': todo.data?.new_assets, 'rules/changes': todo.data?.pending_changes, 'assets/identity': todo.data?.identity_todo }
   const View = now.view, width = collapsed ? 48 : 220
   return <Layout>
     <div className="navbar"><Logo /><div className="right">

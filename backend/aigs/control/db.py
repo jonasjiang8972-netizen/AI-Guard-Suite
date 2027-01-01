@@ -112,6 +112,45 @@ discovered = Table(
     Column("source", String(32)), Column("status", String(16)), Column("count", Integer), Column("first_ts", String(32)),
     Column("last_ts", String(32)), Column("detail", Text),
 )
+# ---------- 身份与凭据（FR-15、FR-16、FR-20） ----------
+
+connectors = _doc("connectors")
+# 长期凭据登记：只有引用、指纹和状态，没有值
+credentials = Table(
+    "credentials", md, Column("id", String(32), primary_key=True), Column("ref", String(400), unique=True, nullable=False), Column("name", String(160)),
+    Column("kind", String(24)), Column("owner", String(128)), Column("replaceable", String(8)), Column("expires_at", String(32)), Column("rotate_days", Integer),
+    Column("status", String(16)), Column("fingerprint", String(64)), Column("version", Integer), Column("rotated_at", String(32)), Column("checked_at", String(32)),
+    Column("check_result", String(200)), Column("verified", String(16)), Column("old_fingerprint", String(64)), Column("old_version", Integer), Column("log", JSON),
+    Column("noticed", String(80)), Column("created_at", String(32)),
+)
+# 散落的明文密钥：只有指纹和位置
+secrets = Table(
+    "secrets", md, Column("id", String(64), primary_key=True), Column("fingerprint", String(64), index=True), Column("category", String(40)), Column("source", String(160), index=True),
+    Column("path", String(500)), Column("line", Integer), Column("owner", String(128)), Column("status", String(16), index=True), Column("note", Text), Column("present", Boolean),
+    Column("first_seen", String(32)), Column("last_seen", String(32)), Column("handled_by", String(128)), Column("handled_at", String(32)),
+)
+revocations = Table(
+    "revocations", md, Column("kind", String(8), primary_key=True), Column("id", String(160), primary_key=True), Column("since", Integer), Column("ts", String(32)),
+    Column("actor_name", String(128)), Column("reason", Text),
+)
+# 身份系统同步过来的员工目录
+users = Table(
+    "users", md, Column("id", String(64), primary_key=True), Column("external_id", String(160), index=True), Column("user_name", String(160), index=True),
+    Column("display_name", String(160)), Column("emails", JSON), Column("department", String(160)), Column("active", Boolean), Column("deleted", Boolean), Column("updated_at", String(32)),
+)
+# 每个 Agent、应用最近什么时候用过、从哪里用、每小时用多少次
+activity = Table(
+    "activity", md, Column("kind", String(8), primary_key=True), Column("id", String(160), primary_key=True), Column("first_ts", String(32)), Column("last_ts", String(32)),
+    Column("calls", Integer), Column("noticed", String(32)),
+)
+sources = Table(
+    "sources", md, Column("kind", String(8), primary_key=True), Column("id", String(160), primary_key=True), Column("source", String(64), primary_key=True),
+    Column("first_ts", String(32)), Column("last_ts", String(32)), Column("calls", Integer),
+)
+usage_hours = Table(
+    "usage_hours", md, Column("kind", String(8), primary_key=True), Column("id", String(160), primary_key=True), Column("hour", String(13), primary_key=True), Column("calls", Integer),
+)
+sts_keys = Table("sts_keys", md, Column("kid", String(64), primary_key=True), Column("jwk", JSON, nullable=False), Column("seen_at", String(32)))
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
 kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
 

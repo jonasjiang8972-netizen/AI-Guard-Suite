@@ -32,7 +32,7 @@ p { margin: 0; }
 .trace .arco-timeline-item-content { width: 100%; } .trace p { margin: 2px 0; } .trace blockquote { margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--color-border-3); overflow-wrap: anywhere; }
 .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px; margin: 16px 0; } .secret { user-select: all; padding: 12px; background: var(--color-fill-2); white-space: pre-wrap; }
 .cond { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 8px; margin-bottom: 8px; } .cond .arco-form-item { margin: 0; }
-.cond.over { grid-template-columns: 2fr 1fr auto; }
+.cond.over { grid-template-columns: 2fr 1fr auto; } .cond.refs { grid-template-columns: 1fr 2fr auto; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; } .two > .wide { grid-column: 1 / -1; }
 
 .login { display: flex; height: 100vh; } .login .banner { width: 550px; flex: none; display: grid; place-content: center; text-align: center; color: #f7f8fa; background: linear-gradient(163.85deg, #1d2129 0%, #00308f 100%); } .login .banner h2 { margin: 0; font-size: 20px; font-weight: 500; } .login .banner p { margin-top: 8px; color: #a9aeb8; } .login .banner svg { width: 380px; margin-top: 36px; }
@@ -42,4 +42,4 @@ p { margin: 0; }
 @media (max-width: 480px) { .navbar .logo span { display: none; } }
 @media (prefers-reduced-motion: reduce) { .content { transition: none; } }
 /* Arco 表格默认在任意字母处断行，英文名会被拆开 */
-.arco-table .arco-table-td { word-break: normal; overflow-wrap: anywhere; }
+.arco-table .arco-table-td, .arco-table .arco-table-cell, .arco-table .arco-table-cell-wrap-value { word-break: normal; overflow-wrap: anywhere; }
