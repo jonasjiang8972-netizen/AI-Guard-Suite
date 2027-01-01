@@ -4,6 +4,7 @@
 """
 import copy
 import json
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -14,14 +15,20 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..common import from_source, make_traceparent, trace_id_from
 from ..credentials import CredentialError
-from ..detection.client import DetectionUnavailable
+from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
-from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt, mode_of, scope_matches
+from ..policy.evaluate import RANK, Ctx, apply_content, blocking, keywords_of, masked_excerpt, mode_of, scope_matches
 from .runtime import Runtime, summarize_hits
 from .slots import keep_json
 
 INDIRECT_ONLY = {"indirect_injection", "hidden_text", "malicious_link"}
-MAX_TOKEN_RUN = 512
+# 系统提示里只认这两类：肉眼看不见的字符和外传链接。“忽略之前的指令”这类话在正常的系统提示里很常见（教模型怎么拒绝），不能算
+SYSTEM_ONLY = {"hidden_text", "malicious_link"}
+# 流式输出时，一串连续字符最多扣留多长。JWT 常有一两千字
+MAX_TOKEN_RUN = 4096
+# 私钥是多行的，从开头一直扣到结尾
+MAX_KEY_RUN = 9000
+_KEY_START = re.compile(r"-----BEGIN [A-Z ]{0,40}(?:-{0,5}$|PRIVATE KEY-----)")
 
 
 def err(status: int, message: str, code: str) -> JSONResponse:
@@ -54,7 +61,9 @@ def _relevant(finding: dict, role: str) -> bool:
     cat = finding["category"]
     if cat.split(".")[0] in ("pii", "secret", "internal"):
         return True
-    if role in ("system", "developer", "assistant"):
+    if role in ("system", "developer"):
+        return cat in SYSTEM_ONLY
+    if role == "assistant":
         return False
     return role != "user" or cat not in INDIRECT_ONLY
 
@@ -96,15 +105,35 @@ class StreamScanner:
     async def finish(self) -> str:
         return "" if self.stopped or not self.pending else await self._scan(True)
 
+    def _safe_cut(self, cut: int) -> int:
+        """往回找一个不会把密钥、卡号、账号切成两半的位置。"""
+        text, run = self.pending, cut
+        while run > 0:
+            ch = text[run - 1]
+            if ch.isascii() and not ch.isspace():
+                run -= 1
+            elif ch == " " and (m := re.search(r"[!-~]+$", text[max(run - 41, 0):run - 1])) and re.search(r"\d", m.group()) and (run == cut or re.match(r"[!-~]*\d", text[run:run + 40])):
+                run -= 1  # 卡号、账号常按四位一组用空格隔开
+            else:
+                break
+        if cut - run <= MAX_TOKEN_RUN:
+            cut = run
+        for m in _KEY_START.finditer(text):
+            if "-----END" not in text[m.end():] and len(text) - m.start() < MAX_KEY_RUN:
+                cut = min(cut, m.start())
+        return cut
+
     async def _scan(self, final: bool) -> str:
         segment, base = self.tail + self.pending, len(self.tail)
         rules = self.gw.rt.policy.rules
+        words = keywords_of(self.gw.rt.policy.all_rules, "C4", self.ctx)
+        self.overlap = max(self.overlap, *(len(w) for w in words), 0)  # 关键词比重叠还长时，会先放出前半截
         try:
-            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], keywords_of(self.gw.rt.policy.all_rules, "C4", self.ctx))
+            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], words, strict=self.on_failure == "closed")
             item = data["items"][0]
         except DetectionUnavailable as e:
             self.failure = str(e)
-            if self.on_failure == "closed":
+            if self.on_failure == "closed" or isinstance(e, DetectionOversize) and blocking(rules, "C4", self.ctx):
                 self.stopped = True
                 return ""
             out, self.tail, self.pending = self.pending, (self.tail + self.pending)[-self.overlap:], ""
@@ -123,12 +152,7 @@ class StreamScanner:
             return ""
         cut = len(self.pending)
         if not final:
-            cut = max(len(self.pending) - self.overlap, 0)
-            run = cut
-            while run > 0 and self.pending[run - 1].isascii() and not self.pending[run - 1].isspace():
-                run -= 1
-            if cut - run <= MAX_TOKEN_RUN:
-                cut = run
+            cut = self._safe_cut(max(len(self.pending) - self.overlap, 0))
             for f in sorted(fresh, key=lambda f: -f["start"]):
                 if f["start"] - base < cut < f["end"] - base and f["end"] - f["start"] < 2000:
                     cut = max(f["start"] - base, 0)
@@ -179,9 +203,9 @@ class AIGateway:
         note = "含未检测的图片或音频" if unchecked else ""
         t0 = time.perf_counter()
         try:
-            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(self.rt.policy.all_rules, "C1", ctx))
+            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(self.rt.policy.all_rules, "C1", ctx), strict=app.on_failure == "closed")
         except DetectionUnavailable as e:
-            closed = app.on_failure == "closed"
+            closed = app.on_failure == "closed" or isinstance(e, DetectionOversize) and blocking(rules, "C1", ctx)
             eid = self._event(
                 app, ident, trace, body.get("model", ""), "C1", decision="deny" if closed else "allow",
                 effect="fail_closed" if closed else "fail_open", detection_status="unavailable", detail=str(e),
@@ -232,9 +256,9 @@ class AIGateway:
         texts = [c[k] for c, k in slots]
         t0 = time.perf_counter()
         try:
-            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", ctx))
+            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", ctx), strict=app.on_failure == "closed")
         except DetectionUnavailable as e:
-            closed = app.on_failure == "closed"
+            closed = app.on_failure == "closed" or isinstance(e, DetectionOversize) and blocking(rules, "C4", ctx)
             self._event(app, ident, trace, model, "C4", decision="deny" if closed else "allow",
                         effect="fail_closed" if closed else "fail_open", detection_status="unavailable", detail=str(e),
                         content_hash=self.rt.audit.content_hash("\n".join(texts)))

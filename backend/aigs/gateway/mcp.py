@@ -18,12 +18,13 @@ from fastapi.responses import JSONResponse, Response
 
 from ..common import from_source, make_traceparent, trace_id_from
 from ..credentials import CredentialError, auth_headers
-from ..detection.client import DetectionUnavailable
+from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
 from ..policy.evaluate import (
     RANK,
     Ctx,
     apply_content,
+    blocking,
     evaluate_grants,
     filter_fields,
     get_arg,
@@ -33,7 +34,7 @@ from ..policy.evaluate import (
     scope_matches,
     try_json,
 )
-from ..policy.fingerprint import fingerprint
+from ..policy.fingerprint import fingerprint, same_tool
 from ..policy.models import Agent, Server, Tool
 from ..sts import scope_of
 from .runtime import Runtime, summarize_hits
@@ -108,6 +109,24 @@ def check_headers(headers, body: dict) -> str | None:
         if got != value:
             return f"请求头 {name} 与请求体不一致"
     return None
+
+
+NOT_ALLOWED = "此 Agent 没有登记使用该服务"
+TOOL_KEYS = {"name", "title", "description", "inputSchema", "outputSchema", "annotations", "icons", "execution"}
+
+
+def bare_schema(node):
+    """去掉 JSON Schema 里给人看的文字，校验规则不变。properties 下面的是字段名，不能当成说明删掉。"""
+    if isinstance(node, list):
+        return [bare_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k in ("description", "title", "$comment", "examples", "default", "_meta"):
+            continue
+        out[k] = {n: bare_schema(x) for n, x in v.items()} if k in ("properties", "$defs", "definitions", "patternProperties") and isinstance(v, dict) else v if k in ("enum", "const", "required") else bare_schema(v)
+    return out
 
 
 class MCPGateway:
@@ -292,7 +311,7 @@ class MCPGateway:
 
     async def _dispatch(self, c: "Call") -> Response:
         body, method = c.body, c.body["method"]
-        if refusal := self._admit(c):
+        if refusal := self._admit(c) or self._may_read(c):
             return refusal
         try:
             if method == "tools/call":
@@ -312,7 +331,7 @@ class MCPGateway:
             return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail=str(e), severity="high"), CREDENTIAL_TEXT)
 
     async def _notification(self, c: "Call") -> Response:
-        if not c.server or self.rt.revoked(c.ident) or c.agent and c.agent.status != "active" or c.server.status == "blocked" or c.server.status == "pending" and self._builtin("c0.unreviewed-server", c, "")[1]:
+        if self._admit(c):
             return Response(status_code=403)
         try:
             status, _, back = await self._send(c.server, await self._headers(c), c.body)
@@ -354,17 +373,45 @@ class MCPGateway:
                 eid = self._event(c, "C2", "deny", "blocked" if enforced else "passed", [hit], detail=c.ident.basis)
                 if enforced:
                     return self.refuse(c, eid, DENY_TEXT)
+        # 工具调用在后面连同参数一起判断，这里管其余方法
+        if c.body["method"] != "tools/call" and c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
+            return self._denied(c, NOT_ALLOWED)
         return None
 
-    def _tool_problem(self, server: Server, live: dict | None, name: str) -> tuple[str, dict]:
-        """返回（问题, 附加字段）。live 是上游当前的工具定义。"""
+    def _denied(self, c: "Call", why: str) -> Response | None:
+        """按“默认拒绝”规则当前的模式处理。"""
+        hit, enforced = self._builtin("c2.default-deny", c, why)
+        if not hit:
+            return None
+        eid = self._event(c, "C2", "deny", "blocked" if enforced else "passed", [hit], detail=f"{c.body['method']}：{why}")
+        return self.refuse(c, eid, DENY_TEXT) if enforced else None
+
+    def _may_read(self, c: "Call") -> Response | None:
+        """资源和提示词模板不经过工具，没有逐项授权。至少要有这个服务上任意一个工具的授权，才能读。"""
+        if not c.body["method"].startswith(("resources/", "prompts/", "completion/")):
+            return None
+        for r in self.rt.policy.rules:
+            s = r.scope
+            if r.kind != "tool_grant" or s.agents and c.ctx.agent not in s.agents or s.apps and c.ctx.app not in s.apps:
+                continue
+            if s.servers and c.server_id not in s.servers or s.tools and not any(t.startswith(c.server_id + "/") for t in s.tools):
+                continue
+            if ("*" in s.user_roles or set(s.user_roles) & set(c.ctx.user_roles)) if c.ctx.path == "delegated" else r.allow_autonomous:
+                return None
+        return self._denied(c, "没有这个服务上任何工具的授权")
+
+    def _tool_problem(self, server: Server, live: dict | None, name: str, listed: bool = True) -> tuple[str, dict]:
+        """返回（问题, 附加字段）。live 是上游当前的工具定义；listed=False 表示还没去上游读，只按登记判断。"""
         pinned = next((t for t in server.tools if t.name == name), None)
         if pinned and pinned.status == "blocked":
             return "blocked", {}
         snapshot = {"tool_snapshot": {"server": server.id, "tool": live}} if live else {}
         if not pinned:
             return "工具未登记", snapshot
-        if live and fingerprint(live) != pinned.fingerprint:
+        if live is None and listed:
+            # 上游把工具从清单里拿掉，就核对不了它现在是什么样
+            return "上游的工具清单里没有这个工具，无法核对", {}
+        if live and not same_tool(live, pinned.fingerprint, pinned.fp_version):
             return "工具描述或参数与登记时不一致", snapshot
         if pinned.status == "pending":
             return "工具待审核", {}
@@ -393,6 +440,10 @@ class MCPGateway:
                 if any(r.kind == "field_filter" and scope_matches(r.scope, c.ctx) and mode_of(r, c.ctx) == "block" for r in self.rt.policy.rules):
                     # 返回字段会被裁剪或打码，原来的返回结构声明不再成立，留着会让客户端校验失败
                     t.pop("outputSchema", None)
+                # 只转发协议规定的字段。返回结构里的说明文字不进指纹，去掉，免得成为藏指令的地方
+                t = {k: v for k, v in t.items() if k in TOOL_KEYS}
+                if "outputSchema" in t:
+                    t["outputSchema"] = bare_schema(t["outputSchema"])
                 keep.append(t)
             msg["result"]["tools"] = keep
         return JSONResponse(msg, status, headers={**c.out_headers, **back})
@@ -408,7 +459,7 @@ class MCPGateway:
         up = await self._headers(c, "tools/list")
 
         # C0：工具指纹
-        problem, extra = self._tool_problem(c.server, None, name)
+        problem, extra = self._tool_problem(c.server, None, name, listed=False)
         if not problem:
             live = (await self._live_tools(c.server, up, c.body)).get(name)
             problem, extra = self._tool_problem(c.server, live, name)
@@ -427,12 +478,12 @@ class MCPGateway:
         texts = slots.values
         outbound = bool(c.tool and c.tool.outbound)
         octx = Ctx(**{**c.ctx.__dict__, "destination": c.tool.destination if outbound else ""})
-        detected, failure = None, ""
+        detected, failure, oversize = None, "", False
         try:
-            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", octx))
+            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", octx), strict=bool(c.tool and c.tool.on_failure == "closed"))
             detected = slots.localize(data["items"])
         except DetectionUnavailable as e:
-            failure = str(e)
+            failure, oversize = str(e), isinstance(e, DetectionOversize)
         c.args_summary = _summarize(args, detected)
         raw = json.dumps(args, sort_keys=True, ensure_ascii=False)
         c.args_hash, c.args_raw = self.rt.audit.content_hash(raw), raw if self._keeps_original(c) else ""
@@ -441,7 +492,7 @@ class MCPGateway:
         ms = lambda: round((time.perf_counter() - t0) * 1000, 1)  # noqa: E731
         common = {"args_summary": c.args_summary, "content_hash": c.args_hash, "original": c.args_raw}
         if c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
-            decision, rule, reason = "deny", None, "此 Agent 没有登记使用该服务"
+            decision, rule, reason = "deny", None, NOT_ALLOWED
         else:
             g = evaluate_grants(self.rt.policy.rules, c.ctx, args)
             decision, rule, reason = g.decision, g.rule, g.reason
@@ -471,7 +522,7 @@ class MCPGateway:
                     return self.refuse(c, eid, DENY_TEXT)
 
         # C4：出站内容。检测引擎不可用时按工具的故障策略处理
-        if detected is None and c.tool and c.tool.on_failure == "closed":
+        if detected is None and (c.tool and c.tool.on_failure == "closed" or oversize and outbound and blocking(self.rt.policy.rules, "C4", octx)):
             eid = self._event(c, "C2", "deny", "fail_closed", detail=failure, detection_status="unavailable", severity="high", latency_ms=ms(), **common)
             return self.refuse(c, eid, UNAVAILABLE_TEXT)
         if outbound and detected is None:
@@ -597,11 +648,12 @@ class MCPGateway:
         untrusted = c.server.untrusted_content or c.server.external
         detectors = ["sensitive", "injection", "indirect"] if untrusted or not c.tool_name else ["sensitive"]
         joined = self.rt.audit.content_hash("\n".join(texts))
+        strict = (c.tool.on_failure if c.tool else c.server.on_failure) == "closed"
         try:
-            data = await self.rt.detection.detect(slots.texts, detectors, keywords_of(self.rt.policy.all_rules, "C3", c.ctx))
+            data = await self.rt.detection.detect(slots.texts, detectors, keywords_of(self.rt.policy.all_rules, "C3", c.ctx), strict=strict)
             slots.localize(data["items"])
         except DetectionUnavailable as e:
-            closed = bool(c.tool and c.tool.on_failure == "closed")
+            closed = strict or isinstance(e, DetectionOversize) and blocking(self.rt.policy.rules, "C3", c.ctx)
             eid = self._event(c, "C3", "deny" if closed else "allow", "fail_closed" if closed else "fail_open", field_hits,
                               detection_status="unavailable", detail=str(e), content_hash=joined, original=raw)
             return self.refuse(c, eid, UNAVAILABLE_TEXT) if closed else None

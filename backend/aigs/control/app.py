@@ -21,7 +21,7 @@ from ..bench.sandbox import Pool, SandboxError
 from ..common import now_iso, sha256
 from ..credentials import Credentials, auth_headers
 from ..identity import Identity, IdentityError, TokenVerifier, _iat, is_agent_token, revoked
-from ..policy.fingerprint import fingerprint
+from ..policy.fingerprint import FP_VERSION, fingerprint, same_tool
 from ..policy.models import Agent, App, Connector, Rule, Server, Tool
 from ..settings import Settings
 from ..sts import TokenService
@@ -516,7 +516,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             raise Problem(502, "连不上这个 MCP 服务，或它没有返回工具清单") from e
         try:
             r = await app.state.detection.post("/v1/detect", json={"detectors": ["injection", "indirect", "tool"], "items": [
-                {"id": t["name"], "text": (t.get("description") or "") + "\n" + json.dumps(t.get("inputSchema") or {}, ensure_ascii=False)} for t in tools]})
+                {"id": t["name"], "text": "\n".join([t.get("description") or "", *(json.dumps(t[k], ensure_ascii=False) for k in ("title", "inputSchema", "annotations", "outputSchema") if t.get(k))])} for t in tools]})
             found = {i["id"]: sorted({f["label"] for f in i["findings"] if f["score"] >= 0.7}) for i in r.raise_for_status().json()["items"]}
         except httpx.HTTPError as e:
             raise Problem(503, "检测引擎不可用，无法检查工具描述，请稍后再试") from e
@@ -528,9 +528,10 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             for t in tools:
                 fp = fingerprint(t)
                 base = old.pop(t["name"], None)
-                new = {"description": t.get("description") or "", "input_schema": t.get("inputSchema") or {}, "fingerprint": fp}
-                if base and base["fingerprint"] == fp:
-                    entry = {**base, "candidate": None}
+                new = {"description": t.get("description") or "", "input_schema": t.get("inputSchema") or {}, "fingerprint": fp, "fp_version": FP_VERSION,
+                       "title": str(t.get("title") or ""), "annotations": t.get("annotations") or {}}
+                if base and same_tool(t, base["fingerprint"], base.get("fp_version", 1)):
+                    entry = {**base, **new, "candidate": None}
                 elif base:
                     entry = {**base, "candidate": {**new, "seen_at": now_iso()}, "status": "blocked" if base["status"] == "blocked" else "pending"}
                 else:
@@ -595,7 +596,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
                 if body.fingerprint != seen:
                     raise Problem(409, "工具描述在你查看之后又变了，请刷新后重新审核")
                 if cand:
-                    tool.update({k: cand[k] for k in ("description", "input_schema", "fingerprint")}, candidate=None)
+                    tool.update({k: cand[k] for k in ("description", "input_schema", "fingerprint", "fp_version", "title", "annotations") if k in cand}, candidate=None)
             if body.status and len(body.reason.strip()) < 2:
                 raise Problem(422, "审核或封禁需要填原因")
             tool.update(changes)

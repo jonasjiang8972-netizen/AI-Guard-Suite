@@ -8,11 +8,16 @@ class DetectionUnavailable(Exception):
     pass
 
 
+class DetectionOversize(DetectionUnavailable):
+    """内容太长，没有检查。长度由调用方决定，不算引擎故障：有规则在阻断时要拒绝，否则加长内容就能绕过检测。"""
+
+
 class DetectionClient:
     def __init__(self, url: str, token: str, timeout_ms: int, failures: int, open_seconds: float, transport=None):
         self.http = httpx.AsyncClient(
             base_url=url, headers={"X-AIGS-Service": token}, timeout=timeout_ms / 1000, transport=transport
         )
+        self.timeout = timeout_ms / 1000
         self.max_failures, self.open_seconds = failures, open_seconds
         self.failures = 0
         self.open_until = 0.0
@@ -21,7 +26,8 @@ class DetectionClient:
     def state(self) -> str:
         return "open" if time.monotonic() < self.open_until else "closed"
 
-    async def detect(self, texts: list[str], detectors: list[str], keywords: list[str] = ()) -> dict:
+    async def detect(self, texts: list[str], detectors: list[str], keywords: list[str] = (), strict: bool = False) -> dict:
+        """strict：故障时要拒绝的对象用。检测模型没跑成、只跑了规则层，也算没有检测。"""
         if not any(texts):
             return {"items": [{"id": str(i), "findings": [], "languages": []} for i in range(len(texts))], "status": "ok"}
         if self.state == "open":
@@ -30,7 +36,7 @@ class DetectionClient:
             resp = await self.http.post("/v1/detect", json={
                 "items": [{"id": str(i), "text": t} for i, t in enumerate(texts)],
                 "detectors": detectors, "keywords": list(keywords),
-            })
+            }, timeout=self.timeout + sum(map(len, texts)) / 200_000)  # 长内容按长度放宽，不能因为长就超时放行
             data = resp.raise_for_status().json()
         except (httpx.HTTPError, ValueError) as e:
             self.failures += 1
@@ -40,5 +46,7 @@ class DetectionClient:
             raise DetectionUnavailable("检测超时" if isinstance(e, httpx.TimeoutException) else "检测引擎不可用") from e
         self.failures = 0
         if data["status"] == "too_large":
-            raise DetectionUnavailable("内容超过检测上限")
+            raise DetectionOversize("内容超过检测上限")
+        if strict and data["status"] == "partial":
+            raise DetectionUnavailable("检测模型不可用，只完成了规则检测")
         return data

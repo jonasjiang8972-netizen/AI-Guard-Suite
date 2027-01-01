@@ -50,7 +50,8 @@ _SCRIPTS = [
     ("vi", re.compile(r"[ăđơưĂĐƠƯ\u1ea0-\u1ef9]")),
 ]
 _HAN = re.compile(r"[\u3400-\u9fff]")
-_LATIN_WORDS = re.compile(r"[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){2,}")
+# 前面加边界：没有的话，一长串字母会从每个位置各试一遍，2 万字要 5 秒
+_LATIN_WORDS = re.compile(r"(?<![A-Za-z])[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){2,}")
 
 
 def languages(text: str) -> list[str]:

@@ -5,7 +5,7 @@ Presidio 内置规则用 \\b 做边界，汉字与数字之间没有 \\b，"卡�
 import re
 
 from presidio_analyzer import Pattern, PatternRecognizer
-from presidio_analyzer.predefined_recognizers import IbanRecognizer, UsSsnRecognizer
+from presidio_analyzer.predefined_recognizers import IbanRecognizer
 
 FLAGS = re.MULTILINE
 
@@ -70,9 +70,11 @@ def build() -> list:
         Checked("BANK_CARD", D0 + r"(?:\d{4}[ \-]\d{4}[ \-]\d{4}[ \-]\d{1,7}|3[47]\d{2}[ \-]\d{6}[ \-]\d{5}|(?:4|5[1-5]|2[2-7]|35|62|3[47])\d{11,17})" + D1, 0.85, luhn),
         Checked("EMAIL", r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@(?:[A-Za-z0-9\-]{1,63}\.)+[A-Za-z]{2,24}(?![A-Za-z0-9])", 0.8),
         Checked("API_KEY", T0 + r"(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_\-]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|sk-[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{35}|LTAI[A-Za-z0-9]{12,26})", 0.95),
-        Checked("PRIVATE_KEY", r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?:[\s\S]{0,8000}?-----END (?:[A-Z]+ )*PRIVATE KEY-----)?", 1.0),
+        Checked("PRIVATE_KEY", r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?:[\s\S]{0,8000}?-----END (?:[A-Z]+ )*PRIVATE KEY-----|[\s\S]{0,8000})", 1.0),
         Checked("JWT", T0 + r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", 0.95),
         Checked("PASSWORD", r"(?i:password|passwd|pwd|secret|api[_\-]?key|access[_\-]?token|密码|口令|密钥|パスワード)[\"']?\s*(?:[:：=]|是|为|は)\s*[\"']?\K[^\s\"'，。,;；]{8,64}", 0.75),
         IbanRecognizer(),
-        UsSsnRecognizer(),
+        # Presidio 自带的社保号规则没有上下文时最高 0.5 分，到不了生效线
+        Checked("US_SSN", D0 + r"(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}" + D1, 0.75),
+        Checked("US_SSN", r"(?i:\bSSN\b|social\s+security)[^\d\n]{0,20}\K(?!000|666|9\d\d)\d{3}[ \-]?(?!00)\d{2}[ \-]?(?!0000)\d{4}" + D1, 0.85),
     ]

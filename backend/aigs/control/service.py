@@ -9,7 +9,7 @@ from sqlalchemy import and_, func, insert, select, update
 from sqlalchemy.engine import Connection
 
 from ..common import now_iso, sha256
-from ..policy.fingerprint import fingerprint
+from ..policy.fingerprint import FP_VERSION, fingerprint, same_tool
 from ..policy.models import Agent, App, Bundle, Connector, Revocation, Rule, Server, Tool
 from . import db, notify, risk
 from .presets import BUILTIN, CONTENT
@@ -517,11 +517,12 @@ def _tool_changed(store, c: Connection, snap: dict):
     if not doc:
         return
     fp = fingerprint(new)
-    cand = {"description": new.get("description") or "", "input_schema": new.get("inputSchema") or {}, "fingerprint": fp, "seen_at": now_iso()}
+    cand = {"description": new.get("description") or "", "input_schema": new.get("inputSchema") or {}, "fingerprint": fp, "fp_version": FP_VERSION,
+            "title": str(new.get("title") or ""), "annotations": new.get("annotations") or {}, "seen_at": now_iso()}
     tool = next((t for t in doc["tools"] if t["name"] == new["name"]), None)
     if tool is None:
-        doc["tools"].append({**Tool(name=new["name"], description=cand["description"], input_schema=cand["input_schema"], fingerprint=fp).model_dump(), "candidate": None, "findings": []})
-    elif tool.get("candidate", None) and tool["candidate"]["fingerprint"] == fp or tool["fingerprint"] == fp:
+        doc["tools"].append({**Tool(name=new["name"], description=cand["description"], input_schema=cand["input_schema"], fingerprint=fp, fp_version=FP_VERSION, title=cand["title"], annotations=cand["annotations"]).model_dump(), "candidate": None, "findings": []})
+    elif tool.get("candidate", None) and tool["candidate"]["fingerprint"] == fp or same_tool(new, tool["fingerprint"], tool.get("fp_version", 1)):
         return
     else:
         tool["candidate"] = cand
