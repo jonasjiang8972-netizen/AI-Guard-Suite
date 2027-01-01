@@ -1,6 +1,6 @@
 import hashlib
 import hmac
-import os
+import ipaddress
 import re
 import secrets
 from datetime import UTC, datetime
@@ -32,17 +32,13 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def resolve_credential(ref: str) -> str:
-    """凭据引用。首批支持 env:变量名；凭据产品（安当 SMS、Vault、CyberArk）连接器按同一接口扩展。
-
-    取回的值只在内存里使用，不写日志。
-    """
-    if not ref:
-        return ""
-    scheme, _, name = ref.partition(":")
-    if scheme != "env" or not name:
-        raise ValueError("凭据只能写引用，目前支持 env:变量名")
-    value = os.environ.get(name, "")
-    if not value:
-        raise ValueError(f"凭据引用 {ref} 没有取到值")
-    return value
+def from_source(source: str, allowed: list[str]) -> bool:
+    """来源是否在登记的网段里。没有登记网段时不限。"""
+    if not allowed:
+        return True
+    try:
+        ip = ipaddress.ip_address(source)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip in ipaddress.ip_network(n) for n in allowed)

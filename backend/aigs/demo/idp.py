@@ -13,6 +13,7 @@ USERS = {
     "zhao.op": {"name": "赵敏", "title": "操作员（SOC 值班）", "roles": ["operator"], "department": "信息安全部"},
     "li.audit": {"name": "李正", "title": "审计管理员", "roles": ["auditor"], "department": "内审部"},
     "wang.emp": {"name": "王可", "title": "工单系统员工", "roles": ["ticket_staff"], "department": "采购部"},
+    "liu.emp": {"name": "刘洋", "title": "工单系统员工（演示离职）", "roles": ["ticket_staff"], "department": "采购部"},
     "chen.emp": {"name": "陈默", "title": "普通员工", "roles": ["staff"], "department": "行政部"},
     "cust-1001": {"name": "测试客户 1001", "title": "外部客户", "roles": ["customer"], "customer_id": "C1001"},
 }
@@ -45,7 +46,7 @@ class DemoIdp:
 
         @app.get("/users")
         def users():
-            return [{"id": k, "name": v["name"], "title": v["title"]} for k, v in USERS.items() if k != "cust-1001"]
+            return [{"id": k, "name": v["name"], "title": v["title"]} for k, v in USERS.items() if k not in ("cust-1001", "liu.emp")]
 
         @app.post("/token")
         def token(body: dict):

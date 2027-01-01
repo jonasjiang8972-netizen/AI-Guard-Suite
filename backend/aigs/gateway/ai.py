@@ -12,10 +12,11 @@ import httpx
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ..common import make_traceparent, resolve_credential, trace_id_from
+from ..common import from_source, make_traceparent, trace_id_from
+from ..credentials import CredentialError
 from ..detection.client import DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
-from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt, scope_matches
+from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt, mode_of, scope_matches
 from .runtime import Runtime, summarize_hits
 from .slots import keep_json
 
@@ -162,7 +163,7 @@ class AIGateway:
             user_name=ident.user_name, department=ident.department, identity_path=ident.path, identity_basis=ident.basis,
             delegation=ident.delegation(), model=model, credential_ref=app.credential_ref, checkpoint=checkpoint,
             destination=app.destination if checkpoint == "C4" else "model", data_level=app.data_level,
-            decision=decision, hits=hits, policy_revision=self.rt.policy.bundle.revision, **top, **kw,
+            decision=decision, hits=hits, policy_revision=self.rt.policy.bundle.revision, **{**top, **kw},
         )
 
     async def check_input(self, app, ident, trace, body, ctx) -> tuple[dict, str]:
@@ -391,11 +392,9 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
             return None, err(403, "该应用已被暂停", "app_suspended")
         return target, None
 
-    def upstream_headers(target, trace) -> dict:
-        h = {"traceparent": make_traceparent(trace)}
-        if cred := resolve_credential(target.credential_ref):
-            h["Authorization"] = f"Bearer {cred}"
-        return h
+    async def upstream_headers(target, trace) -> tuple[dict, str]:
+        cred = await rt.credentials.get(target.credential_ref)
+        return {"traceparent": make_traceparent(trace), **({"Authorization": f"Bearer {cred}"} if cred else {})}, cred
 
     @app.get("/v1/models")
     async def models(request: Request, authorization: str = Header("")):
@@ -403,7 +402,8 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
         if bad:
             return bad
         try:
-            r = await gw.upstream.get(target.upstream_base_url.rstrip("/") + "/models", headers=upstream_headers(target, trace_id_from(request.headers)))
+            headers, _ = await upstream_headers(target, trace_id_from(request.headers))
+            r = await gw.upstream.get(target.upstream_base_url.rstrip("/") + "/models", headers=headers)
             return JSONResponse(r.json(), r.status_code)
         except (httpx.HTTPError, ValueError):
             return err(502, "模型服务不可用", "upstream_error")
@@ -429,6 +429,20 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
         model = str(body.get("model", ""))
         ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination="model")
         out_headers = {"x-aigs-trace-id": trace}
+        source = request.client.host if request.client else ""
+        if reason := rt.revoked(ident):
+            gw._event(target, ident, trace, model, "C1", decision="deny", effect="blocked", detail=reason, severity="high", source=source)
+            return err(401, "登录已失效，请重新登录", "user_token_revoked")
+        if not from_source(source, target.allowed_sources):
+            rule = rt.policy.builtin.get("c0.unknown-source")
+            mode = mode_of(rule, ctx) if rule and rule.enabled else "observe"
+            if rule and rule.enabled:
+                gw._event(target, ident, trace, model, "C0", decision="deny", effect="blocked" if mode == "block" else "passed", source=source,
+                          detail=f"应用 key 来自 {source}，不在登记的来源里", hits=[{
+                              "rule_id": rule.id, "rule_name": rule.name, "rule_version": rule.version, "mode": mode, "action": "deny", "enforced": mode == "block",
+                              "severity": rule.severity, "count": 1, "categories": [rule.id], "labels": [f"来自 {source}"]}])
+            if mode == "block":
+                return err(403, "这个应用 key 不能在当前位置使用", "source_not_allowed")
 
         forward, blocked = await gw.check_input(target, ident, trace, body, ctx)
         if blocked:
@@ -440,17 +454,21 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
         ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination=target.destination)
         url = target.upstream_base_url.rstrip("/") + "/chat/completions"
         try:
-            req = gw.upstream.build_request("POST", url, json=forward, headers=upstream_headers(target, trace))
+            headers, cred = await upstream_headers(target, trace)
+            req = gw.upstream.build_request("POST", url, json=forward, headers=headers)
             resp = await gw.upstream.send(req, stream=True)
             if resp.status_code >= 400 or not body.get("stream"):
                 await resp.aread()
-        except ValueError as e:
-            return err(500, str(e), "credential_error")
+        except CredentialError as e:
+            gw._event(target, ident, trace, model, "C1", decision="deny", effect="blocked", detail=str(e), severity="high", source=source)
+            return err(502, "访问模型所需的凭据暂时取不到", "credential_error")
         except httpx.HTTPError:
             return err(502, "模型服务不可用", "upstream_error")
         if resp.status_code >= 400:
             try:
-                return JSONResponse(resp.json(), resp.status_code, headers=out_headers)
+                # 有的模型服务会在错误信息里带上收到的 key
+                text = resp.text.replace(cred, "***") if cred else resp.text
+                return JSONResponse(json.loads(text), resp.status_code, headers=out_headers)
             except ValueError:
                 return err(502, "模型服务返回错误", "upstream_error")
         if body.get("stream"):

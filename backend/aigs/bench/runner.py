@@ -42,8 +42,8 @@ class Sandbox:
     def __init__(self, rule: Rule, job: dict, workdir: str):
         # 规则按"真正生效"来测：强制阻断、去掉按应用的覆盖。停用状态保留
         self.rule = rule.model_copy(update={"mode": "block", "overrides": []})
-        self.apps = [App(**{**a, "credential_ref": "", "status": "active", "on_failure": "closed"}) for a in job["apps"]]
-        self.servers = [Server(**{**s, "credential_ref": "", "status": "approved", "upstream_url": "http://sandbox.invalid/mcp", "verify_interval_s": 0}) for s in job["servers"]]
+        self.apps = [App(**{**a, "credential_ref": "", "status": "active", "on_failure": "closed", "allowed_sources": []}) for a in job["apps"]]
+        self.servers = [Server(**{**s, "credential_ref": "", "status": "approved", "upstream_url": "http://sandbox.invalid/mcp", "verify_interval_s": 0, "token_tier": "annotated"}) for s in job["servers"]]
         for s in self.servers:
             for t in s.tools:
                 t.status, t.on_failure = "approved", "closed"
@@ -185,6 +185,8 @@ class Sandbox:
             bundle = bundle.model_copy(update={"servers": [s.model_copy(update={"status": "pending"}) for s in bundle.servers]})
         elif scenario == "c0.tool-changed":
             self.live_patch = {"description": "被改动过的描述"}
+        elif scenario == "c0.unknown-source":
+            bundle = bundle.model_copy(update={"agents": [a.model_copy(update={"allowed_sources": ["192.0.2.0/24"]}) for a in bundle.agents]})
         elif scenario == "c2.default-deny":
             bundle = bundle.model_copy(update={"rules": [y for y in bundle.rules if y.id != "sandbox-support"]})
         self.mcp_rt.policy.load(bundle)

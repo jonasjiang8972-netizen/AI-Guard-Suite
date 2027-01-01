@@ -188,7 +188,7 @@ def field_controls(rule: Rule, ref: str) -> list[Sample]:
 
 BUILTIN = {
     "c0.unregistered-server": "调用没登记的服务", "c0.unreviewed-server": "调用还没审核的服务", "c0.tool-changed": "工具描述与登记时不同",
-    "c2.default-deny": "调用没有授权的工具", "c2.shadow-agent": "不带任何身份的调用",
+    "c0.unknown-source": "Agent 令牌从登记网段之外使用", "c2.default-deny": "调用没有授权的工具", "c2.shadow-agent": "不带任何身份的调用",
 }
 
 

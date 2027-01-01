@@ -13,18 +13,24 @@ AGENTS = [
     {"id": "cs-bot", "name": "客服 Agent", "app_id": "A1", "owner": "客服中心", "purpose": "查询订单和物流", "client_id": "cs-bot", "allowed_servers": ["order-mcp"]},
     {"id": "crm-connector", "name": "CRM 连接器", "app_id": "A2", "owner": "销售部", "purpose": "读取合同", "client_id": "crm-connector", "allowed_servers": ["contract-mcp"]},
     {"id": "ticket-agent", "name": "工单 Agent", "app_id": "A3", "owner": "信息部 工单系统组", "purpose": "工单分派与回复", "client_id": "ticket-agent",
-     "allowed_servers": ["mail-mcp", "db-mcp", "weather-mcp"]},
+     "allowed_servers": ["erp-mcp", "mail-mcp", "db-mcp", "weather-mcp"]},
     {"id": "night-batch", "name": "夜间批处理 Agent", "app_id": "A3", "owner": "信息部 工单系统组", "purpose": "夜间汇总工单", "client_id": "night-batch", "allowed_servers": ["db-mcp", "mail-mcp"]},
     {"id": "lowcode-agent", "name": "低代码 Agent", "app_id": "A5", "owner": "数字化办公室", "purpose": "业务自动化", "client_id": "lowcode-agent"},
 ]
+# 工单系统支持 OAuth，用令牌交换；邮件系统只认静态 key，由网关现场注入；其余先做标注
 SERVERS = [
+    {"id": "erp-mcp", "name": "工单系统", "owner": "信息部 工单系统组", "data_level": "L3", "token_tier": "exchange"},
     {"id": "order-mcp", "name": "订单服务", "owner": "电商组", "data_level": "L3"},
-    {"id": "mail-mcp", "name": "邮件服务", "owner": "信息部", "data_level": "L3", "untrusted_content": True},
+    {"id": "mail-mcp", "name": "邮件服务", "owner": "信息部", "data_level": "L3", "untrusted_content": True,
+     "credential_ref": "vault:corp-vault/mail-service#api_key", "credential_style": "header", "credential_header": "X-API-Key"},
     {"id": "contract-mcp", "name": "合同库", "owner": "法务部", "data_level": "L4"},
     {"id": "db-mcp", "name": "报表库", "owner": "数据组", "data_level": "L3"},
     {"id": "weather-mcp", "name": "第三方天气服务", "owner": "信息部", "data_level": "L1", "external": True},
 ]
+VAULT = {"kind": "vault", "name": "集团凭据保险箱", "auth": "approle", "prefix": "aigs"}
 GRANTS = [
+    {"id": "c2.ticket-assign", "name": "工单 Agent 分派工单", "checkpoint": "C2", "kind": "tool_grant", "mode": "block",
+     "scope": {"agents": ["ticket-agent"], "tools": ["erp-mcp/ticket.assign"], "user_roles": ["ticket_staff"]}},
     {"id": "c2.order-query", "name": "客服查询本人订单", "checkpoint": "C2", "kind": "tool_grant", "mode": "block", "severity": "high",
      "scope": {"agents": ["cs-bot"], "tools": ["order-mcp/order.query"], "user_roles": ["customer"]},
      "allow_if": [{"arg": "customerId", "op": "equals_claim", "value": "customer_id"}]},
@@ -67,13 +73,12 @@ def seed(st: Stack) -> dict[str, str]:
     keys = {}
     sysadmin, sec, approver = st.api("qian.sys"), st.api("sun.sec"), st.api("zhou.appr")
     with sysadmin, sec, approver:
+        sec.put("/api/connectors/corp-vault", json={**VAULT, "address": st.url("vault")})
         for a in APPS:
             up = {"upstream_base_url": st.url("llm") + "/v1"} if a["id"] in ("A1", "A3") else {}
             sysadmin.put(f"/api/apps/{a['id']}", json={**a, **up})
             if up:
                 keys[a["id"]] = sysadmin.post(f"/api/apps/{a['id']}/key").json()["key"]
-        for a in AGENTS:
-            sysadmin.put(f"/api/agents/{a['id']}", json=a)
         for s in SERVERS:
             sysadmin.put(f"/api/servers/{s['id']}", json={**s, "upstream_url": st.mcp_upstream(s["id"])})
             doc = sysadmin.post(f"/api/servers/{s['id']}/discover").json()
@@ -81,6 +86,11 @@ def seed(st: Stack) -> dict[str, str]:
                 risky = {"high_risk": True, "outbound": True, "on_failure": "closed"} if t["name"] == "mail.send" else {"high_risk": True} if t["name"] == "db.query" else {}
                 sec.patch(f"/api/servers/{s['id']}/tools/{t['name']}", json={"status": "approved", "fingerprint": t["fingerprint"], "reason": "登记审核通过", **risky})
             sec.post(f"/api/servers/{s['id']}/approve", json={"reason": "登记审核通过"})
+        for a in AGENTS:
+            sysadmin.put(f"/api/agents/{a['id']}", json=a)
+        for cred in sysadmin.get("/api/identity").json()["credentials"]:
+            sysadmin.put(f"/api/credentials/{cred['id']}", json={"name": "邮件服务 key", "kind": "api_key", "replaceable": "no", "rotate_days": 90})
+            sysadmin.post(f"/api/credentials/{cred['id']}/check")
 
         for g in GRANTS:
             publish(sec, approver, g, "演示环境授权")

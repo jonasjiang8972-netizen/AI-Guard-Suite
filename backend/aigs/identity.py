@@ -22,6 +22,13 @@ class Identity:
     user_roles: list[str] = field(default_factory=list)
     user_claims: dict = field(default_factory=dict)
     agent_client_id: str = ""
+    # 令牌签发时间，和吊销时间比较用；没写签发时间的按 0 算，遇到吊销一律不认
+    user_iat: int = 0
+    agent_iat: int = 0
+
+    def user_keys(self) -> set[str]:
+        """员工的各种标识。身份系统推送过来的账号不一定用 sub 做编号，所以都比一遍。"""
+        return {str(v).lower() for k in ("sub", "oid", "preferred_username", "upn", "email") if (v := self.user_claims.get(k))}
 
     def delegation(self) -> list[dict]:
         if self.path != "delegated":
@@ -83,9 +90,27 @@ def _client_id(claims: dict) -> str:
     return str(claims.get("client_id") or claims.get("azp") or "")
 
 
+def _iat(claims: dict) -> int:
+    v = claims.get("iat")
+    return int(v) if isinstance(v, int | float) else 0
+
+
 def is_agent_token(claims: dict) -> bool:
     """客户端凭据模式签发的令牌代表 Agent 自己：sub 就是客户端本身，或明确标了 grant 类型。"""
     return claims.get("gty") == "client-credentials" or (bool(_client_id(claims)) and claims["sub"] == _client_id(claims))
+
+
+def revoked(ident: Identity, revocations: dict[tuple[str, str], int], disabled: set[str]) -> str:
+    """令牌是否已经作废，返回原因。母令牌就是员工登录时的令牌，吊销后要重新登录才能再委托 Agent。"""
+    if ident.user_id:
+        if ident.user_keys() & disabled:
+            return "员工账号已在身份系统中禁用"
+        since = max((revocations.get(("user", k), -1) for k in ident.user_keys()), default=-1)
+        if ident.user_iat <= since:
+            return "这名员工的授权已被吊销，需要重新登录"
+    if ident.agent_client_id and ident.agent_iat <= revocations.get(("agent", ident.agent_client_id), -1):
+        return "这个 Agent 的令牌已被吊销"
+    return ""
 
 
 async def classify(verifier: TokenVerifier, authorization: str, agent_header: str) -> Identity:
@@ -109,6 +134,7 @@ async def classify(verifier: TokenVerifier, authorization: str, agent_header: st
         agent_claims = claims
     if agent_claims:
         ident.agent_client_id = _client_id(agent_claims) or agent_claims["sub"]
+        ident.agent_iat = _iat(agent_claims)
     if user_claims:
         ident.path = "delegated"
         ident.basis = "带员工令牌" + ("和 Agent 身份" if agent_claims else "，Agent 身份取自令牌的客户端字段")
@@ -117,7 +143,9 @@ async def classify(verifier: TokenVerifier, authorization: str, agent_header: st
         ident.department = str(user_claims.get("department") or "")
         ident.user_roles = verifier.roles(user_claims)
         ident.user_claims = user_claims
-        ident.agent_client_id = ident.agent_client_id or _client_id(user_claims)
+        ident.user_iat = _iat(user_claims)
+        if not ident.agent_client_id:
+            ident.agent_client_id, ident.agent_iat = _client_id(user_claims), ident.user_iat
     elif agent_claims:
         ident.path = "nhi"
         ident.basis = "只带 Agent 自己的身份"

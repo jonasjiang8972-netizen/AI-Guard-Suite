@@ -3,16 +3,19 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from pathlib import Path
 
 import httpx
 
 from ..common import keyed_hash, now_iso, sha256
+from ..credentials import Credentials
 from ..detection.client import DetectionClient
-from ..identity import TokenVerifier
+from ..identity import Identity, TokenVerifier, revoked
 from ..policy.models import Agent, App, Bundle, Rule, Server
 from ..settings import Settings
+from ..sts import TokenService
 from .shadow import Shadow
 
 log = logging.getLogger("aigs.gateway")
@@ -23,6 +26,7 @@ class PolicyCache:
         self.http, self.component = http, component
         self.path = Path(settings.data_dir) / f"policy-{component}.json"
         self.synced = False
+        self.credentials = Credentials()
         self.load(Bundle())
         if self.path.exists():
             try:
@@ -40,6 +44,9 @@ class PolicyCache:
         self.shadow: list[Rule] = b.shadow
         self.all_rules: list[Rule] = self.rules + [r for r in b.shadow if r.enabled]
         self.builtin: dict[str, Rule] = {r.id: r for r in b.rules if r.kind == "builtin"}
+        self.revocations: dict[tuple[str, str], int] = {(r.kind, r.id.lower() if r.kind == "user" else r.id): r.since for r in b.revocations}
+        self.disabled: set[str] = set(b.disabled_users)
+        self.credentials.load(b.connectors, b.blocked_refs)
 
     async def refresh(self) -> bool:
         try:
@@ -115,18 +122,42 @@ class Runtime:
             s.detection_url, s.service_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
         )
         self.shadow = Shadow(self)
+        self.credentials = self.policy.credentials
+        self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
+        self.sts_registered = float("-inf")
         self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim)
         self._tasks: list[asyncio.Task] = []
 
     def app_for_key(self, key: str) -> App | None:
         return self.policy.apps_by_key.get(sha256(key)) if key else None
 
+    def revoked(self, ident: Identity) -> str:
+        return revoked(ident, self.policy.revocations, self.policy.disabled)
+
+    async def register_key(self):
+        """把本实例的令牌公钥交给控制面汇总，这样后端从任何一个网关都能取到全部公钥。"""
+        known = any(k.get("kid") == self.sts.kid for k in self.policy.bundle.sts_keys)
+        # 控制面清掉 7 天没续期的公钥，所以在册也要每小时续一次
+        if known and time.monotonic() - self.sts_registered < 3600:
+            return
+        try:
+            (await self.control.post("/internal/sts-keys", json=self.sts.jwk)).raise_for_status()
+            self.sts_registered = time.monotonic()
+        except httpx.HTTPError:
+            self.sts_registered = float("-inf")
+
+    def jwks(self) -> dict:
+        return {"keys": [self.sts.jwk, *(k for k in self.policy.bundle.sts_keys if k.get("kid") != self.sts.kid)]}
+
     async def start(self):
+        self.policy.load(self.policy.bundle)  # 重新启动时凭据连接已经关闭，要重建
         await self.policy.refresh()
+        await self.register_key()
         self._tasks = [
             asyncio.create_task(self._loop(self.policy.refresh, self.settings.policy_poll_seconds)),
             asyncio.create_task(self._loop(self.audit.flush, 0.5)),
             asyncio.create_task(self._loop(self._flush_shadow, 2)),
+            asyncio.create_task(self._loop(self.register_key, 10)),
         ]
 
     async def _flush_shadow(self):
@@ -147,6 +178,7 @@ class Runtime:
         await self._flush_shadow()
         await self.audit.flush()
         await self.control.aclose()
+        await self.credentials.aclose()
         await self.detection.http.aclose()
 
     def health(self) -> dict:

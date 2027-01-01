@@ -28,6 +28,14 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   return data
 }
 
+/** 上传文本文件（盘点清单）。 */
+export async function upload<T = any>(path: string, text: string): Promise<T> {
+  const r = await fetch(path, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
+  const data = await r.json().catch(() => null)
+  if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `导入失败（${r.status}）`)
+  return data
+}
+
 export async function download(path: string, name: string) {
   const r = await fetch(path, { headers: { Authorization: `Bearer ${token}` } })
   if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail ?? '导出失败')

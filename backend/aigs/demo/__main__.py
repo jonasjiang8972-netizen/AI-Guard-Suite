@@ -11,7 +11,7 @@ from .scenarios import ALL
 from .seed import seed
 from .stack import Stack
 
-PORTS = {"control": 8080, "ai": 8081, "mcp": 8082, "detection": 8083, "idp": 8090, "llm": 8091}
+PORTS = {"control": 8080, "ai": 8081, "mcp": 8082, "detection": 8083, "idp": 8090, "llm": 8091, "vault": 8092}
 
 
 def main() -> int:

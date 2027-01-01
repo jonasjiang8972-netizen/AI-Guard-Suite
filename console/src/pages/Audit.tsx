@@ -6,10 +6,12 @@ import { CHECKPOINTS, DECISION, EFFECT, Effect, Failed, Mode, PATHS, Panel, Sear
 
 const FIELDS: SearchField[] = [['user_id', '用户编号'], ['agent_id', 'Agent'], ['app_id', '应用'], ['server', 'MCP 服务'], ['tool', '工具'], ['trace_id', '链路编号'],
   ['checkpoint', '检查点', Object.fromEntries(CHECKPOINTS.map(([c, l]) => [c, `${c} ${l}`]))], ['decision', '判定', DECISION], ['effect', '实际结果', EFFECT], ['time', '时间', 'range']]
-const TITLE: Record<string, string> = { checkpoint: '检查点记录', confirmation: '操作确认', admin: '管理员操作' }
+const IDENTITY: Record<string, string> = { notice: '提醒', 'credential.log': '凭据状态', 'credential.save': '凭据登记信息', 'secret.handle': '明文密钥处置', 'user.disabled': '员工账号禁用', 'user.enabled': '员工账号恢复' }
+const TITLE: Record<string, string> = { checkpoint: '检查点记录', confirmation: '操作确认', identity: '身份与凭据', admin: '管理员操作' }
 
 export function Audit({ user, arg }: { user: User; arg: string }) {
-  const [first, second] = arg.split('/'), tab = TITLE[first] && (first === 'checkpoint' || can(user, 'auditor')) ? first : 'checkpoint'
+  const [first, second] = arg.split('/'), tab = TITLE[first] && (first === 'checkpoint' || first === 'identity' || can(user, 'auditor')) ? first : 'checkpoint'
+  const plain = tab === 'admin' || tab === 'identity'
   const open = TITLE[first] ? second ?? '' : first
   const [query, setQuery] = useState(''), [page, setPage] = useState(1), [size, setSize] = useState(20), [anchor, setAnchor] = useState(0)
   const [error, setError] = useState(''), [chain, setChain] = useState<any>(null), [busy, setBusy] = useState(false)
@@ -28,14 +30,14 @@ export function Audit({ user, arg }: { user: User; arg: string }) {
     { title: '发起方', render: (_: any, e: any) => <>{e.user_name || e.agent_id || e.app_id || '身份不明'}<div className="muted">{[PATHS[e.identity_path], e.user_name && e.agent_id && `经 ${e.agent_id}`].filter(Boolean).join('，')}</div></> },
     { title: '调用', render: (_: any, e: any) => <span className="mono">{e.tool ? `${e.server}/${e.tool}` : e.server || e.model}</span> }, { title: '判定', dataIndex: 'decision', width: 80, render: (v: string) => DECISION[v] }, { title: '实际结果', dataIndex: 'effect', width: 150, render: (v: string) => <Effect v={v} /> },
     { title: '规则', render: (_: any, e: any) => <>{e.rule_name} <Mode v={e.hits?.length ? e.mode : undefined} /></> }]
-  const admin = [{ title: '时间', dataIndex: 'ts', width: 140, render: (v: string) => <Time v={v} /> }, { title: '操作人', dataIndex: 'user_name', width: 100 }, { title: '操作', dataIndex: 'action', width: 170, render: (v: string) => <span className="mono">{v}</span> }, { title: '对象', dataIndex: 'target', width: 200, render: (v: string) => <span className="mono">{v}</span> }, { title: '说明', dataIndex: 'detail' }]
+  const admin = [{ title: '时间', dataIndex: 'ts', width: 140, render: (v: string) => <Time v={v} /> }, { title: '操作人', dataIndex: 'user_name', width: 100 }, { title: '操作', dataIndex: 'action', width: 170, render: (v: string) => IDENTITY[v] ?? <span className="mono">{v}</span> }, { title: '对象', dataIndex: 'target', width: 200, render: (v: string) => <span className="mono">{v}</span> }, { title: '说明', dataIndex: 'detail' }]
   return <Card><Title>{TITLE[tab]}</Title>{tab === 'checkpoint' && <Search fields={FIELDS} onSearch={search} />}
     <div className="toolbar"><Space>{can(user, 'auditor', 'secadmin') && <Button icon={<IconSafe />} loading={busy} onClick={verify}>校验完整性</Button>}</Space>
-      {can(user, 'auditor', 'secadmin') && tab !== 'admin' && <Button icon={<IconDownload />} onClick={() => download(`/api/events.csv?${query.slice(1)}`, 'audit.csv').then(() => toast('已导出，内容已脱敏')).catch(e => setError(e.message))}>导出</Button>}</div>
+      {can(user, 'auditor', 'secadmin') && !plain && <Button icon={<IconDownload />} onClick={() => download(`/api/events.csv?${query.slice(1)}`, 'audit.csv').then(() => toast('已导出，内容已脱敏')).catch(e => setError(e.message))}>导出</Button>}</div>
     {chain && <Alert closable onClose={() => setChain(null)} style={{ marginBottom: 16 }} type={chain.ok ? 'success' : 'error'} content={chain.ok ? `完整，${chain.checked} 条记录没有被改动或删除。` : `第 ${chain.broken_at} 条附近的记录被改动或删除过，请立即保全数据库并排查。`} />}
     <Failed error={error || list.error} retry={list.reload} />
-    <Table rowKey="seq" loading={!list.data && !list.error} data={items} columns={tab === 'admin' ? admin : calls} scroll={{ x: 900 }} noDataElement={query ? '没有符合条件的记录，试试放宽条件。' : tab === 'checkpoint' ? '还没有调用经过网关。应用接入后，每次调用都会出现在这里。' : '没有记录。'}
-      onRow={tab === 'admin' ? undefined : openRow(e => { location.hash = `#/audit/${tab}/${e.trace_id}` })}
+    <Table rowKey="seq" loading={!list.data && !list.error} data={items} columns={plain ? admin : calls} scroll={{ x: 900 }} noDataElement={query ? '没有符合条件的记录，试试放宽条件。' : tab === 'checkpoint' ? '还没有调用经过网关。应用接入后，每次调用都会出现在这里。' : '没有记录。'}
+      onRow={plain ? undefined : openRow(e => { location.hash = `#/audit/${tab}/${e.trace_id}` })}
       pagination={{ current: page, pageSize: size, total: list.data?.total ?? 0, showTotal: true, sizeCanChange: true, sizeOptions: [20, 50, 100], onChange: (p, n) => { if (page === 1 && items[0]) setAnchor(items[0].seq); setPage(n === size ? p : 1); setSize(n) } }} />
     <Panel title="完整链路" open={!!open} onClose={() => { location.hash = `#/audit/${tab}` }}><p className="mono muted" style={{ marginBottom: 16 }}>{open}</p><Failed error={trace.error} />{trace.data && <Trace rows={trace.data} />}</Panel></Card>
 }

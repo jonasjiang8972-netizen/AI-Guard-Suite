@@ -16,7 +16,8 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from ..common import make_traceparent, resolve_credential, trace_id_from
+from ..common import from_source, make_traceparent, trace_id_from
+from ..credentials import CredentialError, auth_headers
 from ..detection.client import DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
 from ..policy.evaluate import (
@@ -34,6 +35,7 @@ from ..policy.evaluate import (
 )
 from ..policy.fingerprint import fingerprint
 from ..policy.models import Agent, Server, Tool
+from ..sts import scope_of
 from .runtime import Runtime, summarize_hits
 from .shadow import observing
 from .slots import Slots
@@ -50,10 +52,23 @@ FORWARD = {
 DENY_TEXT = "该操作未获授权，已被安全策略拦截。如需申诉，请提供编号 {id}。"
 CONFIRM_TEXT = "该操作需要发起人本人确认后才能执行。确认编号 {id}，请在业务界面或控制台确认后重试。"
 UNAVAILABLE_TEXT = "安全检查暂时不可用，该操作未执行。编号 {id}。"
+CREDENTIAL_TEXT = "访问后端所需的凭据暂时取不到，该操作未执行。编号 {id}。"
 DROPPED_TEXT = "[AIGS：返回内容未通过安全检查，已移除]"
+
 
 class UpstreamError(Exception):
     pass
+
+
+def scrub(v, secrets: list[str]):
+    """后端如果把收到的凭据原样写进返回内容，在这里抹掉，不让 Agent 拿到。"""
+    if isinstance(v, str):
+        for s in secrets:
+            v = v.replace(s, "***")
+        return v
+    if isinstance(v, dict):
+        return {scrub(k, secrets): scrub(x, secrets) for k, x in v.items()}
+    return [scrub(x, secrets) for x in v] if isinstance(v, list) else v
 
 
 def rpc_error(rid, code: int, message: str, status: int = 200, headers=None) -> JSONResponse:
@@ -104,17 +119,32 @@ class MCPGateway:
 
     # ---------- 上游通信 ----------
 
-    def _headers(self, request: Request, server: Server, ident: Identity, agent_id: str, trace: str) -> dict:
-        """只转发协议需要的请求头。员工令牌不透传给下游（MCP 授权规范），改为标注发起人（接入第二档）。"""
-        h = {k: v for k, v in request.headers.items() if k.startswith("mcp-")}
-        h |= {"content-type": "application/json", "accept": "application/json, text/event-stream", "traceparent": make_traceparent(trace)}
-        if ident.user_id:
-            h["x-aigs-user"] = quote(ident.user_id)
-        if agent_id:
-            h["x-aigs-agent"] = quote(agent_id)
-        if cred := resolve_credential(server.credential_ref):
-            h["authorization"] = f"Bearer {cred}"
+    async def _headers(self, c: "Call", method: str = "") -> dict:
+        """只转发协议需要的请求头。员工令牌不透传给下游（MCP 授权规范），按服务的接入档位换成标注或子令牌。"""
+        server, ident = c.server, c.ident
+        h = {k: v for k, v in c.request.headers.items() if k.startswith("mcp-")}
+        h |= {"content-type": "application/json", "accept": "application/json, text/event-stream", "traceparent": make_traceparent(c.trace)}
+        if server.token_tier != "observe":
+            if ident.user_id:
+                h["x-aigs-user"] = quote(ident.user_id)
+            if c.agent_label:
+                h["x-aigs-agent"] = quote(c.agent_label)
+        if server.token_tier == "exchange":
+            token = self.rt.sts.exchange(ident, server.audience or server.upstream_url, scope_of(method or c.body["method"], c.tool_name))
+            if not token:
+                raise CredentialError("请求里没有员工或 Agent 身份，换不出子令牌")
+            c.hide = [token]
+            return h | {"authorization": f"Bearer {token}"}
+        if cred := await self.rt.credentials.get(c.credential_ref):
+            extra = auth_headers(server, cred)
+            h |= extra
+            # Basic 还要抹掉编码后的值和单独的密码。太短的值会误伤正常内容，不处理
+            c.hide = [x for x in {cred, *(v.split(" ")[-1] for v in extra.values()), cred.partition(":")[2] if server.credential_style == "basic" else ""} if len(x) >= 8]
         return h
+
+    async def _ask(self, c: "Call", headers: dict, body: dict) -> tuple[int, dict | None, dict]:
+        status, msg, back = await self._send(c.server, headers, body)
+        return status, scrub(msg, c.hide) if c.hide and msg else msg, back
 
     async def _send(self, server: Server, headers: dict, body: dict) -> tuple[int, dict | None, dict]:
         """发一条消息，返回（状态码, JSON-RPC 响应, 要带回的响应头）。上游用 SSE 时读到最终响应为止。"""
@@ -187,7 +217,7 @@ class MCPGateway:
             app_id=c.agent.app_id if c.agent else "", agent_id=c.agent_label, user_id=c.ident.user_id, user_name=c.ident.user_name,
             department=c.ident.department, identity_path=c.ident.path, identity_basis=c.ident.basis, delegation=c.ident.delegation(),
             server=c.server_id, tool=c.tool_name, tool_fingerprint=c.tool.fingerprint if c.tool else "",
-            credential_ref=c.server.credential_ref if c.server else "", data_level=c.server.data_level if c.server else "",
+            credential_ref=c.credential_ref, token_tier=c.server.token_tier if c.server else "", source=c.source, data_level=c.server.data_level if c.server else "",
             policy_revision=self.rt.policy.bundle.revision, **{**summarize_hits(hits), **kw},
         )
 
@@ -262,7 +292,7 @@ class MCPGateway:
                 return await self._tools_call(c)
             if method == "tools/list":
                 return await self._tools_list(c)
-            status, msg, back = await self._send(c.server, c.up_headers(), body)
+            status, msg, back = await self._ask(c, await self._headers(c), body)
             if "result" in msg and method != "ping":
                 refusal = await self._check_result(c, msg, quiet=method not in ("resources/read", "prompts/get"))
                 if refusal:
@@ -270,20 +300,23 @@ class MCPGateway:
             return JSONResponse(msg, status, headers={**c.out_headers, **back})
         except UpstreamError as e:
             return rpc_error(body["id"], -32002, str(e), 502, c.out_headers)
-        except ValueError as e:  # 凭据引用取不到
-            return rpc_error(body["id"], -32003, str(e), 500, c.out_headers)
+        except CredentialError as e:
+            # 原因里有凭据引用，只写进审计，不告诉 Agent
+            return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail=str(e), severity="high"), CREDENTIAL_TEXT)
 
     async def _notification(self, c: "Call") -> Response:
-        if not c.server or c.server.status == "blocked" or c.server.status == "pending" and self._builtin("c0.unreviewed-server", c, "")[1]:
+        if not c.server or self.rt.revoked(c.ident) or c.agent and c.agent.status != "active" or c.server.status == "blocked" or c.server.status == "pending" and self._builtin("c0.unreviewed-server", c, "")[1]:
             return Response(status_code=403)
         try:
-            status, _, back = await self._send(c.server, c.up_headers(), c.body)
-        except (UpstreamError, ValueError):
+            status, _, back = await self._send(c.server, await self._headers(c), c.body)
+        except (UpstreamError, CredentialError):
             return Response(status_code=502)
         return Response(status_code=status, headers={**c.out_headers, **back})
 
     def _admit(self, c: "Call") -> Response | None:
         """C0 服务准入和身份分流，所有方法都要过。"""
+        if reason := self.rt.revoked(c.ident):
+            return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail=reason, severity="high"), DENY_TEXT)
         if not c.server:
             # 没登记就没有上游地址，任何模式都无法转发；记录后进入待登记清单
             hit, _ = self._builtin("c0.unregistered-server", c, "服务未登记")
@@ -293,8 +326,15 @@ class MCPGateway:
             return self.refuse(c, eid, DENY_TEXT)
         if c.server.status == "blocked":
             return self.refuse(c, self._event(c, "C0", "deny", "blocked", detail="服务已封禁", severity="high"), DENY_TEXT)
-        if c.agent and c.agent.status == "suspended":
-            return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail="Agent 已被冻结", severity="high"), DENY_TEXT)
+        if c.agent and c.agent.status != "active":
+            why = "Agent 已下线" if c.agent.status == "retired" else "Agent 已被冻结"
+            return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail=why, severity="high"), DENY_TEXT)
+        if c.agent and not from_source(c.source, c.agent.allowed_sources):
+            hit, enforced = self._builtin("c0.unknown-source", c, f"来自 {c.source}")
+            if hit:
+                eid = self._event(c, "C0", "deny", "blocked" if enforced else "passed", [hit], detail=f"Agent 令牌来自 {c.source}，不在登记的来源里")
+                if enforced:
+                    return self.refuse(c, eid, DENY_TEXT)
         if c.server.status == "pending":
             hit, enforced = self._builtin("c0.unreviewed-server", c, "服务未审核")
             if hit:
@@ -324,7 +364,7 @@ class MCPGateway:
         return "", {}
 
     async def _tools_list(self, c: "Call") -> Response:
-        status, msg, back = await self._send(c.server, c.up_headers(), c.body)
+        status, msg, back = await self._ask(c, await self._headers(c), c.body)
         if "result" in msg and isinstance(msg["result"].get("tools"), list):
             keep = []
             for t in msg["result"]["tools"]:
@@ -357,7 +397,8 @@ class MCPGateway:
         if not isinstance(name, str) or not isinstance(args, dict):
             return rpc_error(c.body["id"], -32602, "缺少工具名或参数格式不正确", 400, c.out_headers)
         c.set_tool(name)
-        up = c.up_headers()
+        # 授权之前只拿"读清单"的子令牌去核对指纹，不能先把可调用的令牌交出去
+        up = await self._headers(c, "tools/list")
 
         # C0：工具指纹
         problem, extra = self._tool_problem(c.server, None, name)
@@ -440,13 +481,15 @@ class MCPGateway:
                 return self.refuse(c, eid, DENY_TEXT)
             slots.write(res.texts)
 
+        if c.server.token_tier == "exchange":
+            up = await self._headers(c)
         fwd = copy.deepcopy(c.body)
         fwd["params"]["arguments"] = args
         if isinstance(fwd["params"].get("_meta"), dict):
             fwd["params"]["_meta"] = {k: v for k, v in fwd["params"]["_meta"].items() if not k.startswith("aigs/")}
             if not fwd["params"]["_meta"]:
                 del fwd["params"]["_meta"]
-        status, msg, back = await self._send(c.server, up, fwd)
+        status, msg, back = await self._ask(c, up, fwd)
         if "result" in msg and (refusal := await self._check_result(c, msg)):
             return refusal
         return JSONResponse(msg, status, headers={**c.out_headers, **back})
@@ -609,6 +652,12 @@ class Call:
         self.builtin_enforced: set[str] = set()
         self.shadow_fields: list = []
         self.args_hash = ""
+        self.source = request.client.host if request.client else ""
+        # 这次要取用的凭据引用：Agent 有自己的就用自己的。换子令牌的服务不用长期凭据
+        self.credential_ref = "" if not self.server or self.server.token_tier == "exchange" else (
+            self.agent.credentials.get(server_id) if self.agent else None) or self.server.credential_ref
+        # 本次用到的凭据明文，只用来从返回内容里抹掉
+        self.hide: list[str] = []
         self.ctx = Ctx(
             app=self.agent.app_id if self.agent else "", agent=self.agent.id if self.agent else "", server=self.server_id,
             user_roles=ident.user_roles, claims=ident.user_claims, path=ident.path,
@@ -617,9 +666,6 @@ class Call:
     def set_tool(self, name: str):
         self.tool_name = self.ctx.tool = name[:128]
         self.tool = next((t for t in self.server.tools if t.name == name), None) if self.server else None
-
-    def up_headers(self) -> dict:
-        return self.gw._headers(self.request, self.server, self.ident, self.agent_label, self.trace)
 
 
 def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
@@ -640,6 +686,11 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
     @app.get("/healthz")
     def healthz():
         return rt.health()
+
+    @app.get("/sts/jwks")
+    def jwks():
+        """后端用这里的公钥校验子令牌。"""
+        return JSONResponse(rt.jwks(), headers={"cache-control": "public, max-age=60"})
 
     @app.post("/mcp/{server_id}")
     async def mcp(server_id: str, request: Request):

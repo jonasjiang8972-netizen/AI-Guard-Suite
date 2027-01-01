@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -17,12 +18,14 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select, update
 
 from ..bench.sandbox import Pool, SandboxError
-from ..common import now_iso, resolve_credential, sha256
-from ..identity import IdentityError, TokenVerifier, is_agent_token
+from ..common import now_iso, sha256
+from ..credentials import Credentials, auth_headers
+from ..identity import Identity, IdentityError, TokenVerifier, _iat, is_agent_token, revoked
 from ..policy.fingerprint import fingerprint
-from ..policy.models import Agent, App, Rule, Server, Tool
+from ..policy.models import Agent, App, Connector, Rule, Server, Tool
 from ..settings import Settings
-from . import db, service
+from ..sts import TokenService
+from . import db, identity_api, nhi, service
 from .service import Problem, admin_event
 from .siem import Forwarder
 
@@ -107,6 +110,22 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     service.bootstrap(store)
     verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim)
     pool = Pool()
+    sts = TokenService(settings.sts_issuer, settings.sts_ttl_seconds)
+    credentials = Credentials()
+    gate = {"revision": -1}  # 吊销和禁用名单，策略版本变了才重新算
+
+    def reload_connectors():
+        with store.read() as c:
+            credentials.load([Connector(**x) for x in db.all_docs(c, db.connectors)])
+
+    def publish_key(jwk: dict):
+        with store.write() as c:
+            if c.execute(update(db.sts_keys).where(db.sts_keys.c.kid == jwk["kid"]).values(seen_at=now_iso())).rowcount == 0:
+                c.execute(db.sts_keys.insert().values(kid=jwk["kid"], jwk=jwk, seen_at=now_iso()))
+                store.bump(c)
+
+    reload_connectors()
+    publish_key(sts.jwk)
     forwarder = Forwarder(store, settings.siem_url, settings.siem_token_env) if settings.siem_url else None
 
     async def sweep():
@@ -114,8 +133,37 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             await asyncio.sleep(15)
             try:
                 await asyncio.to_thread(_sweep)
+                if time.monotonic() > checked[0]:
+                    checked[0] = time.monotonic() + 3600
+                    await hourly()
             except Exception:
-                log.exception("确认单超时清理出错")
+                log.exception("定时检查出错")
+
+    checked = [0.0]
+
+    async def hourly():
+        publish_key(sts.jwk)
+        with store.read() as c:
+            ids = list(c.execute(select(db.credentials.c.id).where(db.credentials.c.status != "recycled")).scalars())
+        for cid in ids:
+            await check_credential(cid)
+        with store.write() as c:
+            nhi.sweep(store, c, settings.orphan_days)
+
+    async def check_credential(cid: str):
+        """去凭据产品核对一次：取得到吗、换过没有。值只在内存里算个指纹。"""
+        with store.read() as c:
+            row = nhi.need_credential(c, cid)
+        got, error, gone = None, "", None
+        try:
+            got = await credentials.fetch(row.ref)
+        except ValueError as e:
+            error = str(e)
+            if row.ref.startswith("env:"):
+                error = "控制面上没有这个环境变量，查不到状态"
+            gone = await credentials.gone(row.ref)
+        with store.write() as c:
+            nhi.record_check(store, c, cid, got, error, gone)
 
     def _sweep():
         with store.write() as c:
@@ -123,6 +171,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
 
     @asynccontextmanager
     async def lifespan(_):
+        reload_connectors()
         task = asyncio.create_task(sweep())
         app.state.detection = httpx.AsyncClient(
             base_url=settings.detection_url, headers={"X-AIGS-Service": settings.service_token}, timeout=5, transport=detection_transport)
@@ -133,6 +182,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         pool.stop()
         if forwarder:
             forwarder.stop_flag.set()
+        await credentials.aclose()
         await app.state.detection.aclose()
 
     app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -168,6 +218,13 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             raise HTTPException(401, str(e)) from e
         if is_agent_token(claims):
             raise HTTPException(403, "Agent 身份不能登录控制台")
+        rev = _revision()
+        if gate["revision"] != rev:
+            with store.read() as c:
+                gate["since"], gate["disabled"] = nhi.revocation_state(c)
+            gate["revision"] = rev
+        if why := revoked(Identity(path="delegated", user_id=str(claims["sub"]), user_claims=claims, user_iat=_iat(claims)), gate["since"], gate["disabled"]):
+            raise HTTPException(401, why)
         return {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"]), "roles": [r for r in verifier.roles(claims) if r in CONSOLE_ROLES]}
 
     def need(*roles):
@@ -208,6 +265,8 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         with store.read() as c:
             data = service.overview(c)
             rules = service.active_rules(c)
+            data["tiers"] = nhi.app_tiers(c)
+            data["identity_todo"] = nhi.todo(c)
         data["app_modes"] = {a["id"]: _app_mode(rules, a["id"]) for a in data["apps"]}
         data["revision"] = _revision()
         data["siem"] = None if not forwarder else forwarder.healthy
@@ -264,8 +323,9 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         with store.write() as c:
             old = db.get_doc(c, db.apps, app_id) or {}
             doc = App(**{**old, **{k: v for k, v in body.items() if k != "key_hash"}, "id": app_id})
-            _check_ref(doc.credential_ref)
+            nhi.check_ref(c, doc.credential_ref)
             db.put_doc(c, db.apps, app_id, doc.model_dump())
+            nhi.adopt(store, c, doc.credential_ref, doc.owner, f"{doc.name} 访问模型")
             store.bump(c)
             admin_event(store, c, user, "app.save", app_id, _diff(old, doc.model_dump()))
         return {"ok": True}
@@ -282,10 +342,6 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             admin_event(store, c, user, "app.key", app_id, "生成新的应用 key，旧 key 失效")
         return {"key": key}
 
-    def _check_ref(ref: str):
-        if ref and not ref.startswith("env:"):
-            raise Problem(422, "凭据只能写引用（env:变量名），不能直接填密钥")
-
     def _diff(old: dict, new: dict) -> str:
         keys = [k for k in new if old.get(k) != new[k] and k not in ("key_hash", "tools")]
         return ("修改：" if old else "新建：") + "、".join(keys) if keys else "无变化"
@@ -298,6 +354,11 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             doc = Agent(**{**old, **{k: v for k, v in body.items() if k != "status"}, "id": agent_id})
             if any(a["client_id"] == doc.client_id and a["id"] != agent_id for a in db.all_docs(c, db.agents)):
                 raise Problem(409, "这个客户端身份已经登记给另一个 Agent；每个 Agent 要有独立身份")
+            for sid, ref in doc.credentials.items():
+                if not db.get_doc(c, db.servers, sid):
+                    raise Problem(422, f"专用凭据里的服务 {sid} 没有登记")
+                nhi.check_ref(c, ref)
+                nhi.adopt(store, c, ref, doc.owner, f"{doc.name} 访问 {sid}")
             db.put_doc(c, db.agents, agent_id, doc.model_dump())
             _registered(c, "agent", doc.client_id)
             store.bump(c)
@@ -309,12 +370,16 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
 
     @app.post("/api/agents/{agent_id}/{action}")
     def agent_action(agent_id: str, action: str, body: Reason, user: dict = Depends(need(SECADMIN))):
-        if action not in ("suspend", "resume"):
+        if action not in ("suspend", "resume", "retire"):
             raise Problem(404, "没有这个操作")
         with store.write() as c:
+            if action == "retire":
+                return nhi.retire(store, c, agent_id, user, body.reason)
             doc = db.get_doc(c, db.agents, agent_id)
             if not doc:
                 raise Problem(404, "没有这个 Agent")
+            if doc["status"] == "retired":
+                raise Problem(409, "已下线的 Agent 不能恢复，请重新登记一个")
             db.put_doc(c, db.agents, agent_id, {**doc, "status": "suspended" if action == "suspend" else "active"})
             store.bump(c)
             admin_event(store, c, user, f"agent.{action}", agent_id, body.reason)
@@ -330,6 +395,8 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             admin_event(store, c, user, "discovered.ignore", str(body["key"]), str(body["reason"]))
         return {"ok": True}
 
+    identity_api.register(app, store, settings, need, credentials, reload_connectors, check_credential, _csv)
+
     # ---------- MCP 准入 ----------
 
     @app.put("/api/servers/{server_id}")
@@ -338,13 +405,14 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             old = db.get_doc(c, db.servers, server_id) or {}
             # 状态和工具清单只能通过审核接口改
             doc = Server(**{**old, **{k: v for k, v in body.items() if k not in ("status", "tools")}, "id": server_id})
-            _check_ref(doc.credential_ref)
+            nhi.check_ref(c, doc.credential_ref)
             if not doc.upstream_url.startswith(("http://", "https://")):
                 raise Problem(422, "服务地址必须是 http 或 https")
             data = {**doc.model_dump(), "tools": old.get("tools", [])}
             if old and old["upstream_url"] != doc.upstream_url:
                 data["status"] = "pending"  # 换了地址等于换了服务
             db.put_doc(c, db.servers, server_id, data)
+            nhi.adopt(store, c, doc.credential_ref, doc.owner, f"访问{doc.name}")
             _registered(c, "mcp_server", server_id)
             store.bump(c)
             admin_event(store, c, user, "server.save", server_id, _diff(old, doc.model_dump()))
@@ -398,8 +466,12 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         import httpx2
         from mcp import Client
         from mcp.client.streamable_http import streamable_http_client
-        cred = resolve_credential(doc["credential_ref"])
-        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {cred}"} if cred else {}, timeout=10) as h:
+        s = Server(**service._public(doc))
+        if s.token_tier == "exchange":
+            headers = {"Authorization": "Bearer " + sts.service(s.audience or s.upstream_url)}
+        else:
+            headers = auth_headers(s, await credentials.get(s.credential_ref))
+        async with httpx2.AsyncClient(headers=headers, timeout=10) as h:
             async with Client(streamable_http_client(doc["upstream_url"], http_client=h), read_timeout_seconds=10) as client:
                 out, cursor = [], None
                 while True:
@@ -794,6 +866,14 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     @app.post("/internal/events", dependencies=[Depends(internal)])
     def post_events(batch: list[dict]):
         return {"accepted": service.ingest(store, batch)}
+
+    @app.post("/internal/sts-keys", dependencies=[Depends(internal)])
+    def sts_key(jwk: dict):
+        # 只收公钥
+        if jwk.get("kty") != "EC" or "d" in jwk or not isinstance(jwk.get("kid"), str) or len(jwk["kid"]) > 64:
+            raise Problem(422, "公钥格式不正确")
+        publish_key(jwk)
+        return {"ok": True}
 
     @app.post("/internal/confirmations", dependencies=[Depends(internal)])
     def post_confirmation(req: dict):

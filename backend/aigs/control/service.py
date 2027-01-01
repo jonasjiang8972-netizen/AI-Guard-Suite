@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 
 from ..common import now_iso, sha256
 from ..policy.fingerprint import fingerprint
-from ..policy.models import Agent, App, Bundle, Rule, Server, Tool
+from ..policy.models import Agent, App, Bundle, Connector, Revocation, Rule, Server, Tool
 from . import db, risk
 from .presets import BUILTIN, CONTENT
 
@@ -339,9 +339,14 @@ def shadow_stats(c: Connection, rule_id: str, version: int) -> dict:
 # ---------- 下发 ----------
 
 def bundle(store, c: Connection) -> Bundle:
+    from . import nhi
     return Bundle(
         revision=int(store.get_kv(c, "revision", "0")), generated_at=now_iso(), apps=[App(**x) for x in db.all_docs(c, db.apps)],
         agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c),
+        connectors=[Connector(**x) for x in db.all_docs(c, db.connectors)],
+        blocked_refs=list(c.execute(select(db.credentials.c.ref).where(db.credentials.c.status != "active")).scalars()),
+        revocations=[Revocation(kind=r.kind, id=r.id, since=r.since) for r in c.execute(select(db.revocations))],
+        disabled_users=nhi.disabled_users(c), sts_keys=list(c.execute(select(db.sts_keys.c.jwk)).scalars()),
         shadow=[Rule(**{**v.doc, "version": v.version}) for v in c.execute(select(db.rule_versions).where(db.rule_versions.c.stage.in_(["shadow", "submitted"])).order_by(db.rule_versions.c.rule_id))])
 
 
@@ -352,6 +357,7 @@ def _public(server: dict) -> dict:
 # ---------- 事件入库 ----------
 
 def ingest(store, batch: list[dict]) -> int:
+    from . import nhi
     n = 0
     with store.write() as c:
         for e in batch:
@@ -367,6 +373,7 @@ def ingest(store, batch: list[dict]) -> int:
             for h in e.get("hits") or []:
                 c.execute(insert(db.rule_hits).values(event_id=e["id"], rule_id=h["rule_id"], ts=e["ts"], mode=h["mode"], enforced=h["enforced"]))
             _discover(c, e)
+            nhi.track(store, c, e)
             _alert(c, e)
             if snap:
                 _tool_changed(store, c, snap)
@@ -436,6 +443,8 @@ def handle_alert(store, c: Connection, alert_id: str, handling: str, actor: dict
         raise Problem(409, "这条告警已经处理过")
     if row.risk == "high" and not full:
         raise Problem(403, "高风险告警由安全管理员处理")
+    if (row.signature or "").startswith("identity|") and handling == "block":
+        raise Problem(409, "这是身份或凭据的提醒，不是调用，没有拦截可言")
     c.execute(update(a).where(a.c.id == alert_id).values(status=HANDLING[handling], handling=handling, handled_by=actor["name"], handled_at=now_iso(), note=note))
     admin_event(store, c, actor, "alert.handle", alert_id, f"建议{risk.SUGGEST_TEXT[row.suggestion]}，实际{risk.SUGGEST_TEXT[handling]}。{note}".strip())
 

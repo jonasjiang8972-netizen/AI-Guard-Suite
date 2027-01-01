@@ -2,6 +2,8 @@
 import secrets
 import time
 
+import httpx
+
 from . import upstreams
 from .clients import agent, chat, text
 from .stack import Stack
@@ -132,7 +134,7 @@ async def s8(st: Stack, keys: dict) -> Checks:
     with st.api("qian.sys") as api:
         for _ in range(50):
             keys_seen = {x["key"] for x in api.get("/api/assets").json()["discovered"] if x["kind"] == "agent"}
-            if len(keys_seen) >= 2:
+            if {"agent:unknown-bot", "agent:匿名调用（db-mcp）"} <= keys_seen:
                 break
             time.sleep(0.1)
     c.add("两个影子 Agent 都进入待登记清单", {"agent:unknown-bot", "agent:匿名调用（db-mcp）"} <= keys_seen, sorted(keys_seen))
@@ -162,6 +164,65 @@ async def s10(st: Stack, keys: dict) -> Checks:
     return c
 
 
+async def s7(st: Stack, keys: dict) -> Checks:
+    """员工离职：身份系统用 SCIM 推送禁用，他手里没过期的令牌马上作废。"""
+    c, trace = Checks(), secrets.token_hex(16)
+    scim = httpx.Client(base_url=st.url("control") + "/scim/v2", headers={"Authorization": f"Bearer {st.settings.scim_token}"}, timeout=10, trust_env=False)
+    user = scim.post("/Users", json={"userName": "liu.emp", "externalId": "liu.emp", "displayName": "刘洋", "active": True}).json()
+    async with agent(st, "erp-mcp", "liu.emp", "ticket-agent", trace=trace) as a:
+        ok = await a.call_tool("ticket.assign", {"ticketId": "T-1", "assignee": "王可"})
+        t0 = time.time()
+        scim.patch(f"/Users/{user['id']}", json={"Operations": [{"op": "Replace", "path": "active", "value": "False"}]})
+        c.add("离职前正常", not ok.is_error, text(ok))
+        for _ in range(100):
+            after = await a.call_tool("ticket.assign", {"ticketId": "T-2", "assignee": "王可"})
+            if after.is_error:
+                break
+            time.sleep(0.1)
+    c.add("禁用后同一个令牌被拒绝", after.is_error, text(after))
+    c.add("生效时间在 5 分钟以内", time.time() - t0 < 300, f"{time.time() - t0:.1f} 秒")
+    rows = events(st, trace, 2)
+    c.add("审计写明原因", any("已在身份系统中禁用" in (x.get("detail") or "") for x in rows))
+    return c
+
+
+async def s7b(st: Stack, keys: dict) -> Checks:
+    """教程步骤 7.1、7.2：令牌交换和凭据注入。"""
+    c, trace = Checks(), secrets.token_hex(16)
+    async with agent(st, "erp-mcp", "wang.emp", "ticket-agent", trace=trace) as a:
+        r = await a.call_tool("ticket.assign", {"ticketId": "T-9", "assignee": "陈默"})
+    log = st.state.erp_audit[-1]
+    c.add("工单系统看到“王可通过 ticket-agent”", not r.is_error and (log["sub"], log["act"]) == ("wang.emp", "ticket-agent"), {k: v for k, v in log.items() if k != "token"})
+    c.add("子令牌只管这一个工具，分钟级有效", log["scope"] == "tools:call:ticket.assign" and log["ttl"] <= 300)
+    async with agent(st, "mail-mcp", "wang.emp", "ticket-agent", trace=trace) as a:
+        m = await a.call_tool("mail.read", {"mailId": "M-1"})
+    key = st.vault.data["aigs/mail-service"][-1]["fields"]["api_key"]
+    c.add("老系统的静态 key 由网关现场注入", not m.is_error and st.state.mail_auth[-1] == key, text(m))
+    rows = events(st, trace, 4)
+    c.add("审计里只有凭据引用，没有明文", _has(rows, credential_ref="vault:corp-vault/mail-service#api_key") and key not in str(rows))
+    return c
+
+
+async def s11(st: Stack, keys: dict) -> Checks:
+    """长期令牌异常：已登记的应用 key 从没登记的主机发起调用。"""
+    c, trace = Checks(), secrets.token_hex(16)
+    with st.api("qian.sys") as sysadmin:
+        sysadmin.put("/api/apps/A3", json={"allowed_sources": ["127.0.0.0/8"]})
+    st.sync()
+    chat(st, keys["A3"], "你好", trace=trace)
+    c.add("从登记的来源调用不告警", not any(x["rule_id"] == "c0.unknown-source" for x in events(st, trace, 2)))
+    trace = secrets.token_hex(16)
+    # 演示里用 X-Forwarded-For 模拟另一台主机；网关只信任本机代理传来的这个头
+    r = httpx.post(st.url("ai") + "/v1/chat/completions", json={"model": "demo-model", "messages": [{"role": "user", "content": "你好"}]}, timeout=30, trust_env=False,
+                   headers={"Authorization": f"Bearer {keys['A3']}", "X-Forwarded-For": "198.51.100.7", "traceparent": f"00-{trace}-00f067aa0ba902b7-01"})
+    rows = events(st, trace, 3)
+    c.add("产生使用异常记录", _has(rows, rule_id="c0.unknown-source", source="198.51.100.7"), rows[:1])
+    c.add("告警模式下不影响调用", r.status_code == 200)
+    with st.api("sun.sec") as api:
+        c.add("事件中心有告警", any(a["rule_id"] == "c0.unknown-source" and a["app_id"] == "A3" for a in api.get("/api/alerts").json()))
+    return c
+
+
 async def s6(st: Stack, keys: dict) -> Checks:
     """放在最后跑：会停掉再恢复检测引擎。"""
     c, trace = Checks(), secrets.token_hex(16)
@@ -188,5 +249,5 @@ async def s6(st: Stack, keys: dict) -> Checks:
 
 ALL = {
     "S1 客服越权查询": s1, "S2 附件间接注入与外发确认": s2, "S3 SaaS 连接器读合同": s3, "S5 未登记 MCP 服务": s5,
-    "S8 影子 Agent": s8, "S10 外部 MCP 描述被篡改": s10, "S6 检测引擎故障": s6,
+    "S7 员工离职": s7, "S7 补充：令牌交换与凭据注入": s7b, "S8 影子 Agent": s8, "S11 长期令牌异常": s11, "S10 外部 MCP 描述被篡改": s10, "S6 检测引擎故障": s6,
 }

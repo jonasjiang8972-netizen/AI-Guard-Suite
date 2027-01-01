@@ -10,6 +10,7 @@ export const CHECKPOINTS: [string, string][] = [['C0', '服务准入'], ['C1', '
 export const PATHS: Record<string, string> = { delegated: '员工委托', nhi: 'Agent 自主', shadow: '影子 Agent' }
 export const ACTION: Record<string, string> = { log: '只记录', redact: '脱敏后放行', strip: '剥离可疑片段', drop: '整段丢弃', deny: '拦截' }
 export const DEST: Record<string, string> = { employee: '内部员工', customer: '外部客户', external_mail: '外部邮箱', saas: '第三方 SaaS', model: '模型' }
+export const TIER: Record<string, string> = { observe: '只观察', annotated: '共享账号加标注', exchange: '令牌交换' }
 export const options = (o: Record<string, string>) => Object.entries(o).map(([value, label]) => ({ value, label }))
 
 export const time = (s?: string | null) => s ? new Date(s).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '无'
@@ -85,9 +86,9 @@ export function Providers({ children }: { children: ReactNode }) {
 /** 一次任务的完整链路，按检查点先后排列。 */
 export function Trace({ rows }: { rows: any[] }) {
   return <Timeline className="trace">{rows.map(e => {
-    const hit = e.decision !== 'allow' || e.hits?.length > 0, stop = e.effect === 'blocked' || e.effect === 'fail_closed', human = e.event_type === 'confirmation'
+    const hit = e.decision !== 'allow' || e.hits?.length > 0 || e.event_type === 'identity', stop = e.effect === 'blocked' || e.effect === 'fail_closed', human = e.event_type === 'confirmation', note = e.event_type === 'identity'
     return <Timeline.Item key={e.id} dotColor={stop ? 'rgb(var(--red-6))' : hit || e.effect === 'fail_open' ? 'rgb(var(--orange-6))' : 'rgb(var(--green-6))'}>
-      <p><strong>{human ? '发起人操作确认' : `${e.checkpoint} ${CHECKPOINTS.find(c => c[0] === e.checkpoint)?.[1] ?? ''}`}</strong>　<Effect v={e.effect} />　<span className="muted"><Time v={e.ts} /></span></p>
+      <p><strong>{note ? '身份提醒' : human ? '发起人操作确认' : `${e.checkpoint} ${CHECKPOINTS.find(c => c[0] === e.checkpoint)?.[1] ?? ''}`}</strong>　<Effect v={e.effect} />　<span className="muted"><Time v={e.ts} /></span></p>
       {hit && e.effect === 'passed' && e.decision !== 'allow' && <p className="caution">如果阻断会{DECISION[e.decision]}</p>}
       {(e.server || e.model) && <p className="mono">{e.tool ? `${e.server}/${e.tool}` : e.server || e.model}{e.destination && e.checkpoint === 'C4' ? `，去向：${DEST[e.destination] ?? e.destination}` : ''}</p>}
       {e.args_summary && <p>参数：<code>{e.args_summary}</code></p>}
