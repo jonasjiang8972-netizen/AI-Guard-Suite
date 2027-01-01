@@ -10,8 +10,6 @@ from . import db, nhi, notify
 from .approvals import Hub, void_tests
 from .service import Problem, admin_event
 
-SYSADMIN, SECADMIN, APPROVER = "sysadmin", "secadmin", "approver"
-READERS = ("operator", SYSADMIN, SECADMIN, "auditor", APPROVER)
 MAX_CALLBACK = 64 * 1024
 # 改了这些就等于换了一家，原来在 IM 里做过的确认不再算数
 IDENTITY = ("kind", "url", "app_id", "tenant", "secret_ref", "key_ref", "token_ref")
@@ -35,7 +33,7 @@ def register(app, store, settings, need, hub: Hub):
                 raise Problem(422, f"{u} 还没有在这个通道绑定 IM 账号" + ("，或者没有流程审批人角色" if approver else ""))
 
     @app.get("/api/approval-settings")
-    def overview(user: dict = Depends(need(*READERS))):
+    def overview(user: dict = Depends(need("channels", "view"))):
         t = db.channel_state
         with store.read() as c:
             state = {r.id: dict(r._mapping) for r in c.execute(select(t))}
@@ -48,7 +46,7 @@ def register(app, store, settings, need, hub: Hub):
     # ---------- 通道：系统管理员 ----------
 
     @app.put("/api/im-channels/{cid}")
-    def put_channel(cid: str, body: dict, user: dict = Depends(need(SYSADMIN))):
+    def put_channel(cid: str, body: dict, user: dict = Depends(need("channels"))):
         ch = Channel(**{**body, "id": cid})
         if ch.mode == "link" and not settings.console_url:
             raise Problem(422, "链接方式要先用 AIGS_CONSOLE_URL 配置控制台地址，否则卡片里没有链接")
@@ -66,7 +64,7 @@ def register(app, store, settings, need, hub: Hub):
         return {"ok": True}
 
     @app.delete("/api/im-channels/{cid}")
-    def delete_channel(cid: str, user: dict = Depends(need(SYSADMIN))):
+    def delete_channel(cid: str, user: dict = Depends(need("channels"))):
         with store.write() as c:
             if any(d.get("enabled") and d.get("channel") == cid for d in db.all_docs(c, db.notify_routes)):
                 raise Problem(409, "还有审批或通知在用这个通道，请先改掉")
@@ -79,18 +77,18 @@ def register(app, store, settings, need, hub: Hub):
         return {"ok": True}
 
     @app.post("/api/im-channels/{cid}/check")
-    async def check_channel(cid: str, user: dict = Depends(need(SYSADMIN))):
+    async def check_channel(cid: str, user: dict = Depends(need("channels"))):
         error = await hub.check(cid)
         return {"ok": not error, "detail": error or "连接正常"}
 
     @app.post("/api/im-channels/{cid}/test")
-    async def test_channel(cid: str, body: TestIn, user: dict = Depends(need(*READERS))):
+    async def test_channel(cid: str, body: TestIn, user: dict = Depends(need("channels", "view"))):
         """给自己发测试卡片。点一下“收到”，就绑定了自己的 IM 账号。"""
-        return await hub.test(cid, body.im_user, user, APPROVER in user["roles"])
+        return await hub.test(cid, body.im_user, user, "approver" in user["roles"])
 
     @app.delete("/api/im-channels/{cid}/bindings/{user_id}")
-    def unbind(cid: str, user_id: str, user: dict = Depends(need(*READERS))):
-        if user_id != user["id"] and not {SYSADMIN, SECADMIN} & set(user["roles"]):
+    def unbind(cid: str, user_id: str, user: dict = Depends(need("channels", "view"))):
+        if user_id != user["id"] and not any(user["access"].scope(f, "edit") is None for f in ("channels", "routing")):
             raise Problem(403, "只能解除自己的绑定")
         t = db.bindings
         with store.write() as c:
@@ -105,7 +103,7 @@ def register(app, store, settings, need, hub: Hub):
     # ---------- 审批和通知设置：安全管理员 ----------
 
     @app.put("/api/approval-settings/rule_change")
-    def put_route(body: notify.Route, user: dict = Depends(need(SECADMIN))):
+    def put_route(body: notify.Route, user: dict = Depends(need("routing"))):
         with store.write() as c:
             if body.enabled:
                 usable(c, body.channel, [x.user_id for x in body.levels], True)
@@ -119,7 +117,7 @@ def register(app, store, settings, need, hub: Hub):
         return {"ok": True}
 
     @app.put("/api/approval-settings/notice")
-    def put_notice(body: notify.NoticeRoute, user: dict = Depends(need(SECADMIN))):
+    def put_notice(body: notify.NoticeRoute, user: dict = Depends(need("routing"))):
         with store.write() as c:
             if body.channel:
                 usable(c, body.channel, body.users, False)
@@ -130,7 +128,7 @@ def register(app, store, settings, need, hub: Hub):
         return {"ok": True}
 
     @app.post("/api/mail/test")
-    async def test_mail(body: MailIn, user: dict = Depends(need(SYSADMIN))):
+    async def test_mail(body: MailIn, user: dict = Depends(need("channels"))):
         try:
             to = notify.check_emails([body.to])
         except ValueError as e:

@@ -45,3 +45,5 @@ p { margin: 0; }
 .arco-table .arco-table-td, .arco-table .arco-table-cell, .arco-table .arco-table-cell-wrap-value { word-break: normal; overflow-wrap: anywhere; }
 .level { display: grid; grid-template-columns: 16px 140px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
 @media (max-width: 600px) { .level { grid-template-columns: 16px 1fr; } .level > :nth-child(n+3) { grid-column: 2; } }
+@media (max-width: 600px) { .navbar .limits { display: none; } }
+.original { max-height: 50vh; overflow: auto; }

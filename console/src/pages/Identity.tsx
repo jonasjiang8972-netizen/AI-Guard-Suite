@@ -1,7 +1,7 @@
 import { Alert, Badge, Button, Card, DatePicker, Empty, Form, Input, InputNumber, Link, Modal, Select, Skeleton, Space, Spin, Table, Tabs, Tag, Timeline, Typography, Upload } from '@arco-design/web-react'
 import { IconCloseCircle, IconDownload, IconExclamationCircle, IconImport, IconLock, IconPlus, IconUser } from '@arco-design/web-react/icon'
 import { useState } from 'react'
-import { type User, api, can, download, upload, useData } from '../api'
+import { type User, api, download, may, upload, useData } from '../api'
 import { Facts, Failed, Panel, Search, type SearchField, Time, Title, match, openRow, options, pages, useAsk, useToast } from '../ui'
 
 const KIND = { api_key: 'API key', pat: '个人访问令牌', service_password: '服务账号密码', refresh_token: 'refresh token', other: '其他' }
@@ -26,7 +26,7 @@ function Impact({ kind, id, retire }: { kind: 'user' | 'agent'; id: string; reti
 function Agents({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const FIELDS: SearchField[] = [['id|name', 'Agent'], ['owner', '负责人'], ['status', '状态', { active: '正常', suspended: '已冻结', retired: '已下线' }], ['flag', '问题', { owner: '没有有效负责人', orphan: '孤儿身份' }]]
   const [q, setQ] = useState<any>({}), [sel, setSel] = useState(''), [importing, setImporting] = useState(false)
-  const ask = useAsk(), sec = can(user, 'secadmin'), edit = can(user, 'sysadmin', 'secadmin')
+  const ask = useAsk(), sec = may(user, 'revoke'), edit = may(user, 'identity')
   const rows = d.agents.map((a: any) => ({ ...a, flag: a.orphan ? 'orphan' : a.owner_state !== 'ok' && a.status !== 'retired' ? 'owner' : '' })).filter((a: any) => match(a, q, FIELDS)), a = d.agents.find((x: any) => x.id === sel)
   const revoke = (x: any) => ask({ title: `吊销 ${x.id} 的令牌`, action: '吊销', danger: true, done: '已吊销，几秒内在网关生效', impact: <Impact kind="agent" id={x.id} />, run: async reason => { await api('/api/identity/revoke', 'POST', { kind: 'agent', id: x.id, reason }); reload() } })
   const retire = (x: any) => ask({ title: `下线 ${x.id}`, action: '下线', danger: true, done: `${x.id} 已下线`, impact: <Impact kind="agent" id={x.id} retire />, run: async reason => { await api(`/api/agents/${x.id}/retire`, 'POST', { reason }); reload() } })
@@ -37,7 +37,7 @@ function Agents({ d, user, reload }: { d: any; user: User; reload: () => void })
       ...(sec ? [{ title: '操作', width: 160, render: (_: any, x: any) => x.status !== 'retired' && <><Button type="text" size="small" status="danger" onClick={() => revoke(x)}>吊销</Button><Button type="text" size="small" status="danger" onClick={() => retire(x)}>下线</Button></> }] : [])]} />
     <Panel title={a?.name} open={!!a} onClose={() => setSel('')}>{a && <div className="stack"><p className="mono muted">{a.id}</p>{a.orphan && <Alert type="warning" content={`连续 ${d.orphan_days} 天没有调用。确认不用了就下线。`} />}
       <Facts rows={[['状态', <Badge status={AGENT[a.status][1]} text={AGENT[a.status][0]} />], ['负责人', <Owner v={a.owner} state={a.owner_state} />], ['客户端身份', <span className="mono">{a.client_id}</span>], ['用途', a.purpose || '没填'], ['数据级别', a.data_level || '没填'], ['可用服务', a.allowed_servers.join('、') || '不限'], ['专用凭据', Object.entries(a.credentials ?? {}).length ? Object.entries(a.credentials).map(([s, r]) => <div key={s}>{s}：<span className="mono">{String(r)}</span></div>) : '没有，用服务上登记的'], ['上次吊销', a.revoked_at ? <Time v={a.revoked_at} /> : '没有']]} />
-      <div><Typography.Title heading={6}>使用来源</Typography.Title><Table rowKey="source" size="small" data={a.sources} pagination={pages(10, true)} noDataElement="还没有使用记录。" columns={[{ title: '来源', dataIndex: 'source', render: v => <span className="mono">{v}</span> }, { title: '次数', dataIndex: 'calls' }, { title: '最近', dataIndex: 'last_ts', render: v => <Time v={v} /> }, ...(can(user, 'sysadmin') ? [{ title: '操作', render: (_: any, s: any) => <Button type="text" size="small" onClick={() => register(a, s.source)}>登记这个来源</Button> }] : [])]} />
+      <div><Typography.Title heading={6}>使用来源</Typography.Title><Table rowKey="source" size="small" data={a.sources} pagination={pages(10, true)} noDataElement="还没有使用记录。" columns={[{ title: '来源', dataIndex: 'source', render: v => <span className="mono">{v}</span> }, { title: '次数', dataIndex: 'calls' }, { title: '最近', dataIndex: 'last_ts', render: v => <Time v={v} /> }, ...(may(user, 'assets') ? [{ title: '操作', render: (_: any, s: any) => <Button type="text" size="small" onClick={() => register(a, s.source)}>登记这个来源</Button> }] : [])]} />
         <p className="muted" style={{ marginTop: 8 }}>{a.allowed_sources?.length ? `只允许从 ${a.allowed_sources.join('、')} 使用，从别处使用会告警。` : '没有登记来源，不检查令牌从哪里使用。'}</p></div></div>}</Panel>
     {importing && <ImportIdentities onClose={() => setImporting(false)} />}</>
 }
@@ -72,7 +72,7 @@ function EditCredential({ item, onClose, onSaved }: { item: any; onClose: () => 
 function Credentials({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const FIELDS: SearchField[] = [['name|ref', '凭据'], ['owner', '负责人'], ['status', '状态', { active: '使用中', recycling: '待回收', recycled: '已回收' }], ['due', '期限', { expired: '已到期', expiring: '快到期', rotate: '该轮换了' }]]
   const [q, setQ] = useState<any>({}), [sel, setSel] = useState(''), [edit, setEdit] = useState<any>(null), [busy, setBusy] = useState(false), [error, setError] = useState('')
-  const ask = useAsk(), toast = useToast(), sec = can(user, 'secadmin'), admin = can(user, 'sysadmin', 'secadmin')
+  const ask = useAsk(), toast = useToast(), sec = may(user, 'revoke'), admin = may(user, 'identity')
   const x = d.credentials.find((c: any) => c.id === sel), rows = d.credentials.filter((c: any) => match(c, q, FIELDS))
   const check = async () => { setBusy(true); setError(''); try { const r = await api(`/api/credentials/${x.id}/check`, 'POST'); toast(r.verified ? VERIFIED[r.verified] : `核查结果：${r.check_result}`, r.verified ? ['rotated', 'gone'].includes(r.verified) : r.check_result === '正常'); reload() } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
   const confirm = (reuse: boolean) => ask({ title: reuse ? '旧值已回收，新值继续使用' : '确认已回收', action: '确认', needReason: !['rotated', 'gone'].includes(x.verified), done: '已确认，写入状态日志',
@@ -86,7 +86,7 @@ function Credentials({ d, user, reload }: { d: any; user: User; reload: () => vo
     <Panel title={x?.name} open={!!x} onClose={() => setSel('')}>{x && <div className="stack">
       {x.leaked > 0 && <Alert type="error" content={`这个值在 ${x.leaked} 处代码或配置里以明文出现，应当停用并轮换。`} />}{x.status === 'recycling' && <Alert type="warning" title="已停用，等待回收" content={<>网关不再取用这条凭据。请在凭据产品里轮换或删除旧值，再回来核查、确认。{x.verified && <p>{VERIFIED[x.verified]}，核查于 <Time v={x.checked_at} />。</p>}</>} />}
       {admin && x.status !== 'recycled' && <Space wrap>{x.status === 'recycling' && sec && <>{x.verified === 'rotated' && <Button type="primary" onClick={() => confirm(true)}>旧值已回收，继续用新值</Button>}<Button type={x.verified === 'rotated' ? 'secondary' : 'primary'} onClick={() => confirm(false)}>确认已回收</Button></>}
-        <Button loading={busy} onClick={check}>立即核查</Button><Button onClick={() => setEdit(x)}>编辑</Button>{sec && x.status === 'active' && <Button status="danger" onClick={() => ask({ title: `停用 ${x.name}`, action: '停用', danger: true, done: '已停用，几秒内在网关生效', impact: <><p>网关立即不再取用这条凭据。下面这些地方的调用会失败，直到换成新值并确认：</p><Used v={x.used_by} /></>, run: async reason => { await api(`/api/credentials/${x.id}/recycle`, 'POST', { reason }); reload() } })}>停用并回收</Button>}</Space>}<Failed error={error} />
+        <Button loading={busy} onClick={check}>立即核查</Button><Button onClick={() => setEdit(x)}>编辑</Button>{sec && user.modules.recycle && x.status === 'active' && <Button status="danger" onClick={() => ask({ title: `停用 ${x.name}`, action: '停用', danger: true, done: '已停用，几秒内在网关生效', impact: <><p>网关立即不再取用这条凭据。下面这些地方的调用会失败，直到换成新值并确认：</p><Used v={x.used_by} /></>, run: async reason => { await api(`/api/credentials/${x.id}/recycle`, 'POST', { reason }); reload() } })}>停用并回收</Button>}</Space>}<Failed error={error} />
       <Facts rows={[['引用', <span className="mono">{x.ref}</span>], ['状态', <State c={x} />], ['类型', (KIND as any)[x.kind]], ['负责人', <Owner v={x.owner} state={x.owner_state} />], ['能不能换成短期令牌', (REPLACE as any)[x.replaceable]], ['用在哪', <Used v={x.used_by} />], ['期限', <Due c={x} />], ['轮换周期', x.rotate_days ? `${x.rotate_days} 天` : '没有设'], ['上次轮换', x.rotated_at ? <Time v={x.rotated_at} /> : '不知道'], ['指纹', x.fingerprint ? <span className="mono">{x.fingerprint}</span> : '还没有核查过'], ['最近核查', x.checked_at ? <><Time v={x.checked_at} />，{x.check_result}</> : '没有']]} />
       <div><Typography.Title heading={6}>状态日志</Typography.Title><Timeline>{(x.log ?? []).map((l: any, i: number) => <Timeline.Item key={i}><p>{l.text}</p><p className="muted">{l.actor}，<Time v={l.ts} /></p></Timeline.Item>)}</Timeline></div></div>}</Panel>
     {edit && <EditCredential item={edit} onClose={() => setEdit(null)} onSaved={reload} />}</>
@@ -95,7 +95,7 @@ function Credentials({ d, user, reload }: { d: any; user: User; reload: () => vo
 function Secrets({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const FIELDS: SearchField[] = [['source|path', '位置'], ['owner', '负责人'], ['category', '类型', LEAK], ['status', '处置', SECRET]]
   const [q, setQ] = useState<any>({}), [help, setHelp] = useState(''), [item, setItem] = useState<any>(null), [error, setError] = useState(''), [done, setDone] = useState<any>(null)
-  const [form] = Form.useForm(), toast = useToast(), admin = can(user, 'sysadmin', 'secadmin')
+  const [form] = Form.useForm(), toast = useToast(), admin = may(user, 'identity')
   async function pick(f: File) { setError(''); setDone(null); try { let body; try { body = JSON.parse(await f.text()) } catch { throw new Error('文件不是合法的 JSON，请选择扫描工具生成的报告') } setDone(await api('/api/secrets/import', 'POST', body)); reload() } catch (e) { setError((e as Error).message) } }
   async function save() { let v: any; try { v = await form.validate() } catch { return } try { await api(`/api/secrets/${item.id}`, 'PATCH', v); toast('已保存'); setItem(null); reload() } catch (e) { setError((e as Error).message) } }
   return <><Search fields={FIELDS} onSearch={setQ} /><div className="toolbar">{admin ? <Space><Upload autoUpload={false} showUploadList={false} accept=".json" onChange={(_, f) => { if (f.originFile) pick(f.originFile) }}><Button type="primary" icon={<IconImport />}>导入扫描报告</Button></Upload><Button onClick={async () => { try { setHelp((await api('/api/secrets/scan-key')).key) } catch (e) { setError((e as Error).message) } }}>怎么扫描</Button></Space> : <span />}</div>
@@ -111,7 +111,7 @@ function Secrets({ d, user, reload }: { d: any; user: User; reload: () => void }
 function Users({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const FIELDS: SearchField[] = [['name|user_id', '员工'], ['directory', '账号', { active: '在职', disabled: '已禁用' }]]
   const [q, setQ] = useState<any>({}), [id, setId] = useState('')
-  const ask = useAsk(), sec = can(user, 'secadmin')
+  const ask = useAsk(), sec = may(user, 'revoke')
   const revoke = (uid: string, name: string) => ask({ title: `吊销 ${name} 的授权`, action: '吊销', danger: true, done: '已吊销，几秒内在网关生效', impact: <Impact kind="user" id={uid} />, run: async reason => { await api('/api/identity/revoke', 'POST', { kind: 'user', id: uid, reason }); setId(''); reload() } })
   return <><Alert type={d.scim ? 'info' : 'warning'} style={{ marginBottom: 16 }} content={d.scim ? `身份系统通过 SCIM 推送员工状态，目录里有 ${d.directory} 人。账号被禁用后，几秒内收回他的全部委托。` : '没有开启 SCIM，平台不知道员工是否离职。离职后要在这里手动吊销，或等他的令牌过期。'} />
     <Search fields={FIELDS} onSearch={setQ} />{sec && <div className="toolbar"><Space><Input placeholder="按员工编号吊销" value={id} onChange={setId} style={{ width: 220 }} /><Button status="danger" disabled={!id.trim()} onClick={() => revoke(id.trim(), id.trim())}>吊销</Button></Space></div>}
@@ -121,7 +121,7 @@ function Users({ d, user, reload }: { d: any; user: User; reload: () => void }) 
 
 function Vaults({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const [edit, setEdit] = useState<any>(null), [error, setError] = useState(''), [busy, setBusy] = useState(''), [more, setMore] = useState(false)
-  const [form] = Form.useForm(), toast = useToast(), ask = useAsk(), sec = can(user, 'secadmin')
+  const [form] = Form.useForm(), toast = useToast(), ask = useAsk(), sec = may(user, 'revoke')
   const auth = Form.useWatch('auth', form) ?? edit?.auth ?? 'approle'
   const env = d.credentials.filter((c: any) => !c.in_vault && c.status !== 'recycled').length
   async function save() { let v: any; try { v = await form.validate() } catch { return } try { const { id, ...body } = v; await api(`/api/connectors/${edit.id ?? id.trim()}`, 'PUT', { ...edit, ...body }); toast('已保存'); setEdit(null); reload() } catch (e) { setError((e as Error).message) } }
@@ -129,7 +129,7 @@ function Vaults({ d, user, reload }: { d: any; user: User; reload: () => void })
   return <>{!d.connectors.length && <Alert type="warning" style={{ marginBottom: 16 }} content="还没有对接凭据产品。现在凭据只能放在环境变量里：密钥会留在主机上，轮换后要重启服务。" />}{d.connectors.length > 0 && env > 0 && <Alert type="info" style={{ marginBottom: 16 }} content={`还有 ${env} 条凭据放在环境变量里，建议迁到凭据产品。`} />}
     <div className="toolbar"><span>{sec && <Button type="primary" icon={<IconPlus />} onClick={() => { setError(''); setMore(false); setEdit({}) }}>添加</Button>}</span></div>{!edit && <Failed error={error} />}
     <Table rowKey="id" data={d.connectors} pagination={false} scroll={{ x: 760 }} noDataElement={<Empty description="没有凭据产品" />} columns={[{ title: '名称', render: (_, c: any) => <><strong>{c.name || c.id}</strong><div className="mono muted">vault:{c.id}/…</div></> }, { title: '产品', render: () => 'Vault / OpenBao' }, { title: '地址', dataIndex: 'address', render: v => <span className="mono">{v}</span> }, { title: '认证方式', dataIndex: 'auth', render: v => v === 'approle' ? 'AppRole' : '固定令牌' }, { title: '路径前缀', render: (_, c: any) => <span className="mono">{[c.mount, c.prefix].filter(Boolean).join('/')}</span> },
-      ...(can(user, 'secadmin', 'sysadmin') ? [{ title: '操作', width: 210, render: (_: any, c: any) => <><Button type="text" size="small" loading={busy === c.id} onClick={() => test(c.id)}>测试连接</Button>{sec && <><Button type="text" size="small" onClick={() => { setError(''); setMore(false); setEdit(c) }}>编辑</Button><Button type="text" size="small" status="danger" onClick={() => ask({ title: `删除 ${c.name || c.id}`, action: '删除', danger: true, needReason: false, done: '已删除', impact: <p>还有凭据在用时不能删除。</p>, run: async () => { await api(`/api/connectors/${c.id}`, 'DELETE'); reload() } })}>删除</Button></>}</> }] : [])]} />
+      ...(may(user, 'identity') ? [{ title: '操作', width: 210, render: (_: any, c: any) => <><Button type="text" size="small" loading={busy === c.id} onClick={() => test(c.id)}>测试连接</Button>{sec && <><Button type="text" size="small" onClick={() => { setError(''); setMore(false); setEdit(c) }}>编辑</Button><Button type="text" size="small" status="danger" onClick={() => ask({ title: `删除 ${c.name || c.id}`, action: '删除', danger: true, needReason: false, done: '已删除', impact: <p>还有凭据在用时不能删除。</p>, run: async () => { await api(`/api/connectors/${c.id}`, 'DELETE'); reload() } })}>删除</Button></>}</> }] : [])]} />
     {edit && <Modal visible title={edit.id ? `编辑 ${edit.id}` : '添加凭据产品'} okText="保存" onOk={save} onCancel={() => setEdit(null)} style={{ width: 680, maxWidth: '94vw' }}>
       <Form form={form} layout="vertical" className="two" initialValues={{ auth: 'approle', role_id_env: 'AIGS_VAULT_ROLE_ID', secret_id_env: 'AIGS_VAULT_SECRET_ID', token_env: 'AIGS_VAULT_TOKEN', mount: 'secret', timeout_ms: 2000, cache_seconds: 0, ...edit }}>
         {!edit.id && <Form.Item label="编号" field="id" rules={[{ required: true, message: '请填写编号' }, { match: /^[a-z0-9][a-z0-9_-]{0,31}$/, message: '用小写字母、数字、横线和下划线' }]}><Input placeholder="如 corp-vault，写在凭据引用里" /></Form.Item>}<Form.Item label="名称" field="name"><Input /></Form.Item>

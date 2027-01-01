@@ -13,7 +13,7 @@ from ..credentials import CredentialError
 from ..detection.masking import mask
 from ..im import ADAPTERS, Adapter, BadCallback, Callback, Card, Channel, Click, ImError, Reply
 from ..mail import Mailer, MailError
-from . import db, nhi, notify, service
+from . import access, db, nhi, notify, service
 from .service import Problem
 
 log = logging.getLogger("aigs.approvals")
@@ -272,6 +272,9 @@ class Hub:
             got = await ad.parse(cb)
             if isinstance(got, Reply):
                 return got
+            with self.store.read() as c:
+                if not access.modules(c)["im"]:
+                    raise BadCallback("IM 审批模块没有开通")
             if ad.ch.mode != "card":
                 raise BadCallback("这个通道设成了链接方式，不接受卡片回调")
             text, ok, payload = await run_in_threadpool(self._click, ad.ch, got)
@@ -339,7 +342,7 @@ class Hub:
                 return r.result, True, r.payload
             b, u = notify.binding(c, ch.id, r.user_id), notify.person(c, r.user_id)
             route = c.execute(select(db.approvals.c.route).where(db.approvals.c.id == r.approval_id)).scalar() or {}
-            why = ("IM 账号的绑定已解除" if not b or not b.proven or not b.approver or b.im_user != r.to[0] else "账号已在身份系统中禁用" if u and not u.active
+            why = ("IM 账号的绑定已解除" if not b or not b.proven or not b.approver or b.im_user != r.to[0] else "账号已在身份系统中禁用" if u and not u.active else "已经没有流程审批人角色" if access.lost(c, r.user_id, "approver")
                    else "增强校验没有通过：员工目录里没有这个人" if route.get("directory_check") and not u else "")
             if not why:
                 actor = {"id": b.user_id, "name": b.user_name, "roles": ["approver"]}

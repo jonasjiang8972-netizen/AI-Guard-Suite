@@ -5,7 +5,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import and_, func, insert, select, update
 from sqlalchemy.engine import Connection
 
 from ..common import now_iso, sha256
@@ -388,9 +388,15 @@ def ingest(store, batch: list[dict]) -> int:
                 if not c.execute(select(t.c.id).where(t.c.id == e["id"])).first():
                     c.execute(insert(t).values(**{k: v for k, v in e.items() if k in t.c}))
                 continue
-            snap = e.pop("tool_snapshot", None)
+            snap, box = e.pop("tool_snapshot", None), e.pop("original", None)
+            days = int((db.get_doc(c, db.apps, e.get("app_id") or "") or {}).get("keep_original_days") or 0) if box else 0
+            if days:
+                e["has_original"] = True  # 密文不进审计链，也不转发 SIEM，这里只留个标记
             if not store.append_event(c, e):
                 continue
+            if days:
+                until = (datetime.fromisoformat(e["ts"]) + timedelta(days=days)).isoformat()
+                c.execute(insert(db.originals).values(event_id=e["id"], app_id=e["app_id"], trace_id=e.get("trace_id"), ts=e["ts"], expires_at=until, **{k: box[k] for k in ("kid", "nonce", "data", "cut")}))
             n += 1
             for h in e.get("hits") or []:
                 c.execute(insert(db.rule_hits).values(event_id=e["id"], rule_id=h["rule_id"], ts=e["ts"], mode=h["mode"], enforced=h["enforced"]))
@@ -591,9 +597,9 @@ def _channels_down(c: Connection) -> list[str]:
     return [d["name"] for d in db.all_docs(c, db.im_channels) if d["id"] in down & used] + (["邮件"] if "mail" in down else [])
 
 
-def overview(c: Connection) -> dict:
+def overview(c: Connection, scope) -> dict:
     e, since = db.events, (datetime.now(UTC) - timedelta(days=7)).isoformat()
-    cp = e.c.event_type == "checkpoint"
+    cp = and_(e.c.event_type == "checkpoint", *scope.cond(e))
     day = func.substr(e.c.ts, 1, 10)
     rows = c.execute(select(day.label("d"), e.c.checkpoint, e.c.decision, e.c.effect, func.count().label("n")).where(cp, e.c.ts >= since)
                      .group_by(day, e.c.checkpoint, e.c.decision, e.c.effect)).all()
@@ -602,12 +608,12 @@ def overview(c: Connection) -> dict:
     return {
         "series": [dict(r._mapping) for r in rows],
         "latency_p95": round(lat[int(len(lat) * 0.95)], 1) if lat else None,
-        "open_alerts": count(select(func.count()).select_from(db.alerts).where(db.alerts.c.status == "open")),
+        "open_alerts": count(select(func.count()).select_from(db.alerts).where(db.alerts.c.status == "open", *scope.cond(db.alerts))),
         "pending_changes": count(select(func.count()).select_from(db.changes).where(db.changes.c.status == "pending")),
         "channels_down": _channels_down(c),
-        "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")),
-        "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) for t in s["tools"]),
-        "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps)],
+        "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")) if scope.all else 0,
+        "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) if scope.has("servers", s["id"]) for t in s["tools"]),
+        "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps) if scope.has("apps", a["id"])],
         "last_by_app": {r[0]: r[1] for r in c.execute(select(e.c.app_id, func.max(e.c.ts)).where(cp).group_by(e.c.app_id)) if r[0]},
         "components": [dict(r._mapping) for r in c.execute(select(db.heartbeats))],
     }

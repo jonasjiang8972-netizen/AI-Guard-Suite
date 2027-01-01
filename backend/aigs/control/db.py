@@ -175,6 +175,27 @@ deliveries = Table(
     Column("next_at", String(32)), Column("created_at", String(32)), Column("sent_at", String(32)), Column("error", String(300)), Column("message_id", String(200)), Column("clicked_at", String(32)),
     Column("result", String(200)),
 )
+# ---------- 角色、权限和双人授权（FR-37、FR-38） ----------
+
+domains, settings = _doc("domains"), _doc("settings")
+people = Table("people", md, Column("id", String(128), primary_key=True), Column("name", String(128)), Column("idp_roles", JSON), Column("last_seen", String(32)))
+# 收回和到期的也留着，能查到谁在什么时候有过什么权限。domains 为空表示全部范围
+role_assignments = Table(
+    "role_assignments", md, Column("id", String(32), primary_key=True), Column("user_id", String(128), index=True), Column("user_name", String(128)), Column("role", String(16)),
+    Column("domains", JSON(none_as_null=True)), Column("expires_at", String(32)), Column("reason", Text), Column("granted_by", String(128)), Column("granted_name", String(128)),
+    Column("created_at", String(32)), Column("revoked_at", String(32)), Column("revoked_name", String(128)),
+)
+unmask_grants = Table(
+    "unmask_grants", md, Column("id", String(32), primary_key=True), Column("status", String(12), index=True), Column("viewer_id", String(128)), Column("viewer_name", String(128)),
+    Column("apps", JSON), Column("trace_id", String(64)), Column("hours", Integer), Column("reason", Text), Column("requested_by", String(128)), Column("requested_name", String(128)),
+    Column("created_at", String(32)), Column("decided_by", String(128)), Column("decided_name", String(128)), Column("decided_at", String(32)), Column("comment", Text),
+    Column("expires_at", String(32)), Column("ended_at", String(32)), Column("views", Integer),
+)
+# 原文只有密文，到期删除。不进审计链，也不转发 SIEM
+originals = Table(
+    "originals", md, Column("event_id", String(64), primary_key=True), Column("app_id", String(64), index=True), Column("trace_id", String(64)), Column("ts", String(32)),
+    Column("expires_at", String(32), index=True), Column("kid", String(16)), Column("nonce", String(24)), Column("data", Text), Column("cut", Boolean),
+)
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
 kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
 

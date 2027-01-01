@@ -154,6 +154,9 @@ class AIGateway:
 
     def _event(self, app, ident: Identity, trace: str, model: str, checkpoint: str, **kw):
         hits = kw.pop("hits", [])
+        original = kw.pop("original", "")
+        if original and hits and app.keep_original_days:
+            kw |= {"_original": original}
         top = summarize_hits(hits)
         decision = kw.pop("decision", "allow")
         if "effect" not in kw:
@@ -198,7 +201,7 @@ class AIGateway:
             app, ident, trace, body.get("model", ""), "C1", hits=res.hits,
             decision={"log": "allow", "redact": "redact"}.get(res.policy_action, "deny"),
             effect="blocked" if denied else "modified" if res.action == "redact" else "passed",
-            detection_status=data["status"], detail=note, content_hash=self.rt.audit.content_hash(joined),
+            detection_status=data["status"], detail=note, content_hash=self.rt.audit.content_hash(joined), original=joined,
             excerpt=masked_excerpt(texts[focus], items[focus]["findings"]) if focus is not None and res.hits else "",
             languages=sorted({x for it in items for x in it["languages"]}),
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
@@ -245,7 +248,7 @@ class AIGateway:
         effect = "blocked" if denied else "modified" if res.action == "redact" else "passed"
         self._event(
             app, ident, trace, model, "C4", hits=res.hits, decision={"log": "allow", "redact": "redact"}.get(res.policy_action, "deny"),
-            effect=effect, detection_status=det["status"], content_hash=self.rt.audit.content_hash("\n".join(texts)),
+            effect=effect, detection_status=det["status"], content_hash=self.rt.audit.content_hash("\n".join(texts)), original="\n".join(texts),
             excerpt=masked_excerpt(texts[focus], det["items"][focus]["findings"]) if focus is not None and res.hits else "",
             languages=sorted({x for it in det["items"] for x in it["languages"]}),
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
@@ -351,7 +354,7 @@ class AIGateway:
                 app, ident, trace, model, "C4", hits=hits, decision={"log": "allow", "redact": "redact"}.get(worst, "deny"),
                 effect=("fail_closed" if failure and not hits else "blocked") if stopped else "fail_open" if failure else "modified" if modified else "passed",
                 detection_status="unavailable" if failure else "ok", detail=failure or ("流式输出已截断" if stopped else "流式输出"),
-                content_hash=self.rt.audit.content_hash("\n".join(s.full for s in scanners.values())),
+                content_hash=self.rt.audit.content_hash("\n".join(s.full for s in scanners.values())), original="\n".join(s.full for s in scanners.values()),
                 excerpt=_stream_excerpt(first), languages=sorted({x for s in scanners.values() for x in s.languages}),
             )
 

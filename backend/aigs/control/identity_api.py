@@ -11,8 +11,6 @@ from ..policy.models import Connector
 from . import db, nhi
 from .service import Problem, admin_event
 
-SYSADMIN, SECADMIN, AUDITOR = "sysadmin", "secadmin", "auditor"
-READERS = ("operator", SYSADMIN, SECADMIN, AUDITOR, "approver")
 MAX_IMPORT = 8 * 1024 * 1024
 
 
@@ -57,25 +55,29 @@ class ScanReport(BaseModel):
 
 
 def register(app, store, settings, need, credentials, reload_connectors, check_credential, to_csv):
+    def recycling(user: dict):
+        if not user["access"].modules["recycle"]:
+            raise HTTPException(403, "这个模块没有开通")
+
     @app.get("/api/identity")
-    def identity(user: dict = Depends(need(*READERS))):
+    def identity(user: dict = Depends(need("identity", "view"))):
         with store.read() as c:
             return {"agents": nhi.agents_view(c, settings.orphan_days), "credentials": nhi.credential_list(c), "secrets": nhi.secret_list(c), "users": nhi.delegations(c),
                     "connectors": db.all_docs(c, db.connectors), "orphan_days": settings.orphan_days, "scim": bool(settings.scim_token),
                     "directory": c.execute(select(func.count()).select_from(db.users).where(db.users.c.deleted.is_(False))).scalar()}
 
     @app.get("/api/identity/impact")
-    def impact(kind: str, id: str, user: dict = Depends(need(SECADMIN))):
+    def impact(kind: str, id: str, user: dict = Depends(need("revoke"))):
         with store.read() as c:
             return nhi.impact(c, kind, id)
 
     @app.post("/api/identity/revoke")
-    def revoke(body: RevokeIn, user: dict = Depends(need(SECADMIN))):
+    def revoke(body: RevokeIn, user: dict = Depends(need("revoke"))):
         with store.write() as c:
             return nhi.revoke(store, c, body.kind, body.id, user, body.reason)
 
     @app.post("/api/identity/import/{source}")
-    async def import_identities(source: str, request: Request, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    async def import_identities(source: str, request: Request, user: dict = Depends(need("identity"))):
         raw = await request.body()
         if len(raw) > MAX_IMPORT:
             raise Problem(413, "文件超过 8 MB，请拆开导入")
@@ -89,24 +91,24 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
     # ---------- 散落密钥 ----------
 
     @app.get("/api/secrets/scan-key")
-    def scan_key(user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    def scan_key(user: dict = Depends(need("identity"))):
         with store.write() as c:
             admin_event(store, c, user, "secrets.scan-key", "", "查看扫描密钥")
         return {"key": nhi.scan_key(store)}
 
     @app.post("/api/secrets/import")
-    def import_scan(body: ScanReport, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    def import_scan(body: ScanReport, user: dict = Depends(need("identity"))):
         with store.write() as c:
             return nhi.import_scan(store, c, body.model_dump(), user)
 
     @app.patch("/api/secrets/{sid}")
-    def patch_secret(sid: str, body: dict, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    def patch_secret(sid: str, body: dict, user: dict = Depends(need("identity"))):
         with store.write() as c:
             nhi.handle_secret(store, c, sid, body, user)
         return {"ok": True}
 
     @app.get("/api/credentials.csv")
-    def credentials_csv(user: dict = Depends(need(*READERS))):
+    def credentials_csv(user: dict = Depends(need("identity", "view"))):
         state = {"active": "使用中", "recycling": "待回收", "recycled": "已回收"}
         with store.write() as c:
             rows = [["长期凭据", x["name"], nhi.KINDS.get(x["kind"], ""), x["owner"], x["ref"], state[x["status"]], x["due_text"], x["expires_at"], x["rotated_at"]] for x in nhi.credential_list(c)]
@@ -117,25 +119,26 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
     # ---------- 长期凭据 ----------
 
     @app.post("/api/credentials")
-    def create_credential(body: dict, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    def create_credential(body: dict, user: dict = Depends(need("identity"))):
         with store.write() as c:
             return {"id": nhi.save_credential(store, c, None, body, user)}
 
     @app.put("/api/credentials/{cid}")
-    def update_credential(cid: str, body: dict, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    def update_credential(cid: str, body: dict, user: dict = Depends(need("identity"))):
         with store.write() as c:
             nhi.save_credential(store, c, cid, body, user)
         return {"ok": True}
 
     @app.post("/api/credentials/{cid}/check")
-    async def check(cid: str, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+    async def check(cid: str, user: dict = Depends(need("identity"))):
         await check_credential(cid)
         with store.read() as c:
             row = nhi.need_credential(c, cid)
             return {"check_result": row.check_result, "verified": row.verified}
 
     @app.post("/api/credentials/{cid}/recycle")
-    async def recycle(cid: str, body: Reason, user: dict = Depends(need(SECADMIN))):
+    async def recycle(cid: str, body: Reason, user: dict = Depends(need("revoke"))):
+        recycling(user)
         # 先记下旧值的指纹，之后才分得清有没有换过
         with store.read() as c:
             fresh = nhi.need_credential(c, cid).fingerprint
@@ -146,7 +149,8 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
         return {"ok": True}
 
     @app.post("/api/credentials/{cid}/confirm")
-    def confirm(cid: str, body: Recycled, user: dict = Depends(need(SECADMIN))):
+    def confirm(cid: str, body: Recycled, user: dict = Depends(need("revoke"))):
+        recycling(user)
         with store.write() as c:
             nhi.confirm_recycled(store, c, cid, user, body.reuse, body.note)
         return {"ok": True}
@@ -154,7 +158,7 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
     # ---------- 凭据产品 ----------
 
     @app.put("/api/connectors/{cid}")
-    def put_connector(cid: str, body: dict, user: dict = Depends(need(SECADMIN))):
+    def put_connector(cid: str, body: dict, user: dict = Depends(need("revoke"))):
         doc = Connector(**{**body, "id": cid})
         with store.write() as c:
             db.put_doc(c, db.connectors, cid, doc.model_dump())
@@ -164,7 +168,7 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
         return {"ok": True}
 
     @app.delete("/api/connectors/{cid}")
-    def delete_connector(cid: str, user: dict = Depends(need(SECADMIN))):
+    def delete_connector(cid: str, user: dict = Depends(need("revoke"))):
         with store.write() as c:
             used = [r for r in c.execute(select(db.credentials.c.ref).where(db.credentials.c.status != "recycled")).scalars() if r.startswith("vault:") and parse_ref(r)[1] == cid]
             if used:
@@ -177,7 +181,7 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
         return {"ok": True}
 
     @app.post("/api/connectors/{cid}/test")
-    async def test_connector(cid: str, user: dict = Depends(need(SECADMIN, SYSADMIN))):
+    async def test_connector(cid: str, user: dict = Depends(need("identity"))):
         client = credentials.clients.get(cid)
         if not client:
             raise Problem(404, "没有这个连接器")

@@ -1,7 +1,7 @@
 import { Alert, Badge, Button, Card, Form, Input, Link, Modal, Popover, Radio, Select, Skeleton, Space, Steps, Table, Typography } from '@arco-design/web-react'
 import { IconDownload, IconPlus } from '@arco-design/web-react/icon'
 import { useState } from 'react'
-import { type User, api, can, download, useData } from '../api'
+import { type User, api, may, download, useData } from '../api'
 import { Facts, Failed, Time, Title, openRow, pages, useAsk, useToast } from '../ui'
 
 const STAGE: Record<string, string> = { draft: '等沙箱测试', tested: '等影子运行', shadow: '影子运行中', submitted: '等待审批', live: '生效' }
@@ -66,7 +66,7 @@ function Samples({ id, kind, sec, changed }: { id: string; kind: string; sec: bo
 function Work({ id, version, user }: { id: string; version: number; user: User }) {
   const vs = useData<any[]>(`/api/rules/${id}/versions`, 5000)
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [stale, setStale] = useState(false)
-  const ask = useAsk(), toast = useToast(), sec = can(user, 'secadmin')
+  const ask = useAsk(), toast = useToast(), sec = may(user, 'rules')
   const v = vs.data?.find(x => x.version === version)
   if (!v) return <Card><Failed error={vs.error || (vs.data ? '没有这个版本' : '')} />{!vs.data && !vs.error && <Skeleton animation />}</Card>
   const base = `/api/rules/${id}/versions/${version}`

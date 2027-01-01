@@ -1,6 +1,6 @@
 import { Alert, Button, Card, Collapse, Link, Radio, Skeleton, Space, Table, Typography } from '@arco-design/web-react'
 import { useState } from 'react'
-import { type User, api, can, useData } from '../api'
+import { type User, api, can, may, useData } from '../api'
 import { CHECKPOINTS, EFFECT, Effect, Facts, Failed, Mode, Panel, SEVERITY, Search, type SearchField, Severity, Time, Title, Trace, match, openRow, pages, useAsk, useToast } from '../ui'
 
 const STATES: [string, string][] = [['open', '未处理'], ['reviewing', '研判中'], ['attack', '确认为攻击'], ['false_positive', '确认为误拦'], ['closed', '已关闭']]
@@ -19,7 +19,7 @@ export function Alerts({ user, arg }: { user: User; arg: string }) {
   const ask = useAsk(), toast = useToast()
   const sel = data?.find(a => a.id === arg)
   const trace = useData<any[]>(sel?.trace_id ? `/api/traces/${sel.trace_id}` : null)
-  const full = can(user, 'secadmin'), handle = can(user, 'operator', 'secadmin')
+  const full = can(user, 'secadmin'), handle = may(user, 'alerts')
   if (!data) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation text={{ rows: 6 }} />}</Card>
   const rows = data.filter(a => a.status === tab && match(a, q, FIELDS)), live = tab === 'open' || tab === 'reviewing'
   const allowed = (a: any) => handle && ['open', 'reviewing'].includes(a.status) && (full || a.risk !== 'high')
@@ -44,7 +44,7 @@ export function Alerts({ user, arg }: { user: User; arg: string }) {
       {handle && !full && sel.risk === 'high' && ['open', 'reviewing'].includes(sel.status) && <p className="muted">高风险告警由安全管理员处理。</p>}
       {!isNotice(sel) && <Collapse bordered={false}><Collapse.Item name="f" header="风险是怎么判定的"><Facts rows={FACTOR.map(([k, l]) => [l, `${LEVEL[sel.factors[k].score]}，${sel.factors[k].text}`])} /></Collapse.Item></Collapse>}
       <Facts rows={[...(isNotice(sel) ? [['对象', sel.agent_id]] : [['检查点', `${sel.checkpoint} ${CHECKPOINTS.find(c => c[0] === sel.checkpoint)?.[1] ?? ''}`], ['当前模式', sel.mode ? <Mode v={sel.mode} /> : '不受模式影响']]) as [string, any][], ['次数', `${sel.count} 次`], ['首次', <Time v={sel.first_ts} />], ...(sel.handled_by ? [['处理', `${STATES.find(s => s[0] === sel.status)?.[1]}，${sel.handled_by}${sel.note ? `：${sel.note}` : ''}`]] : []) as [string, any][]]} />
-      {handle && sel.rule_id && (sel.draft_rule ? <p>已生成规则草稿：<Link href={`#/rules/${sel.draft_rule}`}>{sel.draft_rule}</Link></p> : <div><Typography.Title heading={6}>存为规则</Typography.Title><p className="muted" style={{ marginBottom: 8 }}>以后同类情况自动处理。只生成草稿，照样要测试和审批。</p><Space wrap><Button onClick={() => save('allow_log')}>以后放行</Button><Button onClick={() => save('block')}>以后拦截</Button><Link href={`#/rules/${sel.rule_id}`}>查看命中的规则</Link></Space></div>)}
+      {handle && user.modules.suggest && sel.rule_id && (sel.draft_rule ? <p>已生成规则草稿：<Link href={`#/rules/${sel.draft_rule}`}>{sel.draft_rule}</Link></p> : <div><Typography.Title heading={6}>存为规则</Typography.Title><p className="muted" style={{ marginBottom: 8 }}>以后同类情况自动处理。只生成草稿，照样要测试和审批。</p><Space wrap><Button onClick={() => save('allow_log')}>以后放行</Button><Button onClick={() => save('block')}>以后拦截</Button><Link href={`#/rules/${sel.rule_id}`}>查看命中的规则</Link></Space></div>)}
       <Failed error={problem} />
       {sel.trace_id && <div><Typography.Title heading={6}>最近一次的完整链路</Typography.Title><p className="mono muted" style={{ marginBottom: 16 }}>{sel.trace_id}</p><Failed error={trace.error} />{trace.data && <Trace rows={trace.data} />}</div>}</div>}</Panel></Card>
 }

@@ -113,6 +113,9 @@ class App(BaseModel):
     key_hash: str = ""
     # 允许使用这个应用 key 的来源网段；不填表示不限。从别处来的调用按"来源异常"处理（FR-20）
     allowed_sources: list[str] = []
+    # 命中规则时保存加密的原文，单位天；0 表示不存（默认）
+    keep_original_days: int = Field(0, ge=0, le=90)
+    domain_id: str = ""
     status: Literal["active", "suspended"] = "active"
 
     _sources = field_validator("allowed_sources")(check_sources)
@@ -132,6 +135,7 @@ class Agent(BaseModel):
     allowed_sources: list[str] = []
     # retired：已下线。名下令牌作废，凭据进入待回收（FR-54）
     status: Literal["active", "suspended", "retired"] = "active"
+    domain_id: str = ""  # 不填就跟着所属应用
 
     _sources = field_validator("allowed_sources")(check_sources)
 
@@ -163,6 +167,7 @@ class Server(BaseModel):
     # 子令牌的受众，不填就用服务地址
     audience: str = ""
     data_level: str = ""
+    domain_id: str = ""
     external: bool = False
     # 返回网页、邮件、文档等外部内容的服务要查间接注入
     untrusted_content: bool = False
