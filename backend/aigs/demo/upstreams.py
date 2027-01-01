@@ -128,7 +128,28 @@ class RequireToken:
             return await JSONResponse({"error": "invalid_token"}, 401)(scope, receive, send)
         if claims["scope"].startswith("tools:call:"):
             self.state.erp_audit.append({"sub": claims["sub"], "act": (claims.get("act") or {}).get("sub", ""), "scope": claims["scope"], "ttl": claims["exp"] - claims["iat"], "token": token})
-        await self.app(scope, receive, send)
+        # 令牌写着能做什么就只能做什么：只读工具清单的令牌不能拿来调用工具
+        body, more = b"", True
+        while more:
+            m = await receive()
+            body, more = body + m.get("body", b""), m.get("more_body", False) and m["type"] == "http.request"
+        try:
+            calls = json.loads(body) if body else []
+        except ValueError:
+            calls = []
+        for x in calls if isinstance(calls, list) else [calls]:
+            if x.get("method") == "tools/call" and claims["scope"] != f"tools:call:{(x.get('params') or {}).get('name')}":
+                return await JSONResponse({"error": "insufficient_scope"}, 403)(scope, receive, send)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
 
 
 class RequireKey:

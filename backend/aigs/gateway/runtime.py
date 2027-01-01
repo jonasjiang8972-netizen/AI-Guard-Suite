@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -123,7 +124,7 @@ class Runtime:
         self.shadow = Shadow(self)
         self.credentials = self.policy.credentials
         self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
-        self.sts_registered = False
+        self.sts_registered = float("-inf")
         self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim)
         self._tasks: list[asyncio.Task] = []
 
@@ -135,13 +136,15 @@ class Runtime:
 
     async def register_key(self):
         """把本实例的令牌公钥交给控制面汇总，这样后端从任何一个网关都能取到全部公钥。"""
-        if self.sts_registered and any(k.get("kid") == self.sts.kid for k in self.policy.bundle.sts_keys):
+        known = any(k.get("kid") == self.sts.kid for k in self.policy.bundle.sts_keys)
+        # 控制面清掉 7 天没续期的公钥，所以在册也要每小时续一次
+        if known and time.monotonic() - self.sts_registered < 3600:
             return
         try:
             (await self.control.post("/internal/sts-keys", json=self.sts.jwk)).raise_for_status()
-            self.sts_registered = True
+            self.sts_registered = time.monotonic()
         except httpx.HTTPError:
-            self.sts_registered = False
+            self.sts_registered = float("-inf")
 
     def jwks(self) -> dict:
         return {"keys": [self.sts.jwk, *(k for k in self.policy.bundle.sts_keys if k.get("kid") != self.sts.kid)]}

@@ -1,4 +1,5 @@
 """身份与凭据：令牌交换、吊销、保险箱取用与回收、盘点和扫描（FR-15、FR-16、FR-20）。"""
+import asyncio
 import json
 import re
 import subprocess
@@ -16,7 +17,9 @@ from aigs.control import db, nhi, service
 from aigs.credentials import CredentialError, Credentials, parse_ref
 from aigs.demo.scenarios import events
 from aigs.demo.upstreams import DemoVault
+from aigs.gateway.runtime import Runtime
 from aigs.policy.models import Connector, Server
+from aigs.settings import Settings
 from tests.test_control import call, make_store
 from tests.test_gateways import echo, fake, raw  # noqa: F401
 
@@ -41,6 +44,36 @@ def scim(demo):
 
 
 # ---------- 令牌交换 ----------
+
+def test_list_only_token_cannot_call_tools(demo):
+    st, _ = demo
+    token = st.services["mcp"].app.state.gw.rt.sts.service(st.mcp_upstream("erp-mcp"))
+    h = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+    r = httpx.post(st.mcp_upstream("erp-mcp"), json=ASSIGN, headers=h, trust_env=False)
+    assert r.status_code == 403
+    assert httpx.post(st.mcp_upstream("erp-mcp"), json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=h, trust_env=False).status_code != 403
+
+
+def test_gateway_renews_its_public_key(tmp_path):
+    """控制面会清掉 7 天没续期的公钥，在用的网关要自己定期续。"""
+    seen = []
+
+    async def handler(req):
+        seen.append(req.url.path)
+        return httpx.Response(200, json={})
+
+    async def go():
+        rt = Runtime("mcp", Settings(data_dir=str(tmp_path)), control_transport=httpx.MockTransport(handler))
+        await rt.register_key()
+        rt.policy.bundle.sts_keys = [rt.sts.jwk]
+        await rt.register_key()
+        assert len(seen) == 1
+        rt.sts_registered -= 3601
+        await rt.register_key()
+        assert len(seen) == 2
+
+    asyncio.run(go())
+
 
 def test_exchange_carries_delegation_and_is_bound_to_one_backend(demo):
     st, _ = demo
@@ -238,6 +271,10 @@ def test_recycle_flow(demo):
     assert failed(read_mail(st))  # 停用后网关立即不再取用
     assert call(st, "sun.sec", "POST", url + "/check").json()["verified"] == "still"
     assert call(st, "sun.sec", "POST", url + "/confirm", json={"reuse": True}).status_code == 409
+    # 保险箱里出了新版本，但值没变：不算轮换过
+    now = st.vault.data["aigs/mail-service"][-1]["fields"]
+    st.vault.put("aigs/mail-service", **now, note="改了别的字段")
+    assert call(st, "sun.sec", "POST", url + "/check").json()["verified"] == "still"
     st.vault.put("aigs/mail-service", api_key="rotated-key-0003")
     assert call(st, "sun.sec", "POST", url + "/check").json()["verified"] == "rotated"
     assert call(st, "sun.sec", "POST", url + "/confirm", json={"reuse": True}).status_code == 200

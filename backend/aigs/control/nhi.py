@@ -395,7 +395,8 @@ def record_check(store, c: Connection, cid: str, got, error: str, gone: bool | N
     if row.status == "recycling":
         if got:
             fp = fingerprint(scan_key(store), got.value)
-            changed = row.old_fingerprint and fp != row.old_fingerprint or row.old_version and got.version and got.version > row.old_version
+            # 有旧指纹就只看值变没变：保险箱里改别的字段、把同一个值再写一遍，版本号也会涨
+            changed = fp != row.old_fingerprint if row.old_fingerprint else bool(row.old_version and got.version and got.version > row.old_version)
             v["verified"] = "rotated" if changed else "still" if row.old_fingerprint or row.old_version else "unknown"
         else:
             v["verified"] = "gone" if gone else "unknown"
