@@ -13,6 +13,7 @@ from ..detection.client import DetectionClient
 from ..identity import TokenVerifier
 from ..policy.models import Agent, App, Bundle, Rule, Server
 from ..settings import Settings
+from .shadow import Shadow
 
 log = logging.getLogger("aigs.gateway")
 
@@ -36,6 +37,8 @@ class PolicyCache:
         self.agents_by_client: dict[str, Agent] = {a.client_id: a for a in b.agents}
         self.servers: dict[str, Server] = {s.id: s for s in b.servers}
         self.rules: list[Rule] = [r for r in b.rules if r.enabled]
+        self.shadow: list[Rule] = b.shadow
+        self.all_rules: list[Rule] = self.rules + [r for r in b.shadow if r.enabled]
         self.builtin: dict[str, Rule] = {r.id: r for r in b.rules if r.kind == "builtin"}
 
     async def refresh(self) -> bool:
@@ -111,6 +114,7 @@ class Runtime:
         self.detection = DetectionClient(
             s.detection_url, s.service_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
         )
+        self.shadow = Shadow(self)
         self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim)
         self._tasks: list[asyncio.Task] = []
 
@@ -122,7 +126,11 @@ class Runtime:
         self._tasks = [
             asyncio.create_task(self._loop(self.policy.refresh, self.settings.policy_poll_seconds)),
             asyncio.create_task(self._loop(self.audit.flush, 0.5)),
+            asyncio.create_task(self._loop(self._flush_shadow, 2)),
         ]
+
+    async def _flush_shadow(self):
+        self.audit.queue += self.shadow.drain()
 
     async def _loop(self, fn, interval: float):
         while True:
@@ -136,6 +144,7 @@ class Runtime:
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self._flush_shadow()
         await self.audit.flush()
         await self.control.aclose()
         await self.detection.http.aclose()

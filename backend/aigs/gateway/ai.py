@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..common import make_traceparent, resolve_credential, trace_id_from
 from ..detection.client import DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
-from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt
+from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt, scope_matches
 from .runtime import Runtime, summarize_hits
 from .slots import keep_json
 
@@ -74,6 +74,7 @@ class StreamScanner:
         self.languages: set[str] = set()
         self.stopped = False
         self.failure = ""
+        self.shadow_hits: dict[str, dict] = {}
 
     def _merge(self, hits: list[dict]):
         for h in hits:
@@ -98,7 +99,7 @@ class StreamScanner:
         segment, base = self.tail + self.pending, len(self.tail)
         rules = self.gw.rt.policy.rules
         try:
-            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], keywords_of(rules, "C4", self.ctx))
+            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], keywords_of(self.gw.rt.policy.all_rules, "C4", self.ctx))
             item = data["items"][0]
         except DetectionUnavailable as e:
             self.failure = str(e)
@@ -109,6 +110,10 @@ class StreamScanner:
             return out
         self.languages |= set(item["languages"])
         fresh = [f for f in item["findings"] if f["end"] > base]
+        for r in self.gw.rt.shadow.rules("content", "C4"):
+            if r.enabled:
+                for h in apply_content([r], "C4", self.ctx, [segment], [{"findings": fresh}]).hits:
+                    self.shadow_hits[r.id] = h
         whole = apply_content(rules, "C4", self.ctx, [segment], [{"findings": fresh}])
         if RANK[whole.action] >= RANK["strip"]:
             self._merge(whole.hits)
@@ -170,7 +175,7 @@ class AIGateway:
         note = "含未检测的图片或音频" if unchecked else ""
         t0 = time.perf_counter()
         try:
-            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(rules, "C1", ctx))
+            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(self.rt.policy.all_rules, "C1", ctx))
         except DetectionUnavailable as e:
             closed = app.on_failure == "closed"
             eid = self._event(
@@ -183,6 +188,7 @@ class AIGateway:
         for item, (_, _, role) in zip(items, slots, strict=True):
             item["findings"] = [f for f in item["findings"] if _relevant(f, role)]
         res = apply_content(rules, "C1", ctx, texts, items)
+        self.rt.shadow.content("C1", ctx, trace, texts, items, res.hits)
         denied = RANK[res.action] >= RANK["strip"]
         for (container, key, _), text in zip(slots, res.texts, strict=True):
             container[key] = keep_json(container[key], text) if key == "arguments" else text
@@ -222,7 +228,7 @@ class AIGateway:
         texts = [c[k] for c, k in slots]
         t0 = time.perf_counter()
         try:
-            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(rules, "C4", ctx))
+            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", ctx))
         except DetectionUnavailable as e:
             closed = app.on_failure == "closed"
             self._event(app, ident, trace, model, "C4", decision="deny" if closed else "allow",
@@ -230,6 +236,7 @@ class AIGateway:
                         content_hash=self.rt.audit.content_hash("\n".join(texts)))
             return (self._blocked_body(app, model), "blocked") if closed else (data, "fail_open")
         res = apply_content(rules, "C4", ctx, texts, det["items"])
+        self.rt.shadow.content("C4", ctx, trace, texts, det["items"], res.hits)
         denied = RANK[res.action] >= RANK["strip"]
         for (container, key), text in zip(slots, res.texts, strict=True):
             container[key] = keep_json(container[key], text) if key == "arguments" else text
@@ -333,6 +340,9 @@ class AIGateway:
             await resp.aclose()
             hits = [h for s in scanners.values() for h in s.hits.values()]
             failure = next((s.failure for s in scanners.values() if s.failure), "")
+            for r in self.rt.shadow.rules("content", "C4"):
+                if scope_matches(r.scope, ctx):
+                    self.rt.shadow.judge(r, ctx, trace, [s.shadow_hits[r.id] for s in scanners.values() if r.id in s.shadow_hits], hits)
             worst = max((h["action"] for h in hits), key=RANK.__getitem__, default="log")
             first = next((s for s in scanners.values() if s.hits), None)
             modified = any(h["enforced"] and h["action"] == "redact" for h in hits)

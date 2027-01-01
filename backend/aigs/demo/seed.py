@@ -49,6 +49,19 @@ BLOCK = ["c0.unregistered-server", "c0.unreviewed-server", "c2.default-deny", "c
 BLOCK_A1 = ["c1.injection", "c1.sensitive"]
 
 
+def publish(sec, approver, rule: dict, reason: str) -> int:
+    """走完整流程：草稿、沙箱测试、影子运行、提交、另一人审批。"""
+    version = sec.post("/api/rules", json={"rule": rule, "reason": reason}).json()["version"]
+    base = f"/api/rules/{rule['id']}/versions/{version}"
+    report = sec.post(f"{base}/sandbox", json={}).json()
+    if report["status"] != "passed":
+        raise RuntimeError(f"{rule['id']} 没有通过沙箱测试：{report['failures']} {report['notes']}")
+    sec.post(f"{base}/shadow")
+    change = sec.post(f"{base}/submit", json={"reason": reason}).json()["change_id"]
+    approver.post(f"/api/changes/{change}/decision", json={"approve": True, "comment": "同意"})
+    return version
+
+
 def seed(st: Stack) -> dict[str, str]:
     """返回各应用的 key（只在生成时可见一次）。"""
     keys = {}
@@ -69,17 +82,13 @@ def seed(st: Stack) -> dict[str, str]:
                 sec.patch(f"/api/servers/{s['id']}/tools/{t['name']}", json={"status": "approved", "fingerprint": t["fingerprint"], "reason": "登记审核通过", **risky})
             sec.post(f"/api/servers/{s['id']}/approve", json={"reason": "登记审核通过"})
 
-        def publish(rule: dict, reason: str):
-            ch = sec.post("/api/rules", json={"rule": rule, "reason": reason}).json()["change_id"]
-            approver.post(f"/api/changes/{ch}/decision", json={"approve": True, "comment": "同意"})
-
         for g in GRANTS:
-            publish(g, "演示环境授权")
+            publish(sec, approver, g, "演示环境授权")
         current = {r["id"]: r for r in sec.get("/api/rules").json()}
         for rid in BLOCK:
-            publish({**_core(current[rid]), "mode": "block"}, "演示前切到阻断")
+            publish(sec, approver, {**_core(current[rid]), "mode": "block"}, "演示前切到阻断")
         for rid in BLOCK_A1:
-            publish({**_core(current[rid]), "overrides": [{"apps": ["A1"], "mode": "block"}]}, "先对 A1 阻断，其余应用继续观察")
+            publish(sec, approver, {**_core(current[rid]), "overrides": [{"apps": ["A1"], "mode": "block"}]}, "先对 A1 阻断，其余应用继续观察")
     st.sync()
     return keys
 

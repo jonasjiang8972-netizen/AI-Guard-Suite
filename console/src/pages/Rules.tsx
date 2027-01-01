@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { Bench, percent } from './Bench'
 import { type User, api, can, useData } from '../api'
 import { ACTION, CHECKPOINTS, DEST, Dialog, Failed, MODE, Mode, Row, SEVERITY, Table, Tabs, Time, useAsk, useToast } from '../ui'
 
@@ -59,7 +60,7 @@ function Editor({ rule, onClose, onSaved }: { rule: any; onClose: () => void; on
     for (const k of ['version', 'active', 'latest_version', 'source', 'pending_change', 'false_positives', 'hits', 'enforced']) delete body[k]
     try {
       const r = await api('/api/rules', 'POST', { rule: body, reason: s('reason') })
-      toast(r.conflicts.length ? `已提交审批。提醒：${r.conflicts[0]}` : '已提交审批，由另一人通过后生效'); onSaved(); onClose()
+      toast(r.conflicts.length ? `草稿已保存。提醒：${r.conflicts[0]}` : '草稿已保存，接着做沙箱测试'); onSaved(); onClose(); location.hash = `#/rules/bench/${r.rule_id}@${r.version}`
     } catch (e) { setError((e as Error).message) }
   }
   const kinds: Record<string, [string, string][]> = { content: [['C1', '输入检测'], ['C3', '返回检测'], ['C4', '输出管控']], tool_grant: [['C2', '调用授权']], field_filter: [['C3', '返回检测']], builtin: [[cp, CHECKPOINTS.find(c => c[0] === cp)![1]]] }
@@ -81,22 +82,57 @@ function Editor({ rule, onClose, onSaved }: { rule: any; onClose: () => void; on
     {kind === 'field_filter' && <><label>允许返回的字段<input name="allowed_fields" defaultValue={rule.allowed_fields?.join(', ')} placeholder="如 id, contact.name" /></label><label>打码的字段<input name="mask_fields" defaultValue={rule.mask_fields?.join(', ')} placeholder="如 contact.phone" /></label></>}
     <label className="check"><input type="checkbox" name="enabled" defaultChecked={rule.enabled} />启用</label>
     <label className="wide">修改原因<textarea name="reason" rows={2} required minLength={2} /></label>
-    <Failed error={error} /><footer><button type="button" onClick={onClose}>取消</button><button className="primary">提交审批</button></footer></form></Dialog>
+    <Failed error={error} /><footer><button type="button" onClick={onClose}>取消</button><button className="primary">保存并测试</button></footer></form></Dialog>
 }
+
+/** 回退前检查：先列出连带影响和样本重跑结果，再由用户确认（FR-50）。 */
+function Rollback({ id, version, onClose, onDone }: { id: string; version: number; onClose: () => void; onDone: () => void }) {
+  const [check, setCheck] = useState<any>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false)
+  const toast = useToast()
+  useEffect(() => { api(`/api/rules/${id}/rollback-check`, 'POST', { version }).then(setCheck, e => setError(e.message)) }, [id, version])
+  async function go(reason: string) { setBusy(true); try { await api(`/api/rules/${id}/rollback`, 'POST', { version, reason }); toast(`已回退到版本 ${version}`); onDone(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
+  return <Dialog title={`回退到版本 ${version}`} onClose={onClose}><form onSubmit={e => { e.preventDefault(); go(String(new FormData(e.currentTarget).get('reason'))) }}>
+    {!check && !error && <p>正在检查连带影响，并用这条规则的样本重跑两个版本……</p>}
+    {check && <><h3>连带影响</h3>{check.impact.length ? <ul className="plain">{check.impact.map((x: string) => <li key={x}>{x}</li>)}</ul> : <p>没有发现牵连其他规则或工具。</p>}
+      <h3>样本重跑</h3>{check.regressions.length ? <><p className="bad">回退可能带回 {check.regressions.length} 个问题：</p><ul className="plain">{check.regressions.map((r: any) => <li key={r.id}>{r.name}</li>)}</ul></> : <p>没有带回旧问题，用时 {check.elapsed_ms} 毫秒。</p>}</>}
+    <p className="muted">只影响之后的请求，已拦截或已放行的请求撤不回来。不需要审批，操作会留痕。</p>
+    <label>原因<textarea name="reason" required minLength={2} rows={2} /></label><Failed error={error} />
+    <footer><button type="button" onClick={onClose}>取消</button><button className="danger" disabled={busy || (!check && !error)}>回退</button></footer></form></Dialog>
+}
+
+function Revoke({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const today = new Date(); today.setHours(0, 0, 0, 0)
+  const local = (d: Date) => new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+  const [plan, setPlan] = useState<any[] | null>(null), [pick, setPick] = useState<Set<string>>(new Set()), [error, setError] = useState('')
+  const toast = useToast()
+  async function preview(f: FormData) {
+    try { const p = await api<any[]>('/api/rules/revoke-preview', 'POST', { start: new Date(String(f.get('start'))).toISOString(), end: new Date(String(f.get('end'))).toISOString() }); setPlan(p); setPick(new Set(p.filter(x => !x.skip).map(x => x.rule_id))); setError('') } catch (e) { setError((e as Error).message) }
+  }
+  async function go(reason: string) { try { const r = await api('/api/rules/revoke', 'POST', { reason, items: plan!.filter(p => pick.has(p.rule_id)).map(p => ({ rule_id: p.rule_id, version: p.to })) }); toast(`已撤回 ${r.changed} 条规则的改动`); onDone(); onClose() } catch (e) { setError((e as Error).message) } }
+  return <Dialog wide title="按时间撤回改动" onClose={onClose}><form className="grid" onSubmit={e => { e.preventDefault(); preview(new FormData(e.currentTarget)) }}><label>从<input type="datetime-local" name="start" defaultValue={local(today)} required /></label><label>到<input type="datetime-local" name="end" defaultValue={local(new Date(Date.now() + 60000))} required /></label><footer><button>列出这段时间改过的规则</button></footer></form>
+    {plan && (plan.length === 0 ? <p>这段时间没有规则生效或变更。</p> : <form onSubmit={e => { e.preventDefault(); go(String(new FormData(e.currentTarget).get('reason'))) }}><ul className="plain">{plan.map(p => <li key={p.rule_id}><label className="check"><input type="checkbox" disabled={!!p.skip} checked={pick.has(p.rule_id)} onChange={e => { const s = new Set(pick); e.target.checked ? s.add(p.rule_id) : s.delete(p.rule_id); setPick(s) }} /><strong>{p.name}</strong></label>
+      {p.skip ? <span className="muted">{p.skip}</span> : <>改过 {p.changes} 次，{p.to ? `回到版本 ${p.to}` : '撤下这条新规则'}{p.impact.map((x: string) => <p key={x} className="amber">{x}</p>)}</>}</li>)}</ul>
+      <label>原因<textarea name="reason" required minLength={2} rows={2} /></label><footer><button type="button" onClick={onClose}>取消</button><button className="danger" disabled={!pick.size}>撤回 {pick.size} 条</button></footer></form>)}<Failed error={error} /></Dialog>
+}
+
+const KINDS: Record<string, string> = { preset: '出厂预置', approve: '审批生效', observe: '退回观察', rollback: '回退' }
 
 function Detail({ r, user, reload }: { r: any; user: User; reload: () => void }) {
   const vs = useData<any[]>(`/api/rules/${r.id}/versions`)
-  const [edit, setEdit] = useState(false)
+  const line = useData<any[]>(`/api/rules/${r.id}/timeline`)
+  const [edit, setEdit] = useState(false), [to, setTo] = useState(0)
   const ask = useAsk()
-  const sec = can(user, 'secadmin'), back = () => { reload(); vs.reload() }
+  const sec = can(user, 'secadmin'), back = () => { reload(); vs.reload(); line.reload() }
   return <aside aria-label="规则详情"><header><h2>{r.name}</h2><a className="close" href="#/rules" aria-label="关闭详情">×</a></header><p className="mono muted">{r.id}</p>{r.description && <p>{r.description}</p>}
     <Body r={r} />
-    {r.pending_change && <p className="amber">有一个新版本在等审批。</p>}
+    {r.in_progress && <p><a href={`#/rules/bench/${r.id}@${r.in_progress.version}`}>版本 {r.in_progress.version} 正在测试台</a></p>}
     <div className="acts">{sec && <button onClick={() => setEdit(true)}>修改</button>}
       {can(user, 'secadmin', 'sysadmin') && r.active && (r.mode !== 'observe' || r.overrides.length > 0) && <button className="danger" onClick={() => ask({ title: '退回观察模式', action: '退回观察', danger: true, done: '已退回观察，几秒内在网关生效', impact: <p>「{r.name}」立即停止拦截，只记录。不需要审批，操作会留痕。已经拦截或放行的请求不受影响。</p>, run: async reason => { await api(`/api/rules/${r.id}/observe`, 'POST', { reason }); back() } })}>退回观察</button>}</div>
-    <h3>版本</h3><Failed error={vs.error} /><ol className="versions">{vs.data?.map(v => <li key={v.version} className={v.active ? 'on' : ''}><p><strong>版本 {v.version}</strong> {v.active ? '生效中' : v.activated_at ? '曾经生效' : '未生效'} <Mode v={v.doc.mode} /></p>
-      <p className="muted">{v.source}，{v.author_name}，<Time v={v.created_at} />{v.approved_by && `，审批：${v.approved_by}`}</p><p>{v.reason}</p>
-      {sec && !v.active && v.activated_at && <button onClick={() => ask({ title: `回退到版本 ${v.version}`, action: '回退', danger: true, done: `已回退到版本 ${v.version}`, impact: <><p>回退后按版本 {v.version} 执行：</p><Body r={v.doc} /><p>只影响之后的请求，已拦截或已放行的请求撤不回来。</p></>, run: async reason => { await api(`/api/rules/${r.id}/rollback`, 'POST', { version: v.version, reason }); back() } })}>回退到这里</button>}</li>)}</ol>
+    <h3>版本</h3><Failed error={vs.error} /><ol className="versions">{vs.data?.map(v => <li key={v.version} className={v.active ? 'on' : ''}><p><strong>版本 {v.version}</strong> {v.active ? '生效中' : v.activated_at ? '曾经生效' : ({ rejected: '被驳回', superseded: '没有生效' } as any)[v.stage] ?? '还在测试台'} <Mode v={v.doc.mode} /></p>
+      <p className="muted">{v.source}，{v.author_name}，<Time v={v.created_at} />{v.approved_by && `，审批：${v.approved_by}`}</p><p>{v.reason}</p>{v.report_id && <a href={`#/rules/bench/${r.id}@${v.version}`}>测试报告</a>}
+      {sec && !v.active && v.activated_at && <p><button onClick={() => setTo(v.version)}>回退到这里</button></p>}</li>)}</ol>
+    <h3>生效记录</h3><Failed error={line.error} /><ul className="plain">{line.data?.map(x => <li key={x.n}><Time v={x.ts} /> {KINDS[x.kind]}，{x.version ? `版本 ${x.version}` : '撤下'}{x.batch && '（批量撤回）'}<p className="muted">{x.actor_name}：{x.reason}</p></li>)}</ul>
+    {to > 0 && <Rollback id={r.id} version={to} onClose={() => setTo(0)} onDone={back} />}
     {edit && <Editor rule={r} onClose={() => setEdit(false)} onSaved={back} />}</aside>
 }
 
@@ -111,24 +147,28 @@ function Changes({ user }: { user: User }) {
   return <>{pend.length === 0 && <p className="empty">没有等待审批的变更。</p>}
     {pend.map(c => <article key={c.id} className="change"><header><h3>{c.rule_name} <small>版本 {c.version}</small></h3><span className="muted">{c.author_name}，<Time v={c.created_at} /></span></header><p>{c.reason}</p>
       <div className="compare"><div><h4>{c.old ? '现在' : '现在没有这条规则'}</h4>{c.old && <Body r={c.old} />}</div><div><h4>改为</h4><Body r={c.new} /></div></div>
-      {can(user, 'approver') && c.author !== user.id ? <div className="acts"><button onClick={() => decide(c, false)}>驳回</button><button className="primary" onClick={() => decide(c, true)}>通过</button></div> : <p className="muted">等待流程审批人处理，修改人不能审批自己的变更。</p>}</article>)}
+      <dl className="facts evidence"><div><dt>沙箱测试</dt><dd>{c.report ? <>{c.report.status === 'passed' ? '通过' : '没有通过'}，{c.report.total} 条样本，应拦的拦住 {percent(c.report.hit_rate)}，误拦 {percent(c.report.false_rate)}。<a href={`#/rules/bench/${c.rule_id}@${c.version}`}>看报告</a>{c.report.waive.map((w: any) => <p key={w.id} className="amber">豁免 {w.id}：{w.reason}</p>)}</> : '没有报告'}</dd></div>
+        <div><dt>影子运行</dt><dd>{!c.shadow ? '没有运行' : c.shadow.evaluated === 0 ? <span className="amber">还没有相关请求经过，没有参考数据</span> : `看过 ${c.shadow.evaluated} 次请求，生效后会拦 ${c.shadow.stop + c.shadow.confirm} 次，其中新增拦截 ${c.shadow.new_stop}、新增放行 ${c.shadow.new_pass}`}</dd></div></dl>
+      {can(user, 'approver') && c.author !== user.id && c.version_author !== user.id ? <div className="acts"><button onClick={() => decide(c, false)}>驳回</button><button className="primary" onClick={() => decide(c, true)}>通过</button></div> : <p className="muted">等待流程审批人处理，修改人不能审批自己的变更。</p>}</article>)}
     <section><h2>处理过的</h2><Table head={['规则', '版本', '结果', '修改人', '审批人', '时间']} empty="还没有处理过的变更。">{data.filter(c => c.status !== 'pending').map(c => <tr key={c.id}><td>{c.rule_name}</td><td className="num">{c.version}</td><td>{STATE[c.status]}</td><td>{c.author_name}</td><td>{c.decided_name ?? ''}</td><td><Time v={c.decided_at} /></td></tr>)}</Table></section></>
 }
 
 export function Rules({ user, arg }: { user: User; arg: string }) {
   const { data, error, reload } = useData<any[]>('/api/rules', 5000)
-  const [creating, setCreating] = useState(false)
+  const [creating, setCreating] = useState(false), [revoking, setRevoking] = useState(false)
   const ask = useAsk()
   if (!data) return <Failed error={error} retry={reload} />
-  const tab = arg === 'changes' ? 'changes' : 'rules', sel = data.find(r => r.id === arg), on = data.filter(r => r.active && (r.mode !== 'observe' || r.overrides.length))
+  const tab = arg === 'changes' ? 'changes' : arg.startsWith('bench') ? 'bench' : 'rules', sel = data.find(r => r.id === arg), on = data.filter(r => r.active && (r.mode !== 'observe' || r.overrides.length))
   return <><header className="page"><h1>策略</h1>
     {can(user, 'secadmin', 'sysadmin') && on.length > 0 && <button className="danger" onClick={() => ask({ title: '全部退回观察模式', action: '全部退回观察', danger: true, done: '全部规则已退回观察', impact: <p>{on.length} 条规则立即停止拦截和告警，只记录。已封禁的服务、工具和已冻结的 Agent 不受影响。用于业务受影响时快速止损。</p>, run: async reason => { await api('/api/rules/observe-all', 'POST', { reason }); reload() } })}>全部退回观察</button>}
+    {can(user, 'secadmin') && <button onClick={() => setRevoking(true)}>按时间撤回</button>}
     {can(user, 'secadmin') && <button className="primary" onClick={() => setCreating(true)}>新建规则</button>}</header>
-    <Tabs value={tab} onChange={t => { location.hash = t === 'changes' ? '#/rules/changes' : '#/rules' }} items={[['rules', '规则'], ['changes', '审批', data.filter(r => r.pending_change).length]]} />
+    <Tabs value={tab} onChange={t => { location.hash = t === 'rules' ? '#/rules' : `#/rules/${t}` }} items={[['rules', '规则'], ['bench', '测试台', data.filter(r => r.in_progress && r.in_progress.stage !== 'submitted').length], ['changes', '审批', data.filter(r => r.pending_change).length]]} />
     <Failed error={error} retry={reload} />
-    {tab === 'changes' ? <Changes user={user} /> : <div className={sel ? 'split' : ''}><div>{CHECKPOINTS.map(([c, l]) => { const rs = data.filter(r => r.checkpoint === c); return rs.length > 0 && <section key={c}><h2>{c} {l}</h2>
-      <Table head={['规则', '类型', '模式', '7 天命中', '其中已拦截', '误拦', '版本']} empty="">{rs.map(r => <Row key={r.id} active={r.id === arg} onOpen={() => { location.hash = `#/rules/${r.id}` }}><td><strong>{r.name}</strong>{!r.active && <p className="amber">还没生效</p>}{r.pending_change && r.active && <p className="amber">新版本待审批</p>}{!r.enabled && <p className="muted">已停用</p>}</td>
+    {tab === 'changes' ? <Changes user={user} /> : tab === 'bench' ? <Bench user={user} arg={arg.slice(6)} /> : <div className={sel ? 'split' : ''}><div>{CHECKPOINTS.map(([c, l]) => { const rs = data.filter(r => r.checkpoint === c); return rs.length > 0 && <section key={c}><h2>{c} {l}</h2>
+      <Table head={['规则', '类型', '模式', '7 天命中', '其中已拦截', '误拦', '版本']} empty="">{rs.map(r => <Row key={r.id} active={r.id === arg} onOpen={() => { location.hash = `#/rules/${r.id}` }}><td><strong>{r.name}</strong>{!r.active && <p className="amber">没有生效</p>}{r.in_progress && <p className="amber">版本 {r.in_progress.version} 在测试台</p>}{!r.enabled && <p className="muted">已停用</p>}</td>
         <td>{KIND[r.kind]}</td><td><Mode v={r.mode} />{r.overrides.map((o: any, i: number) => <p key={i} className="muted">{[...o.apps, ...o.tools].join('、')} <Mode v={o.mode} /></p>)}</td><td className="num">{r.hits}</td><td className="num">{r.enforced}</td><td className="num">{r.false_positives}</td><td className="num">{r.version}</td></Row>)}</Table></section> })}</div>
       {sel && <Detail key={sel.id} r={sel} user={user} reload={reload} />}</div>}
+    {revoking && <Revoke onClose={() => setRevoking(false)} onDone={reload} />}
     {creating && <Editor rule={{ kind: 'tool_grant', checkpoint: 'C2', mode: 'observe', severity: 'medium', enabled: true, action: 'log', overrides: [] }} onClose={() => setCreating(false)} onSaved={reload} />}</>
 }

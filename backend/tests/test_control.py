@@ -22,7 +22,15 @@ RULE = {"id": "c1.test", "name": "测试规则", "checkpoint": "C1", "kind": "co
 def test_change_needs_second_person(demo):
     st, _ = demo
     assert call(st, "zhao.op", "POST", "/api/rules", json={"rule": RULE, "reason": "试试"}).status_code == 403
-    ch = call(st, "sun.sec", "POST", "/api/rules", json={"rule": RULE, "reason": "新增测试"}).json()["change_id"]
+    v = f"/api/rules/c1.test/versions/{call(st, 'sun.sec', 'POST', '/api/rules', json={'rule': RULE, 'reason': '新增测试'}).json()['version']}"
+    # 三段不能跳：没测试不能影子运行，没影子运行不能提交
+    assert call(st, "sun.sec", "POST", v + "/shadow").status_code == 409
+    assert call(st, "sun.sec", "POST", v + "/submit", json={"reason": "跳过测试"}).status_code == 409
+    assert call(st, "qian.sys", "POST", v + "/sandbox", json={}).status_code == 403
+    assert call(st, "sun.sec", "POST", v + "/sandbox", json={}).json()["status"] == "passed"
+    assert call(st, "sun.sec", "POST", v + "/submit", json={"reason": "跳过影子运行"}).status_code == 409
+    assert call(st, "sun.sec", "POST", v + "/shadow").status_code == 200
+    ch = call(st, "sun.sec", "POST", v + "/submit", json={"reason": "提交"}).json()["change_id"]
     rows = {r["id"]: r for r in call(st, "sun.sec", "GET", "/api/rules").json()}
     assert not rows["c1.test"]["active"]
     assert call(st, "sun.sec", "POST", f"/api/changes/{ch}/decision", json={"approve": True}).status_code == 403
@@ -36,8 +44,13 @@ def test_author_with_both_roles_cannot_self_approve(tmp_path):
     store = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
     me = {"id": "x", "name": "x", "roles": ["secadmin", "approver"]}
     from aigs.policy.models import Rule
+    other = {"id": "y", "name": "y", "roles": ["secadmin"]}
     with store.write() as c:
-        ch = service.propose(store, c, Rule(**RULE), me, "测试")["change_id"]
+        v = service.propose(store, c, Rule(**RULE), me, "测试")["version"]
+        service.save_report(store, c, RULE["id"], v, {"status": "passed", "started_at": "", "destroyed_at": "", "rows": []}, me, "gate", [])
+        service.start_shadow(store, c, RULE["id"], v, me)
+        # 别人代为提交，也不能由修改人自己审批
+        ch = service.submit(store, c, RULE["id"], v, other, "测试")
     with pytest.raises(service.Problem) as e, store.write() as c:
         service.decide(store, c, ch, True, me, "")
     assert e.value.status == 403

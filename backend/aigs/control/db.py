@@ -43,6 +43,33 @@ rule_versions = Table(
     Column("doc", JSON, nullable=False), Column("source", String(32)), Column("previous", Integer), Column("author", String(128)),
     Column("author_name", String(128)), Column("reason", Text), Column("created_at", String(32)),
     Column("approved_by", String(128)), Column("activated_at", String(32)),
+    # 走到哪一段：draft 草稿、tested 沙箱通过、shadow 影子运行、submitted 待审批、live 生效过、rejected 驳回、superseded 被新版本替代
+    Column("stage", String(16)), Column("report_id", String(32)), Column("shadow_from", String(32)),
+)
+# 每条规则的打标时间线：生效、退回观察、回退、批量撤回各记一次（FR-50）
+activations = Table(
+    "activations", md, Column("n", Integer, primary_key=True, autoincrement=True), Column("rule_id", String(64), index=True), Column("version", Integer),
+    Column("previous", Integer), Column("ts", String(32), index=True), Column("kind", String(16)), Column("actor", String(128)), Column("actor_name", String(128)),
+    Column("reason", Text), Column("batch", String(32)),
+)
+samples = Table(
+    "samples", md, Column("id", String(32), primary_key=True), Column("rule_id", String(64), index=True), Column("name", String(200)), Column("expect", String(16)),
+    Column("input", JSON, nullable=False), Column("author_name", String(128)), Column("created_at", String(32)),
+)
+reports = Table(
+    "reports", md, Column("id", String(32), primary_key=True), Column("rule_id", String(64), index=True), Column("version", Integer), Column("status", String(16)),
+    Column("started_at", String(32)), Column("destroyed_at", String(32)), Column("actor_name", String(128)), Column("rerun_of", String(32)), Column("consistent", Boolean),
+    Column("purpose", String(16)), Column("doc", JSON, nullable=False),
+)
+# 影子运行的结果单独存放，不进审计链
+shadow_counts = Table(
+    "shadow_counts", md, Column("id", String(64), primary_key=True), Column("rule_id", String(64), index=True), Column("version", Integer), Column("day", String(10)),
+    Column("app_id", String(64)), *(Column(k, Integer) for k in ("evaluated", "hits", "stop", "confirm", "new_stop", "new_pass", "skipped")),
+)
+shadow_records = Table(
+    "shadow_records", md, Column("id", String(64), primary_key=True), Column("rule_id", String(64), index=True), Column("version", Integer), Column("ts", String(32)),
+    Column("trace_id", String(64)), Column("app_id", String(64)), Column("agent_id", String(128)), Column("tool", String(200)), Column("would", String(8)),
+    Column("live", String(8)), Column("change", String(12)), Column("detail", Text),
 )
 changes = Table(
     "changes", md, Column("id", String(32), primary_key=True), Column("rule_id", String(64)), Column("version", Integer),
@@ -70,6 +97,8 @@ alerts = Table(
     Column("server", String(64)), Column("tool", String(128)), Column("mode", String(8)), Column("effect", String(16)), Column("count", Integer),
     Column("first_ts", String(32)), Column("last_ts", String(32), index=True), Column("trace_id", String(64)), Column("event_id", String(64)),
     Column("handled_by", String(128)), Column("note", Text),
+    Column("risk", String(8)), Column("suggestion", String(16)), Column("risk_reason", Text), Column("factors", JSON), Column("covered_by", String(128)),
+    Column("signature", String(100), index=True), Column("handling", String(16)), Column("handled_at", String(32)), Column("draft_rule", String(80)),
 )
 confirmations = Table(
     "confirmations", md, Column("id", String(32), primary_key=True), Column("status", String(16), index=True), Column("created_at", String(32)),

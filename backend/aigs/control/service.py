@@ -1,4 +1,6 @@
-"""控制面业务逻辑：规则版本、审批、告警、资产登记、操作确认。"""
+"""控制面业务逻辑：规则版本、测试与审批、告警、资产登记、操作确认。"""
+import json
+import re
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -9,10 +11,11 @@ from sqlalchemy.engine import Connection
 from ..common import now_iso, sha256
 from ..policy.fingerprint import fingerprint
 from ..policy.models import Agent, App, Bundle, Rule, Server, Tool
-from . import db
+from . import db, risk
 from .presets import BUILTIN, CONTENT
 
 CONFIRM_MINUTES = 5
+MAX_SHADOW = 10
 # 观察期也要告警的内置规则（FR-03、FR-17）
 ALWAYS_ALERT = {"c0.unregistered-server", "c0.unreviewed-server", "c0.tool-changed", "c2.shadow-agent"}
 
@@ -37,25 +40,38 @@ def bootstrap(store: db.Store):
     with store.write() as c:
         for r in BUILTIN + CONTENT:
             if not c.execute(select(db.rules.c.id).where(db.rules.c.id == r.id)).first():
-                add_version(store, c, r, SYSTEM, "厂商预置", "初始预置", activate=True, approved_by="出厂配置")
+                add_version(store, c, r, SYSTEM, "厂商预置", "初始预置", activate_as="preset", approved_by="出厂配置")
 
 
 # ---------- 规则 ----------
 
-def add_version(store, c: Connection, rule: Rule, actor: dict, source: str, reason: str, activate=False, approved_by="") -> int:
+def activate(store, c: Connection, rule_id: str, version: int | None, actor: dict, kind: str, reason: str, batch: str = ""):
+    """切换生效指针并打标。版本内容从不修改。version 为空表示撤下这条规则。"""
+    cur = c.execute(select(db.rules.c.active_version).where(db.rules.c.id == rule_id)).scalar()
+    c.execute(update(db.rules).where(db.rules.c.id == rule_id).values(active_version=version))
+    ts = now_iso()
+    if version is not None:
+        v = db.rule_versions
+        c.execute(update(v).where(v.c.rule_id == rule_id, v.c.version == version, v.c.activated_at.is_(None)).values(activated_at=ts))
+        c.execute(update(v).where(v.c.rule_id == rule_id, v.c.version == version).values(stage="live"))
+    c.execute(insert(db.activations).values(
+        rule_id=rule_id, version=version, previous=cur, ts=ts, kind=kind, actor=actor["id"], actor_name=actor["name"], reason=reason, batch=batch or None))
+    store.bump(c)
+
+
+def add_version(store, c: Connection, rule: Rule, actor: dict, source: str, reason: str, activate_as: str = "", approved_by="") -> int:
     row = c.execute(select(db.rules).where(db.rules.c.id == rule.id)).first()
     version = (row.latest_version if row else 0) + 1
     ts = now_iso()
-    doc = rule.model_dump(exclude={"version"})
-    c.execute(insert(db.rule_versions).values(
-        rule_id=rule.id, version=version, doc=doc, source=source, previous=row.active_version if row else None, author=actor["id"],
-        author_name=actor["name"], reason=reason, created_at=ts, approved_by=approved_by or None, activated_at=ts if activate else None))
     if row:
-        c.execute(update(db.rules).where(db.rules.c.id == rule.id).values(latest_version=version, **({"active_version": version} if activate else {})))
+        c.execute(update(db.rules).where(db.rules.c.id == rule.id).values(latest_version=version))
     else:
-        c.execute(insert(db.rules).values(id=rule.id, active_version=version if activate else None, latest_version=version, created_at=ts))
-    if activate:
-        store.bump(c)
+        c.execute(insert(db.rules).values(id=rule.id, active_version=None, latest_version=version, created_at=ts))
+    c.execute(insert(db.rule_versions).values(
+        rule_id=rule.id, version=version, doc=rule.model_dump(exclude={"version"}), source=source, previous=row.active_version if row else None, author=actor["id"],
+        author_name=actor["name"], reason=reason, created_at=ts, approved_by=approved_by or None, stage="draft"))
+    if activate_as:
+        activate(store, c, rule.id, version, actor, activate_as, reason)
     return version
 
 
@@ -65,6 +81,13 @@ def get_version(c: Connection, rule_id: str, version: int | None):
     return c.execute(select(db.rule_versions).where(db.rule_versions.c.rule_id == rule_id, db.rule_versions.c.version == version)).first()
 
 
+def need_version(c: Connection, rule_id: str, version: int | None):
+    v = get_version(c, rule_id, version)
+    if not v:
+        raise Problem(404, "没有这个版本")
+    return v
+
+
 def active_rules(c: Connection) -> list[Rule]:
     v = db.rule_versions
     q = select(v.c.doc, v.c.version).join(db.rules, (db.rules.c.id == v.c.rule_id) & (db.rules.c.active_version == v.c.version)).order_by(v.c.rule_id)
@@ -72,7 +95,7 @@ def active_rules(c: Connection) -> list[Rule]:
 
 
 def conflicts(c: Connection, rule: Rule) -> list[str]:
-    """保存前的重叠检查，只提示不阻止（FR-31）。"""
+    """保存和回退前的重叠检查，只提示不阻止（FR-31、FR-50）。"""
     out = []
     for r in active_rules(c):
         if r.id == rule.id or r.checkpoint != rule.checkpoint or r.kind != rule.kind or not r.enabled:
@@ -83,29 +106,81 @@ def conflicts(c: Connection, rule: Rule) -> list[str]:
         if not all(overlap(getattr(r.scope, f), getattr(rule.scope, f)) for f in ("apps", "agents", "servers", "tools", "destinations")):
             continue
         if rule.kind == "tool_grant":
-            out.append(f"与「{r.name}」授权了同一工具：任一规则放行即放行")
-        elif rule.kind == "content" and overlap(r.categories, rule.categories) and set(r.categories) & set(rule.categories) and r.action != rule.action:
+            out.append(f"与「{r.name}」授权了同一工具：两条都在阻断时，任一规则放行即放行")
+        elif rule.kind == "content" and set(r.categories) & set(rule.categories) and r.action != rule.action:
             out.append(f"与「{r.name}」类别重叠但处置不同：同时命中时取更严的一条")
     return out
 
 
-def propose(store, c: Connection, rule: Rule, actor: dict, reason: str) -> dict:
+def _close_open_versions(store, c: Connection, rule_id: str):
+    """同一条规则同时只有一个版本在走流程。"""
+    v = db.rule_versions
+    if c.execute(update(v).where(v.c.rule_id == rule_id, v.c.stage.in_(["draft", "tested", "shadow", "submitted"])).values(stage="superseded")).rowcount:
+        store.bump(c)
+    c.execute(update(db.changes).where(db.changes.c.rule_id == rule_id, db.changes.c.status == "pending").values(status="superseded", decided_at=now_iso()))
+
+
+def propose(store, c: Connection, rule: Rule, actor: dict, reason: str, source: str = "人工编写") -> dict:
+    """保存为草稿。草稿要依次通过沙箱测试、影子运行和审批才会生效（FR-48）。"""
     existing = c.execute(select(db.rules).where(db.rules.c.id == rule.id)).first()
     if rule.kind == "builtin":
-        current = get_version(c, rule.id, existing.active_version) if existing else None
+        current = get_version(c, rule.id, existing.active_version or existing.latest_version) if existing else None
         if not current:
             raise Problem(400, "内置规则不能新建")
         # 内置规则只允许改模式、覆盖范围、启用状态和等级
         rule = Rule(**{**current.doc, **rule.model_dump(include={"mode", "overrides", "enabled", "severity"})})
     elif existing and get_version(c, rule.id, existing.latest_version).doc["kind"] != rule.kind:
         raise Problem(400, "不能改变规则类型，请新建一条")
-    c.execute(update(db.changes).where(db.changes.c.rule_id == rule.id, db.changes.c.status == "pending").values(status="superseded", decided_at=now_iso()))
-    version = add_version(store, c, rule, actor, "人工编写", reason)
+    _close_open_versions(store, c, rule.id)
+    version = add_version(store, c, rule, actor, source, reason)
+    admin_event(store, c, actor, "rule.draft", rule.id, f"保存草稿，版本 {version}（{source}）：{reason}")
+    return {"rule_id": rule.id, "version": version, "stage": "draft", "conflicts": conflicts(c, rule)}
+
+
+def _stage(c: Connection, rule_id: str, version: int, allowed: dict[str, str]):
+    v = need_version(c, rule_id, version)
+    if v.stage not in allowed:
+        now = {"draft": "还没有通过沙箱测试", "tested": "还没有开始影子运行", "shadow": "正在影子运行", "submitted": "已经提交审批", "live": "已经生效过", "rejected": "已被驳回，请改出新版本",
+               "superseded": "已被更新的版本替代"}[v.stage]
+        raise Problem(409, f"这个版本{now}，现在不能做这一步")
+    return v
+
+
+def set_stage(c: Connection, rule_id: str, version: int, **values):
+    v = db.rule_versions
+    c.execute(update(v).where(v.c.rule_id == rule_id, v.c.version == version).values(**values))
+
+
+def start_shadow(store, c: Connection, rule_id: str, version: int, actor: dict):
+    _stage(c, rule_id, version, {"tested": ""})
+    if (c.execute(select(func.count()).select_from(db.rule_versions).where(db.rule_versions.c.stage.in_(["shadow", "submitted"]))).scalar() or 0) >= MAX_SHADOW:
+        raise Problem(409, f"最多同时影子运行 {MAX_SHADOW} 条规则，请先结束其中一条")
+    set_stage(c, rule_id, version, stage="shadow", shadow_from=now_iso())
+    store.bump(c)
+    admin_event(store, c, actor, "rule.shadow", rule_id, f"版本 {version} 开始影子运行")
+
+
+def withdraw(store, c: Connection, rule_id: str, version: int, actor: dict, reason: str):
+    _stage(c, rule_id, version, {"draft": "", "tested": "", "shadow": "", "submitted": ""})
+    _close_open_versions(store, c, rule_id)
+    admin_event(store, c, actor, "rule.withdraw", rule_id, f"放弃版本 {version}：{reason}")
+
+
+def submit(store, c: Connection, rule_id: str, version: int, actor: dict, reason: str) -> str:
+    v = _stage(c, rule_id, version, {"shadow": ""})
+    _passed(c, v)
     cid = uuid.uuid4().hex[:12]
     c.execute(insert(db.changes).values(
-        id=cid, rule_id=rule.id, version=version, status="pending", author=actor["id"], author_name=actor["name"], reason=reason, created_at=now_iso()))
-    admin_event(store, c, actor, "rule.propose", rule.id, f"提交版本 {version}：{reason}", change_id=cid)
-    return {"change_id": cid, "version": version, "conflicts": conflicts(c, rule)}
+        id=cid, rule_id=rule_id, version=version, status="pending", author=actor["id"], author_name=actor["name"], reason=reason, created_at=now_iso()))
+    set_stage(c, rule_id, version, stage="submitted")
+    admin_event(store, c, actor, "rule.submit", rule_id, f"提交审批，版本 {version}：{reason}", change_id=cid)
+    return cid
+
+
+def _passed(c: Connection, v):
+    status = c.execute(select(db.reports.c.status).where(db.reports.c.id == v.report_id, db.reports.c.version == v.version)).scalar()
+    if status != "passed":
+        raise Problem(409, "这个版本没有通过沙箱测试，不能生效")
 
 
 def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, comment: str):
@@ -114,45 +189,151 @@ def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, com
         raise Problem(404, "没有这张审批单")
     if ch.status != "pending":
         raise Problem(409, "这张审批单已经处理过")
-    if ch.author == actor["id"]:
-        raise Problem(403, "修改人不能审批自己的变更")
+    v = need_version(c, ch.rule_id, ch.version)
+    if actor["id"] in (ch.author, v.author):
+        raise Problem(403, "修改人和提交人不能审批自己的变更")
     status = "approved" if approve else "rejected"
+    if approve:
+        _passed(c, v)
     c.execute(update(db.changes).where(db.changes.c.id == change_id).values(
         status=status, decided_by=actor["id"], decided_name=actor["name"], decided_at=now_iso(), comment=comment))
     if approve:
-        v = db.rule_versions
-        c.execute(update(v).where(v.c.rule_id == ch.rule_id, v.c.version == ch.version).values(approved_by=actor["name"], activated_at=now_iso()))
-        c.execute(update(db.rules).where(db.rules.c.id == ch.rule_id).values(active_version=ch.version))
+        set_stage(c, ch.rule_id, ch.version, approved_by=actor["name"])
+        activate(store, c, ch.rule_id, ch.version, actor, "approve", comment or ch.reason)
+    else:
+        set_stage(c, ch.rule_id, ch.version, stage="rejected")
         store.bump(c)
     admin_event(store, c, actor, f"change.{status}", ch.rule_id, f"版本 {ch.version} {'通过' if approve else '驳回'}：{comment}", change_id=change_id)
 
 
 def to_observe(store, c: Connection, rule_id: str, actor: dict, reason: str) -> bool:
-    """一键退回观察：立即生效，不走审批，事后留痕。"""
+    """一键退回观察：立即生效，不走测试和审批，事后留痕。"""
     row = c.execute(select(db.rules).where(db.rules.c.id == rule_id)).first()
     cur = get_version(c, rule_id, row.active_version) if row else None
     if not cur:
         raise Problem(404, "没有这条规则，或它还没有生效")
     if cur.doc["mode"] == "observe" and not cur.doc["overrides"]:
         return False
-    v = add_version(store, c, Rule(**{**cur.doc, "mode": "observe", "overrides": []}), actor, "一键退回观察", reason, activate=True, approved_by="免审批")
+    v = add_version(store, c, Rule(**{**cur.doc, "mode": "observe", "overrides": []}), actor, "一键退回观察", reason, activate_as="observe", approved_by="免审批")
     admin_event(store, c, actor, "rule.observe", rule_id, f"退回观察模式（版本 {v}）：{reason}")
     return True
 
 
-def rollback(store, c: Connection, rule_id: str, version: int, actor: dict, reason: str):
-    """只切换生效指针，历史版本不改。只能回到曾经生效过的版本（FR-50）。"""
+def rollback(store, c: Connection, rule_id: str, version: int | None, actor: dict, reason: str, batch: str = ""):
+    """只切换生效指针。只能回到曾经生效过的版本；version 为空表示撤下一条新加的规则（FR-50）。"""
     row = c.execute(select(db.rules).where(db.rules.c.id == rule_id)).first()
-    target = get_version(c, rule_id, version) if row else None
-    if not target:
-        raise Problem(404, "没有这个版本")
-    if not target.activated_at:
-        raise Problem(409, "这个版本从未生效过，不能回退到它")
+    if not row:
+        raise Problem(404, "没有这条规则")
     if row.active_version == version:
-        raise Problem(409, "这个版本正在生效")
-    c.execute(update(db.rules).where(db.rules.c.id == rule_id).values(active_version=version))
-    store.bump(c)
-    admin_event(store, c, actor, "rule.rollback", rule_id, f"从版本 {row.active_version} 回退到 {version}：{reason}")
+        raise Problem(409, "这个版本正在生效" if version else "这条规则没有在生效")
+    if version is None:
+        if get_version(c, rule_id, row.latest_version).doc["kind"] == "builtin":
+            raise Problem(409, "内置规则不能撤下，只能改模式或停用")
+    elif not need_version(c, rule_id, version).activated_at:
+        raise Problem(409, "这个版本从未生效过，不能回退到它")
+    activate(store, c, rule_id, version, actor, "rollback", reason, batch)
+    admin_event(store, c, actor, "rule.rollback", rule_id, f"从版本 {row.active_version or '无'} 回退到 {version or '撤下'}：{reason}", batch=batch)
+
+
+def rollback_impact(c: Connection, rule_id: str, version: int | None) -> dict:
+    """回退前检查：会撤销哪些拦截、牵连哪些规则和工具。"""
+    row = c.execute(select(db.rules).where(db.rules.c.id == rule_id)).first()
+    if not row:
+        raise Problem(404, "没有这条规则")
+    cur, target = get_version(c, rule_id, row.active_version), get_version(c, rule_id, version)
+    since = (datetime.now(UTC) - timedelta(days=7)).isoformat()
+    stopped = c.execute(select(func.count()).select_from(db.rule_hits).where(db.rule_hits.c.rule_id == rule_id, db.rule_hits.c.enforced, db.rule_hits.c.ts >= since)).scalar() or 0
+    strength = lambda v: 0 if v is None or not v.doc["enabled"] else max(["observe", "alert", "block"].index(m) for m in [v.doc["mode"], *[o["mode"] for o in v.doc["overrides"]]])  # noqa: E731
+    lines = []
+    withdrawn_grant = target is None and cur is not None and cur.doc["kind"] == "tool_grant"
+    if strength(target) < 2 <= strength(cur) and not withdrawn_grant:
+        lines.append(f"回退后这条规则不再拦截，近 7 天它拦截过 {stopped} 次")
+    elif strength(target) == 2 > strength(cur):
+        lines.append("回退后这条规则会重新开始拦截")
+    if withdrawn_grant:
+        lines.append("撤下授权后，相关工具调用会落到“默认拒绝”")
+    if target:
+        rule = Rule(**target.doc)
+        lines += conflicts(c, rule)
+        servers = {s["id"]: s for s in db.all_docs(c, db.servers)}
+        for ref in rule.scope.tools:
+            sid, _, name = ref.partition("/")
+            tool = next((t for t in servers.get(sid, {}).get("tools", []) if t["name"] == name), None)
+            if not tool:
+                lines.append(f"规则引用的工具 {ref} 现在没有登记")
+            elif tool["status"] != "approved" or servers[sid]["status"] != "approved":
+                lines.append(f"规则引用的工具 {ref} 现在不是“已通过”状态，调用仍会被准入检查拦下")
+    return {"from": row.active_version, "to": version, "impact": lines}
+
+
+def revoke_plan(c: Connection, start: str, end: str) -> list[dict]:
+    """某段时间内改过的规则，以及各自在这段时间之前生效的版本。"""
+    a = db.activations
+    out = []
+    # 出厂预置不算改动：撤回最多退到出厂版本，不会把预置规则撤掉
+    within = (a.c.ts >= start, a.c.ts < end, a.c.kind != "preset")
+    for rid in c.execute(select(a.c.rule_id).where(*within).distinct().order_by(a.c.rule_id)).scalars().all():
+        n = c.execute(select(func.count()).select_from(a).where(a.c.rule_id == rid, *within)).scalar()
+        before = c.execute(select(a.c.version).where(a.c.rule_id == rid, (a.c.ts < start) | (a.c.kind == "preset")).order_by(a.c.n.desc()).limit(1)).scalar()
+        row = c.execute(select(db.rules).where(db.rules.c.id == rid)).first()
+        latest = get_version(c, rid, row.latest_version)
+        item = {"rule_id": rid, "name": latest.doc["name"], "changes": n, **rollback_impact(c, rid, before)}
+        if row.active_version == before:
+            item["skip"] = "现在生效的就是这段时间之前的版本"
+        out.append(item)
+    return out
+
+
+# ---------- 沙箱测试 ----------
+
+def sandbox_job(c: Connection, rule_id: str, version: int, waive: list[dict]) -> dict:
+    """送进沙箱的材料：规则、资产结构和样本。凭据引用、服务地址和应用 key 一律去掉。"""
+    v = need_version(c, rule_id, version)
+    strip = lambda d, *keys: {k: x for k, x in d.items() if k not in keys}  # noqa: E731
+    return {
+        "rule": {**v.doc, "version": version}, "waive": waive,
+        "apps": [strip(a, "credential_ref", "key_hash", "upstream_base_url") for a in db.all_docs(c, db.apps)],
+        "servers": [{**strip(_public(s), "credential_ref"), "upstream_url": "http://sandbox.invalid"} for s in db.all_docs(c, db.servers)],
+        "samples": [{"id": x.id, "name": x.name, "group": "custom", "expect": x.expect, "input": x.input} for x in c.execute(select(db.samples).where(db.samples.c.rule_id == rule_id))],
+    }
+
+
+def _verdicts(doc: dict) -> dict:
+    return {r["id"]: r["got"] for r in doc["rows"]}
+
+
+def save_report(store, c: Connection, rule_id: str, version: int, result: dict, actor: dict, purpose: str, waive: list[dict], rerun_of: str = "") -> str:
+    rid = uuid.uuid4().hex[:12]
+    consistent = None
+    if rerun_of:
+        old = c.execute(select(db.reports).where(db.reports.c.id == rerun_of)).first()
+        consistent = bool(old) and _verdicts(old.doc) == _verdicts(result)
+    c.execute(insert(db.reports).values(
+        id=rid, rule_id=rule_id, version=version, status=result["status"], started_at=result["started_at"], destroyed_at=result["destroyed_at"], actor_name=actor["name"],
+        rerun_of=rerun_of or None, consistent=consistent, purpose=purpose, doc={**result, "waive": waive}))
+    admin_event(store, c, actor, "sandbox.run", rule_id, f"版本 {version} 沙箱测试{'通过' if result['status'] == 'passed' else '未通过'}，沙箱启动 {result['started_at']}，销毁 {result['destroyed_at']}"
+                + (f"，豁免 {len(waive)} 条" if waive else ""), report_id=rid)
+    if purpose == "gate":
+        v = need_version(c, rule_id, version)
+        if v.stage in ("draft", "tested"):
+            set_stage(c, rule_id, version, report_id=rid, stage="tested" if result["status"] == "passed" else "draft")
+        elif v.stage in ("shadow", "submitted") and result["status"] != "passed":
+            # 影子运行期间重跑没通过，退回草稿
+            _close_open_versions(store, c, rule_id)
+            set_stage(c, rule_id, version, report_id=rid, stage="draft")
+        elif v.stage in ("shadow", "submitted"):
+            set_stage(c, rule_id, version, report_id=rid)
+    return rid
+
+
+def shadow_stats(c: Connection, rule_id: str, version: int) -> dict:
+    t, r = db.shadow_counts, db.shadow_records
+    keys = ("evaluated", "hits", "stop", "confirm", "new_stop", "new_pass", "skipped")
+    rows = [dict(x._mapping) for x in c.execute(select(t.c.day, t.c.app_id, *(func.sum(t.c[k]).label(k) for k in keys)).where(
+        t.c.rule_id == rule_id, t.c.version == version).group_by(t.c.day, t.c.app_id).order_by(t.c.day, t.c.app_id))]
+    return {
+        "since": need_version(c, rule_id, version).shadow_from, "total": {k: sum(x[k] for x in rows) for k in keys}, "rows": rows,
+        "records": [dict(x._mapping) for x in c.execute(select(r).where(r.c.rule_id == rule_id, r.c.version == version).order_by(r.c.ts.desc()).limit(50))]}
 
 
 # ---------- 下发 ----------
@@ -160,7 +341,8 @@ def rollback(store, c: Connection, rule_id: str, version: int, actor: dict, reas
 def bundle(store, c: Connection) -> Bundle:
     return Bundle(
         revision=int(store.get_kv(c, "revision", "0")), generated_at=now_iso(), apps=[App(**x) for x in db.all_docs(c, db.apps)],
-        agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c))
+        agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c),
+        shadow=[Rule(**{**v.doc, "version": v.version}) for v in c.execute(select(db.rule_versions).where(db.rule_versions.c.stage.in_(["shadow", "submitted"])).order_by(db.rule_versions.c.rule_id))])
 
 
 def _public(server: dict) -> dict:
@@ -173,6 +355,11 @@ def ingest(store, batch: list[dict]) -> int:
     n = 0
     with store.write() as c:
         for e in batch:
+            if e.get("event_type") in ("shadow_counts", "shadow_record"):
+                t = db.shadow_counts if e.pop("event_type") == "shadow_counts" else db.shadow_records
+                if not c.execute(select(t.c.id).where(t.c.id == e["id"])).first():
+                    c.execute(insert(t).values(**{k: v for k, v in e.items() if k in t.c}))
+                continue
             snap = e.pop("tool_snapshot", None)
             if not store.append_event(c, e):
                 continue
@@ -210,8 +397,10 @@ def _alert(c: Connection, e: dict):
     title = ("检测不可用，按故障策略放行" if e["effect"] == "fail_open" else "检测不可用，按故障策略拒绝") if failed else e.get("rule_name") or e.get("detail") or "拦截"
     key = "|".join(str(e.get(k) or "") for k in ("rule_id", "effect", "app_id", "agent_id", "user_id", "server", "tool")) + ("" if e.get("rule_id") else "|" + title)
     a = db.alerts
-    row = c.execute(select(a.c.id).where(a.c.key == key, a.c.status == "open")).first()
-    common = {"last_ts": e["ts"], "trace_id": e.get("trace_id"), "event_id": e["id"]}
+    row = c.execute(select(a.c.id).where(a.c.key == key, a.c.status.in_(["open", "reviewing"]))).first()
+    r = risk.assess(e, db.get_doc(c, db.servers, e.get("server") or ""), db.get_doc(c, db.apps, e.get("app_id") or ""))
+    common = {"last_ts": e["ts"], "trace_id": e.get("trace_id"), "event_id": e["id"], "risk": r["risk"], "suggestion": r["suggestion"], "risk_reason": r["reason"],
+              "factors": r["factors"], "covered_by": r["covered_by"], "signature": r["signature"]}
     if row:
         c.execute(update(a).where(a.c.id == row.id).values(count=a.c.count + 1, **common))
     else:
@@ -219,6 +408,69 @@ def _alert(c: Connection, e: dict):
             id=uuid.uuid4().hex[:12], key=key, status="open", severity=e.get("severity") or "medium", rule_id=e.get("rule_id"), rule_name=e.get("rule_name"),
             checkpoint=e.get("checkpoint"), title=title, app_id=e.get("app_id"), agent_id=e.get("agent_id"), user_name=e.get("user_name"),
             server=e.get("server"), tool=e.get("tool"), mode=e.get("mode"), effect=e.get("effect"), count=1, first_ts=e["ts"], **common))
+
+
+# ---------- 告警处理 ----------
+
+HANDLING = {"allow_log": "closed", "review": "reviewing", "block": "attack"}
+
+
+def history(c: Connection, signature: str) -> dict:
+    """同类情况（四个因素和规则都相同）以前是怎么处理的。"""
+    a = db.alerts
+    rows = c.execute(select(a.c.suggestion, a.c.handling).where(a.c.signature == signature, a.c.handling.is_not(None)).order_by(a.c.handled_at.desc()).limit(20)).all()
+    changed: dict[str, int] = {}
+    for r in rows:
+        if r.handling != r.suggestion:
+            changed[r.handling] = changed.get(r.handling, 0) + 1
+    top = max(changed, key=changed.__getitem__, default="")
+    return {"handled": len(rows), "changed_to": top, "times": changed.get(top, 0), "write_to_policy": changed.get(top, 0) >= risk.REPEAT}
+
+
+def handle_alert(store, c: Connection, alert_id: str, handling: str, actor: dict, note: str, full: bool):
+    a = db.alerts
+    row = c.execute(select(a).where(a.c.id == alert_id)).first()
+    if not row:
+        raise Problem(404, "没有这条告警")
+    if row.status not in ("open", "reviewing"):
+        raise Problem(409, "这条告警已经处理过")
+    if row.risk == "high" and not full:
+        raise Problem(403, "高风险告警由安全管理员处理")
+    c.execute(update(a).where(a.c.id == alert_id).values(status=HANDLING[handling], handling=handling, handled_by=actor["name"], handled_at=now_iso(), note=note))
+    admin_event(store, c, actor, "alert.handle", alert_id, f"建议{risk.SUGGEST_TEXT[row.suggestion]}，实际{risk.SUGGEST_TEXT[handling]}。{note}".strip())
+
+
+def draft_from_alert(store, c: Connection, alert_id: str, handling: str, actor: dict) -> dict:
+    """采纳并存为规则：只生成草稿，照样走测试台和审批（FR-47）。"""
+    al = c.execute(select(db.alerts).where(db.alerts.c.id == alert_id)).first()
+    if not al:
+        raise Problem(404, "没有这条告警")
+    if handling == "review":
+        raise Problem(409, "“人工研判”不是明确的处理结论，先决定放行还是拦截，再存为规则")
+    ev = c.execute(select(db.events.c.payload).where(db.events.c.id == al.event_id)).scalar()
+    ev = json.loads(ev) if ev else {}
+    allow = handling == "allow_log"
+    reason = f"来自告警 {alert_id}：{al.title}"
+    base = get_version(c, al.rule_id, c.execute(select(db.rules.c.active_version).where(db.rules.c.id == al.rule_id)).scalar()) if al.rule_id else None
+    hint = ""
+    if base and base.doc["kind"] in ("content", "field_filter") or base and base.doc["kind"] == "builtin" and not (allow and al.rule_id == "c2.default-deny"):
+        if not al.app_id:
+            raise Problem(409, "这条告警没有对应的应用，无法只针对它调整；请直接修改规则")
+        mode = "observe" if allow else "block"
+        rest = [o for o in base.doc["overrides"] if o["apps"] != [al.app_id]]
+        rule = Rule(**{**base.doc, "overrides": [{"apps": [al.app_id], "mode": mode}, *rest]})
+        hint = f"对 {al.app_id} {'只记录不拦截' if allow else '切到阻断'}，其他应用不变"
+    elif allow and al.tool and al.agent_id and al.rule_id == "c2.default-deny":
+        slug = re.sub(r"[^a-z0-9]+", "-", f"{al.agent_id}-{al.tool}".lower()).strip("-")[:50]
+        nhi = ev.get("identity_path") == "nhi"
+        rule = Rule(id=f"c2.{slug}", name=f"{al.agent_id} 使用 {al.tool}"[:80], checkpoint="C2", kind="tool_grant", mode="block", allow_autonomous=nhi,
+                    scope={"agents": [al.agent_id], "tools": [f"{al.server}/{al.tool}"]})
+        hint = "已按 Agent 自主调用生成授权，请补上参数条件" if nhi else "请补上允许使用的员工角色和参数条件，否则测试不会通过"
+    else:
+        raise Problem(409, "这类告警不适合自动生成规则，请在策略页手工新建或修改")
+    out = propose(store, c, rule, actor, reason, "告警建议")
+    c.execute(update(db.alerts).where(db.alerts.c.id == alert_id).values(draft_rule=rule.id))
+    return {**out, "hint": hint}
 
 
 def _tool_changed(store, c: Connection, snap: dict):
