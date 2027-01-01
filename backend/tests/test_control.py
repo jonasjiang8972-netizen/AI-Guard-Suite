@@ -104,6 +104,15 @@ def test_admin_actions_visible_to_auditor_only(demo):
     assert not [x for x in call(st, "zhao.op", "GET", "/api/events").json()["items"] if x["event_type"] == "admin"]
 
 
+def test_audit_paging_stays_put_when_new_events_arrive(demo):
+    st, _ = demo
+    first = call(st, "li.audit", "GET", "/api/events?limit=5").json()["items"]
+    both = call(st, "li.audit", "GET", f"/api/events?limit=10&before={first[0]['seq'] + 1}").json()["items"]
+    call(st, "qian.sys", "PUT", "/api/agents/csvtest", json={"name": "翻页", "client_id": "csvtest"})
+    second = call(st, "li.audit", "GET", f"/api/events?limit=5&offset=5&before={first[0]['seq'] + 1}").json()["items"]
+    assert [x["seq"] for x in first + second] == [x["seq"] for x in both]
+
+
 def test_csv_formula_injection(demo):
     st, _ = demo
     call(st, "qian.sys", "PUT", "/api/agents/csvtest", json={"name": "=cmd|' /C calc'!A0", "client_id": "csvtest"})

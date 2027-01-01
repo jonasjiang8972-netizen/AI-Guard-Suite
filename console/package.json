@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@arco-design/web-react": "^2.66.20",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

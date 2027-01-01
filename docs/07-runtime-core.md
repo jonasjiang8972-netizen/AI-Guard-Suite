@@ -2,7 +2,7 @@
 
 2027年1月1日
 
-已完成两批。第一批是运行时主链路：AI 网关、MCP 网关、规则检测、三种策略模式、操作确认、审计和控制台。第二批是策略生效流程：沙箱测试、影子运行、审批、告警建议、回退检查和批量撤回。设计依据是[设计 PRD](./01-design-prd.md)和[架构 PRD](./02-architecture-prd.md)，验收按[教程](./05-tutorial.md)的演示脚本。
+已完成两批。第一批是运行时主链路：AI 网关、MCP 网关、规则检测、三种策略模式、操作确认、审计和控制台。第二批是策略生效流程：沙箱测试、影子运行、审批、告警建议、回退检查和批量撤回。控制台界面已统一为 Arco Design Pro 风格，要求见[前端 PRD §6](./03-frontend-prd.md)。设计依据是[设计 PRD](./01-design-prd.md)和[架构 PRD](./02-architecture-prd.md)，验收按[教程](./05-tutorial.md)的演示脚本。
 
 ## 1. 运行
 
@@ -62,6 +62,19 @@ pytest                            # 全部测试
 
 四个因素（目标系统、携带的数据、Agent 能做什么、发起方）各 0 到 2 分，合计 0 到 2 为低、3 到 4 为中、5 以上为高，分别建议放行并记录、人工研判、拦截。高风险只能由安全管理员处理。同类告警 3 次以上被改成同一种处理，会提示写进策略。“存为规则”只生成草稿，照样走三段。
 
+### 控制台怎么写页面
+
+组件用 Arco（`@arco-design/web-react`），布局在 `console/src/main.tsx`，各页共用的部分在 `console/src/ui.tsx`：
+
+| 要做什么 | 用什么 |
+| --- | --- |
+| 列表页的查询表单 | `Search`，传字段列表即可 |
+| 点一行打开详情 | `openRow` 加 `Panel`（右侧抽屉），键盘也能操作 |
+| 需要填原因的操作 | `useAsk`，弹出确认框 |
+| 模式、结果、风险等级 | `Mode`、`Effect`、`Severity`，自带图标和文字 |
+
+颜色只用 Arco 的变量（如 `var(--color-text-3)`），不写死色值，否则暗色主题会出错。新增一级或二级菜单改 `main.tsx` 里的 `PAGES`。
+
 ## 3. 需求完成情况
 
 | 需求 | 状态 | 说明 |
@@ -116,4 +129,4 @@ PRD 里有几处前后不一致，代码按下面的选择实现，请确认后�
 
 ## 6. 许可证
 
-直接依赖都是 MIT、Apache 2.0 或 BSD。间接依赖里有 4 个不在“直接用”的范围，按架构 §14 需要单独审核：certifi（MPL 2.0，httpx 带入）、tqdm（MPL 2.0 与 MIT，spaCy 带入）、typing_extensions（PSF 2.0）、shellingham（ISC，typer 带入）。没有 GPL 或 AGPL。
+直接依赖都是 MIT、Apache 2.0 或 BSD。控制台的依赖除 tslib（0BSD）外都是 MIT 或 BSD。间接依赖里有 4 个不在“直接用”的范围，按架构 §14 需要单独审核：certifi（MPL 2.0，httpx 带入）、tqdm（MPL 2.0 与 MIT，spaCy 带入）、typing_extensions（PSF 2.0）、shellingham（ISC，typer 带入）。没有 GPL 或 AGPL。
