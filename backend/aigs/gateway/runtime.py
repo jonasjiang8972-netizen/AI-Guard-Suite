@@ -5,6 +5,8 @@ import logging
 import os
 import time
 import uuid
+from contextlib import suppress
+from itertools import islice
 from pathlib import Path
 
 import httpx
@@ -73,16 +75,25 @@ class PolicyCache:
 
 
 class AuditEmitter:
-    """异步批量上报；控制面不可达时写本地文件排队，恢复后补传。事件自带编号，重复上报不会重复入库。"""
+    """异步批量上报。事件自带编号，重复上报不会重复入库。
+
+    事件先写本地日志（journal）再放进内存，进程被强制结束也不丢，重启后补传。
+    控制面不可达时，整批转到排队文件（spool），恢复后按块补传。整台机器断电仍可能丢最后几秒。
+    """
 
     def __init__(self, settings: Settings, http: httpx.AsyncClient, component: str, credentials: Credentials | None = None):
         self.http, self.component = http, component
         self.credentials, self.original_ref = credentials, settings.original_key_ref
         self._original_key = (float("-inf"), "")
         self.hash_key, self.location = settings.hash_key, settings.location
-        self.spool = Path(settings.data_dir) / f"audit-spool-{component}.jsonl"
+        folder = Path(settings.data_dir)
+        self.spool, self.journal = folder / f"audit-spool-{component}.jsonl", folder / f"audit-journal-{component}.jsonl"
         self.queue: list[dict] = []
-        self.tenant, self.spooled = settings.tenant, 0
+        self.tenant, self.offset = settings.tenant, 0  # offset：排队文件里已经补传到哪里
+        self.spooled = sum(1 for _ in self.spool.open("rb")) if self.spool.exists() else 0
+        self._out = None
+        if self.journal.exists():  # 上次没有正常退出
+            self._rotate()
         self.lock = asyncio.Lock()
         self.retry_at, self.wait = 0.0, 0.0
 
@@ -95,8 +106,38 @@ class AuditEmitter:
             metrics.CHECKS.labels(self.tenant, e.get("checkpoint") or "", e.get("decision") or "", e.get("effect") or "").inc()
             if isinstance(e.get("latency_ms"), int | float):
                 metrics.CHECK_SECONDS.labels(e.get("checkpoint") or "").observe(e["latency_ms"] / 1000)
+        self._log(e)
         self.queue.append(e)
         return e["id"]
+
+    def _log(self, e: dict):
+        if "_original" in e:  # 明文不落盘。从这份日志恢复时，原文就没有了
+            e = {k: v for k, v in e.items() if k != "_original"}
+            e["detail"] = "；".join(x for x in (e.get("detail"), "网关中断过，原文没有保存") if x)
+        try:
+            if self._out is None:
+                self._out = self.journal.open("a", encoding="utf-8", buffering=1)
+                os.chmod(self.journal, 0o600)
+            self._out.write(json.dumps(e) + "\n")
+        except OSError:  # 磁盘满了也不能影响业务，内存里还有一份
+            metrics.AUDIT_DISK.labels(self.tenant, self.component).inc()
+
+    def _rotate(self) -> Path | None:
+        """把当前日志换成单独一段，和这一批事件对应；上报或转入排队文件之后再删。"""
+        if self._out:
+            with suppress(OSError):
+                self._out.close()
+            self._out = None
+        part = self.journal.with_name(f"{self.journal.stem}.{uuid.uuid4().hex}.part")
+        try:
+            self.journal.rename(part)
+        except OSError:
+            return None
+        return part
+
+    def _leftovers(self, current: Path | None) -> list[Path]:
+        """上次没有处理完的段：进程被强制结束，或者上报到一半被取消。"""
+        return [x for x in self.journal.parent.glob(f"{self.journal.stem}.*.part") if x != current]
 
     def content_hash(self, text: str) -> str:
         return keyed_hash(self.hash_key, text) if text else ""
@@ -120,40 +161,70 @@ class AuditEmitter:
     async def flush(self, final: bool = False):
         async with self.lock:
             batch, self.queue = self.queue, []
+            part = self._rotate() if batch else None
+            old = self._leftovers(part)
             for e in batch:
                 await self._seal(e)
+            if old:  # 同一条可能既在内存又在日志里，以内存里的为准
+                lines = [e for x in old for line in x.read_text("utf-8").splitlines() if (e := _line(line))]
+                batch = list({e["id"]: e for e in [*lines, *batch]}.values())
             # 半个代理字符写不进数据库，会让整批都存不下
             batch = [json.loads(json.dumps(e, ensure_ascii=False).encode("utf-8", "replace")) for e in batch]
             if time.monotonic() < self.retry_at and not final:
                 # 控制面还没恢复：先追加到本地，不去反复读整个排队文件
-                self._save(batch)
-                return
-            pending = []
+                sent = self._save(batch)
+            else:
+                sent = await self._send(batch)
+            if sent:
+                for x in (part, *old):
+                    if x:
+                        x.unlink(missing_ok=True)
+
+    async def _send(self, batch: list[dict]) -> bool:
+        done = 0
+        try:
             if self.spool.exists():
-                pending = [e for x in self.spool.read_text("utf-8").splitlines() if (e := _line(x))]
-            todo = pending + batch
-            if not todo:
-                return
-            try:
-                for i in range(0, len(todo), 200):
-                    (await self.http.post("/internal/events", json=todo[i:i + 200])).raise_for_status()
-                self.spool.unlink(missing_ok=True)
-                self.wait, self.spooled = 0.0, 0
-            except httpx.HTTPError:
-                self.wait = min(self.wait * 2 or 1.0, 30.0)
-                self.retry_at = time.monotonic() + self.wait
-                self._save(batch)
+                await self._replay()
+            while done < len(batch):
+                (await self.http.post("/internal/events", json=batch[done:done + 200])).raise_for_status()
+                done += 200
+            self.wait = 0.0
+            return True
+        except httpx.HTTPError:
+            self.wait = min(self.wait * 2 or 1.0, 30.0)
+            self.retry_at = time.monotonic() + self.wait
+            return self._save(batch[done:])
 
-    def _save(self, batch: list[dict]):
+    async def _replay(self):
+        """排队文件可能有几百万条，按块读，不整个装进内存。中途断了从断的地方接着传。"""
+        with self.spool.open("rb") as f:
+            f.seek(self.offset)
+            while lines := list(islice(f, 200)):
+                events = [e for x in lines if (e := _line(x))]
+                if events:
+                    (await self.http.post("/internal/events", json=events)).raise_for_status()
+                self.offset += sum(len(x) for x in lines)
+                self.spooled = max(self.spooled - len(lines), 0)
+        self.spool.unlink(missing_ok=True)
+        self.offset, self.spooled = 0, 0
+
+    def _save(self, batch: list[dict]) -> bool:
         if not batch:
-            return
-        self.spooled += len(batch)
-        with self.spool.open("a", encoding="utf-8") as f:
-            os.chmod(self.spool, 0o600)
-            f.writelines(json.dumps(e) + "\n" for e in batch)
+            return True
+        try:
+            with self.spool.open("a", encoding="utf-8") as f:
+                os.chmod(self.spool, 0o600)
+                f.writelines(json.dumps(e) + "\n" for e in batch)
+            self.spooled += len(batch)
+            return True
+        except OSError:
+            # 写不进磁盘：放回内存等下一次，最多留 5 万条，免得把内存也占满
+            metrics.AUDIT_DISK.labels(self.tenant, self.component).inc()
+            self.queue = (batch + self.queue)[-50_000:]
+            return False
 
 
-def _line(text: str) -> dict | None:
+def _line(text: str | bytes) -> dict | None:
     """断电时最后一行可能只写了一半，跳过它，不能让后面的都补传不了。"""
     try:
         return json.loads(text)

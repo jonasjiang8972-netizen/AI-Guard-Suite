@@ -236,7 +236,9 @@ def run_job(job: dict, workdir: str) -> dict:
     rule = Rule(**job["rule"])
     box = Sandbox(rule, job, workdir)
     samples = box.controls() + [Sample(**{**s, "control": True}) for s in job["samples"]]
-    waived = {w["id"]: w["reason"] for w in job.get("waive", [])}
+    # 高危用例不能豁免：加参数限制，或者改成要发起人确认
+    danger = {s.id for s in samples if s.group == "danger"}
+    waived = {w["id"]: w["reason"] for w in job.get("waive", []) if w["id"] not in danger}
 
     async def go(todo: list[Sample]) -> list[dict]:
         rows = []

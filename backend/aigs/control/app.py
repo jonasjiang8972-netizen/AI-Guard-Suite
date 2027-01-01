@@ -748,6 +748,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                     raise Problem(404, "没有这份报告")
                 waive = old.doc["waive"]
             result = _sandbox(c, rule_id, version, waive)
+        danger = {r["id"] for r in result["rows"] if r["group"] == "danger"}
+        if not body.rerun_of and (bad := [w["id"] for w in waive if w["id"] in danger]):
+            raise Problem(422, f"高危用例不能豁免：{'、'.join(bad)}。请给参数加限制，或改成需要发起人确认")
+        waive = [w for w in waive if w["id"] not in danger]  # 重跑旧报告时，以前豁免过的高危用例也不再算数
         with store.write() as c:
             rid = service.save_report(store, c, rule_id, version, result, user, "gate", waive, body.rerun_of)
             return _report(c, rid)
@@ -925,6 +929,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 out.append({**dict(ch._mapping), "rule_name": new.doc["name"], "version_author": new.author, "source": new.source,
                             "report": {"id": rep.id, "status": rep.status, **{k: rep.doc[k] for k in ("hit_rate", "false_rate", "waive", "notes")}, "total": len(rep.doc["rows"])} if rep else None,
                             "shadow": service.shadow_stats(c, ch.rule_id, ch.version)["total"] if new.shadow_from else None, "new": new.doc, "old": old.doc if old else None,
+                            "shadow_short": service.shadow_short(c, new) if new.shadow_from else "",
                             "approval": approval_api.progress(c, ch.id), "only": sorted(service.chain(c, ch.id) or [])})
             return out
 

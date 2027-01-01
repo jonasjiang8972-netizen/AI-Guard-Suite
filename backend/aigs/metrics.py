@@ -20,6 +20,7 @@ DETECT_SECONDS = Histogram("aigs_detection_seconds", "网关等待检测的耗�
 DETECT_FAILED = Counter("aigs_detection_failures_total", "没有完成的检测", ["reason"], **_kw)
 BREAKER = Gauge("aigs_detection_breaker_open", "检测熔断是否打开", ["tenant", "component"], **_kw)
 QUEUED = Gauge("aigs_audit_queue_events", "还没上报的审计条数，含本地排队文件", ["tenant", "component"], **_kw)
+AUDIT_DISK = Counter("aigs_audit_disk_errors_total", "审计写不进本地磁盘的次数", ["tenant", "component"], **_kw)
 POLICY_AGE = Gauge("aigs_policy_age_seconds", "距离上次和控制面同步策略", ["tenant", "component"], **_kw)
 INGESTED = Counter("aigs_audit_ingested_total", "入库的审计条数", ["tenant"], **_kw)
 INGEST_SECONDS = Histogram("aigs_audit_ingest_seconds", "一批审计入库的耗时", buckets=FAST, **_kw)

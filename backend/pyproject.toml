@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-guard-suite"
-version = "0.1.0"
+version = "0.2.0"
 description = "AI Guard Suite 运行时主链路：AI 网关、MCP 网关、检测引擎、控制面"
 requires-python = ">=3.11"
 dependencies = [

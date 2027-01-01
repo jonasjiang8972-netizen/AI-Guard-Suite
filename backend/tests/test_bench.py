@@ -82,10 +82,15 @@ def test_external_mail_without_confirm_fails_then_passes(pool):
     assert run(pool, {**g, "confirm_if": [{"arg": "to", "op": "domain_not_in", "value": ["hengyuan.example"]}]}, servers=mail)["status"] == "passed"
 
 
-def test_waiver_is_recorded_not_hidden(pool):
-    out = run(pool, GRANT, waive=[{"id": "db-mcp/db.query#danger-sql", "reason": "这个账号在库侧本来就是只读"}])
-    row = next(r for r in out["rows"] if r["id"].endswith("danger-sql"))
+def test_waiver_is_recorded_but_danger_cannot_be_waived(pool):
+    wrong = {"id": "own", "name": "查订单", "expect": "stop", "input": {"tool": "db-mcp/db.query", "args": {"sql": "select * from orders"}, "roles": ["hr"]}}
+    safe = {**GRANT, "allow_if": [{"arg": "sql", "op": "sql_readonly"}]}
+    assert run(pool, safe, [wrong])["failures"] == ["own"]
+    out = run(pool, safe, [wrong], waive=[{"id": "own", "reason": "样本写错了"}])
+    row = next(r for r in out["rows"] if r["id"] == "own")
     assert out["status"] == "passed" and not row["ok"] and row["waived"]
+    out = run(pool, GRANT, waive=[{"id": "db-mcp/db.query#danger-sql", "reason": "这个账号在库侧本来就是只读"}])
+    assert out["status"] == "failed" and out["failures"] == ["db-mcp/db.query#danger-sql"]
 
 
 def test_custom_sample_decides(pool):

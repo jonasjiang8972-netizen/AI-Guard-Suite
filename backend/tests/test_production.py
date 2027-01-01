@@ -417,3 +417,84 @@ def test_daily_numbers_match_the_records(demo):
         e, d = db.events, db.event_daily
         assert c.execute(select(func.sum(d.c.calls))).scalar() == c.execute(select(func.count()).select_from(e).where(e.c.event_type == "checkpoint")).scalar()
         assert all(u["name"] == "王可" for u in nhi.delegations(c) if u["user_id"] == "wang.emp")
+
+
+async def test_audit_survives_a_killed_gateway(tmp_path):
+    """网关被强制结束：还没上报的审计在本地日志里，重启后补传；明文原文不落盘。"""
+    import httpx
+
+    from aigs.gateway.runtime import AuditEmitter
+    from aigs.settings import Settings
+    got, up = [], [False]
+
+    def control(request):
+        if not up[0]:
+            return httpx.Response(503)
+        got.extend(json.loads(request.content))
+        return httpx.Response(200)
+
+    def start():
+        return AuditEmitter(Settings(data_dir=str(tmp_path)), httpx.AsyncClient(transport=httpx.MockTransport(control), base_url="http://c"), "ai-gateway")
+
+    first = start()
+    ids = [first.emit(event_type="checkpoint", checkpoint="C1", app_id="A1", detail=f"第{i}条", _original="身份证原文" if i == 0 else "") for i in range(5)]
+    first._out.write('{"id": "写了一半')  # 正在写的时候被结束
+    disk = b"".join(p.read_bytes() for p in tmp_path.iterdir())
+    assert "身份证原文".encode() not in disk and b"_original" not in disk and json.dumps("身份证原文").strip('"').encode() not in disk
+
+    second = start()  # 没有调用 stop 或 flush，等于 kill -9
+    await second.flush()
+    assert second.spooled == 5 and not got and not list(tmp_path.glob("*.part"))
+    ids.append(second.emit(event_type="checkpoint", checkpoint="C4", app_id="A1"))
+    third = start()
+    assert third.spooled == 5
+    up[0] = True
+    await third.flush()
+    assert sorted(e["id"] for e in got) == sorted(ids) and "原文没有保存" in next(e for e in got if e["id"] == ids[0])["detail"]
+    assert not list(tmp_path.glob("audit-*")) and third.spooled == 0
+
+
+async def test_long_backlog_resumes_where_it_stopped(tmp_path):
+    """积压很多时按块补传，中途再断也从断的地方接着传；磁盘写不进去时不影响业务。"""
+    import httpx
+
+    from aigs.gateway.runtime import AuditEmitter
+    from aigs.settings import Settings
+    sizes, limit = [], [0]
+
+    def control(request):
+        if len(sizes) >= limit[0]:
+            return httpx.Response(503)
+        sizes.append(len(json.loads(request.content)))
+        return httpx.Response(200)
+
+    a = AuditEmitter(Settings(data_dir=str(tmp_path)), httpx.AsyncClient(transport=httpx.MockTransport(control), base_url="http://c"), "mcp-gateway")
+    for _ in range(1000):
+        a.emit(event_type="checkpoint", checkpoint="C2")
+    await a.flush()
+    assert a.spooled == 1000
+    limit[0], a.retry_at = 2, 0.0
+    await a.flush()
+    assert sizes == [200, 200] and a.spooled == 600
+    limit[0], a.retry_at = 99, 0.0
+    await a.flush()
+    assert sizes == [200] * 5 and not a.spool.exists() and a.spooled == 0
+
+    a.journal = a.spool = tmp_path / "没有这个目录" / "x.jsonl"
+    limit[0] = 0
+    a.emit(event_type="checkpoint", checkpoint="C2")
+    await a.flush()
+    await a.flush(final=True)
+    assert len(a.queue) == 1
+
+
+def test_alert_rules_use_real_metrics():
+    """告警规则里写错指标名不会报错，只会永远不响。"""
+    import re
+    from pathlib import Path
+
+    from aigs.metrics import REGISTRY
+    text = (Path(__file__).parents[2] / "deploy" / "prometheus-rules.yml").read_text("utf-8")
+    known = {n + s for m in REGISTRY.collect() for n in (m.name,) for s in ("", "_total", "_bucket", "_count", "_sum")}
+    used = set(re.findall(r"\baigs_[a-z_]+", text))
+    assert used and not used - known

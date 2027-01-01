@@ -1,5 +1,6 @@
 """控制面业务逻辑：规则版本、测试与审批、告警、资产登记、操作确认。"""
 import json
+import os
 import re
 import secrets
 import uuid
@@ -187,7 +188,7 @@ def _change_facts(c: Connection, v, actor: dict, reason: str) -> list[list[str]]
     sh = shadow_stats(c, v.rule_id, v.version)["total"]
     tested = f"样本 {len(rep.get('rows') or [])} 条" + (f"，误拦 {rep['false_rate']:.0%}" if rep.get("false_rate") is not None else "")
     return [["发起人", actor["name"]], ["规则", f"{new['name']}（版本 {v.version}）"], ["变化", change], ["沙箱测试", tested],
-            ["影子运行", f"看过 {sh['evaluated']} 次，会拦 {sh['stop'] + sh['confirm']} 次"], ["理由", reason]]
+            ["影子运行", f"看过 {sh['evaluated']} 次，会拦 {sh['stop'] + sh['confirm']} 次" + (f"。{short}" if (short := shadow_short(c, v)) else "")], ["理由", reason]]
 
 
 def timeout_change(store, c: Connection, change_id: str):
@@ -369,8 +370,19 @@ def shadow_stats(c: Connection, rule_id: str, version: int) -> dict:
     rows = [dict(x._mapping) for x in c.execute(select(t.c.day, t.c.app_id, *(func.sum(t.c[k]).label(k) for k in keys)).where(
         t.c.rule_id == rule_id, t.c.version == version).group_by(t.c.day, t.c.app_id).order_by(t.c.day, t.c.app_id))]
     return {
-        "since": need_version(c, rule_id, version).shadow_from, "total": {k: sum(x[k] for x in rows) for k in keys}, "rows": rows,
+        "since": (v := need_version(c, rule_id, version)).shadow_from, "short": shadow_short(c, v), "total": {k: sum(x[k] for x in rows) for k in keys}, "rows": rows,
         "records": [dict(x._mapping) for x in c.execute(select(r).where(r.c.rule_id == rule_id, r.c.version == version).order_by(r.c.ts.desc()).limit(50))]}
+
+
+def shadow_short(c: Connection, v) -> str:
+    """影子运行的数据够不够下结论。只提示，不拦：流量很少的工具可能永远到不了这个量，由审批人判断。"""
+    t, want, days = db.shadow_counts, int(os.environ.get("AIGS_SHADOW_MIN_REQUESTS", "500")), int(os.environ.get("AIGS_SHADOW_MIN_DAYS", "3"))
+    if not v.shadow_from:
+        return ""
+    seen = c.execute(select(func.coalesce(func.sum(t.c.evaluated), 0)).where(t.c.rule_id == v.rule_id, t.c.version == v.version)).scalar()
+    ran = (datetime.now(UTC) - datetime.fromisoformat(v.shadow_from)).total_seconds() / 86400
+    short = [x for x in (f"只看过 {seen} 次请求（建议至少 {want} 次）" if seen < want else "", f"只跑了 {ran:.1f} 天（建议至少 {days} 天）" if ran < days else "") if x]
+    return "影子运行的数据偏少：" + "，".join(short) if short else ""
 
 
 # ---------- 下发 ----------
