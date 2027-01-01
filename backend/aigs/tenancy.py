@@ -13,12 +13,13 @@ from pydantic import BaseModel, Field
 
 log = logging.getLogger("aigs.tenancy")
 MAIN = "main"
-ID = r"^[a-z][a-z0-9\-]{1,22}$"
+# 不允许连续或结尾的连字符：环境变量名用两个下划线隔开租户编号，east--x 会和 east 混在一起
+ID = r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
 _PATH = re.compile(r"^/t/([^/]+)(/.*)?$", re.S)
 
 
 class Tenant(BaseModel):
-    id: str = Field(pattern=ID)
+    id: str = Field(pattern=ID, min_length=2, max_length=23)
     name: str = Field(min_length=1, max_length=80)
     status: Literal["active", "suspended"] = "active"
     # 这个租户自己的身份系统。不填就用集团的，靠令牌里的租户字段区分
@@ -29,6 +30,11 @@ class Tenant(BaseModel):
 
 def env_name(tenant: str) -> str:
     return tenant.upper().replace("-", "_")
+
+
+def env_prefix(kind: str, tenant: str) -> str:
+    """租户自己的变量名前缀，例如 T_EAST__。后面是两个下划线，east 才够不到 east-west 的 T_EAST_WEST__。"""
+    return f"{kind}_{env_name(tenant)}__"
 
 
 class Dispatcher:
@@ -106,7 +112,7 @@ class Dispatcher:
     async def find(self, tid: str):
         if tid == MAIN:
             return None  # 主租户只有不带前缀这一个地址
-        if tid not in self.apps and re.fullmatch(ID, tid):
+        if tid not in self.apps and len(tid) <= 23 and re.fullmatch(ID, tid):
             await self.refresh()
         return self.apps.get(tid)
 

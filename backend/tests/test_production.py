@@ -87,10 +87,11 @@ def test_unknown_and_disguised_tenant_paths(demo):
 
 def test_a_tenant_cannot_reach_other_secrets(monkeypatch):
     monkeypatch.setenv("MAIL_KEY", "集团的")
-    monkeypatch.setenv("T_EAST_KEY", "华东的")
+    monkeypatch.setenv("T_EAST__KEY", "华东的")
+    monkeypatch.setenv("T_EAST_WEST__KEY", "另一家的")
     get = lambda t, ref: asyncio.run(Credentials(tenant=t).get(ref))  # noqa: E731
-    assert get("main", "env:MAIL_KEY") == "集团的" and get("east", "env:T_EAST_KEY") == "华东的"
-    for t, ref in (("east", "env:MAIL_KEY"), ("main", "env:T_EAST_KEY"), ("east-2", "env:T_EAST_KEY")):
+    assert get("main", "env:MAIL_KEY") == "集团的" and get("east", "env:T_EAST__KEY") == "华东的" and get("east-west", "env:T_EAST_WEST__KEY") == "另一家的"
+    for t, ref in (("east", "env:MAIL_KEY"), ("main", "env:T_EAST__KEY"), ("east-2", "env:T_EAST__KEY"), ("east", "env:T_EAST_WEST__KEY"), ("east-west", "env:T_EAST__KEY")):
         with pytest.raises(CredentialError):
             get(t, ref)
 
@@ -100,7 +101,7 @@ def test_tenant_secrets_are_checked_when_saved(demo):
     assert east(st, KE, "PUT", "/api/servers/x", json={"name": "x", "upstream_url": "http://127.0.0.1:1/mcp", "credential_ref": "env:MAIL_KEY"}).status_code == 422
     # 连接器也不能借用集团登录凭据产品的身份
     r = east(st, MA, "PUT", "/api/connectors/v", json={"name": "v", "address": "https://vault.example"})
-    assert r.status_code == 422 and "AIGS_VAULT_EAST_" in r.json()["detail"]
+    assert r.status_code == 422 and "AIGS_VAULT_EAST__" in r.json()["detail"]
 
 
 def test_tenant_settings_do_not_inherit_secrets(monkeypatch):
@@ -516,3 +517,55 @@ def test_migrations_match_the_models(tmp_path):
         if not store.pg:
             diff = compare_metadata(MigrationContext.configure(c, opts={"version_table": "schema_version"}), db.md)
             assert not [d for d in diff if isinstance(d, tuple) and d[0].startswith(("add_", "remove_table", "remove_column"))]
+
+
+def test_tenants_never_share_a_sqlite_file(tmp_path):
+    """显式写了 SQLite 地址时，每个租户也要有自己的文件。"""
+    s = replace(Settings(), data_dir=str(tmp_path), db_url=f"sqlite:///{tmp_path / 'all.db'}")
+    a, b = db.Store(s), db.Store(s, "east")
+    for x in (a, b):
+        service.bootstrap(x)
+    service.ingest(a, [event(app_id="集团的")])
+    with b.read() as c:
+        assert c.execute(select(func.count()).select_from(db.events).where(db.events.c.app_id == "集团的")).scalar() == 0
+    assert (tmp_path / "all-east.db").exists()
+    with pytest.raises(RuntimeError):
+        db.Store(replace(s, db_url="sqlite://"), "east")
+
+
+def test_background_verification_returns_its_result(demo, monkeypatch):
+    """记录多时校验在后台做：页面轮询要能等到结果，不会每问一次就重来一遍。"""
+    import time
+    st, _ = demo
+    monkeypatch.setattr("aigs.control.app.VERIFY_NOW", 0)
+    first = call(st, AUD, "GET", "/api/audit/verify").json()
+    assert first["running"]
+    for _ in range(50):
+        out = call(st, AUD, "GET", "/api/audit/verify?start=false").json()
+        if not out["running"]:
+            break
+        time.sleep(0.1)
+    assert out["ok"] is True and out["checked"] > 0
+    assert call(st, AUD, "GET", "/api/audit/verify?start=false").json() == out
+
+
+async def test_uploads_are_split_by_size(tmp_path):
+    """带加密原文的一批可能很大，按大小切开，控制面才不会因为超限一直拒收。"""
+    import httpx
+
+    from aigs.gateway.runtime import BATCH_BYTES, AuditEmitter
+    sizes, up = [], [False]
+
+    def control(request):
+        if not up[0]:
+            return httpx.Response(503)
+        sizes.append(len(request.content))
+        return httpx.Response(413 if len(request.content) > 16 * 2**20 else 200)
+
+    a = AuditEmitter(Settings(data_dir=str(tmp_path)), httpx.AsyncClient(transport=httpx.MockTransport(control), base_url="http://c"), "ai-gateway")
+    for final in (False, True):  # 先走排队文件，再走内存
+        up[0] = final
+        for _ in range(200):
+            a.emit(event_type="checkpoint", checkpoint="C1", original={"data": "x" * 100_000})
+        await a.flush(final=final)
+    assert a.spooled == 0 and not a.queue and len(sizes) == 10 and max(sizes) <= BATCH_BYTES + 1000

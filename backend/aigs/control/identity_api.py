@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from .. import netcheck
 from ..credentials import parse_ref
 from ..policy.models import Connector
-from ..tenancy import MAIN, env_name
+from ..tenancy import MAIN, env_prefix
 from . import db, nhi
 from .service import Problem, admin_event
 
@@ -164,7 +164,7 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
         doc = Connector(**{**body, "id": cid})
         with store.write() as c:
             old = db.get_doc(c, db.connectors, cid)
-            mine = f"AIGS_VAULT_{env_name(store.tenant)}_"
+            mine = env_prefix("AIGS_VAULT", store.tenant)
             used = [doc.token_env] if doc.auth == "token" else [doc.role_id_env, doc.secret_id_env]
             if store.tenant != MAIN and not all(x.startswith(mine) for x in used):
                 raise Problem(422, f"这个租户的登录凭据要放在 {mine} 开头的环境变量里，不能用集团的")

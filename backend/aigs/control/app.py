@@ -1046,15 +1046,19 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 select(db.events.c.seq, db.events.c.payload).where(db.events.c.trace_id == trace_id, db.events.c.event_type.not_in(hidden(user)), *within(c, user).cond(db.events)).order_by(db.events.c.ts, db.events.c.seq).limit(500))]
 
     @app.get("/api/audit/verify")
-    def verify(user: dict = Depends(need("export"))):
-        """记录不多时当场校验完；多的时候在后台分段做，页面隔几秒来看一次进度。"""
+    def verify(start: bool = True, user: dict = Depends(need("export"))):
+        """记录不多时当场校验完；多的时候在后台分段做，页面隔几秒带 start=false 来看一次进度和结果。"""
         with store.read() as c:
             if int(store.get_kv(c, "chain_count", "0")) <= VERIFY_NOW:
                 return store.verify_chain(c)
             last = store.last_verify(c)
-        if not last.get("running") or last["started_at"] < (datetime.now(UTC) - timedelta(hours=6)).isoformat():
+        # 5 分钟没有进展，说明做校验的那个实例停了，接着重来
+        stuck = last.get("running") and last.get("updated_at", "") < (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+        if stuck or not last.get("running") and (start or not last):
+            now = db.now_iso()
+            last = {"running": True, "checked": 0, "started_at": now, "updated_at": now}
+            store._save_verify(last)  # 先记下来，下一次来问时不会拿到上一轮的结果
             threading.Thread(target=store.verify_in_parts, daemon=True, name="verify").start()
-            return {"running": True, "checked": 0}
         return last
 
     # ---------- 操作确认：任何登录用户都能处理自己的 ----------

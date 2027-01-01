@@ -30,7 +30,7 @@ export function Audit({ user, arg }: { user: User; arg: string }) {
     for (const [k, x] of Object.entries(v)) if (k === 'time' && Array.isArray(x)) ['start', 'end'].forEach((n, i) => q.set(n, new Date(String(x[i]).replace(' ', 'T')).toISOString())); else if (x && String(x).trim()) q.set(k, String(x).trim())
     setPage(1); setQuery(q.size ? `&${q}` : '')
   }
-  const verify = async () => { setError(''); setBusy(true); try { let r = await api('/api/audit/verify'); while (r.running) { setChain(r); await new Promise(f => setTimeout(f, 3000)); r = await api('/api/audit/verify') } setChain(r) } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
+  const verify = async () => { setError(''); setBusy(true); try { let r = await api('/api/audit/verify'); while (r.running) { setChain(r); await new Promise(f => setTimeout(f, 3000)); r = await api('/api/audit/verify?start=false') } setChain(r) } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
   const calls = [{ title: '时间', dataIndex: 'ts', width: 140, render: (v: string) => <Time v={v} /> }, { title: '检查点', dataIndex: 'checkpoint', width: 80 },
     { title: '发起方', render: (_: any, e: any) => <>{e.user_name || e.agent_id || e.app_id || '身份不明'}<div className="muted">{[PATHS[e.identity_path], e.user_name && e.agent_id && `经 ${e.agent_id}`].filter(Boolean).join('，')}</div></> },
     { title: '调用', render: (_: any, e: any) => <span className="mono">{e.tool ? `${e.server}/${e.tool}` : e.server || e.model}</span> }, { title: '判定', dataIndex: 'decision', width: 80, render: (v: string) => DECISION[v] }, { title: '实际结果', dataIndex: 'effect', width: 150, render: (v: string) => <Effect v={v} /> },

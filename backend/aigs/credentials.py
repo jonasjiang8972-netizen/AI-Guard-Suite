@@ -17,6 +17,7 @@ from urllib.parse import quote
 import httpx
 
 from .policy.models import Connector
+from .tenancy import env_prefix
 
 _VAULT = re.compile(r"^vault:([a-z0-9][a-z0-9_\-]{0,31})/([^#\s]{1,300})#([A-Za-z0-9_.\-]{1,64})$")
 _ENV = re.compile(r"^env:([A-Za-z_][A-Za-z0-9_]{0,127})$")
@@ -50,7 +51,7 @@ def parse_ref(ref: str) -> tuple[str, ...]:
 
 def check_env(name: str, tenant: str):
     """环境变量是整个部署共用的。名字里带上租户，一个租户才引用不到另一个租户的密钥。"""
-    mine = f"T_{tenant.upper().replace('-', '_')}_"
+    mine = env_prefix("T", tenant)
     if tenant != "main" and not name.startswith(mine):
         raise CredentialError(f"这个租户只能用 {mine} 开头的环境变量")
     if tenant == "main" and name.startswith("T_"):

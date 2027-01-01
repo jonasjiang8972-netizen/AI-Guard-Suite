@@ -6,7 +6,6 @@ import os
 import time
 import uuid
 from contextlib import suppress
-from itertools import islice
 from pathlib import Path
 
 import httpx
@@ -72,6 +71,9 @@ class PolicyCache:
         os.chmod(tmp, 0o600)
         tmp.replace(self.path)
         return True
+
+
+BATCH_BYTES = 4 * 2**20
 
 
 class AuditEmitter:
@@ -185,9 +187,9 @@ class AuditEmitter:
         try:
             if self.spool.exists():
                 await self._replay()
-            while done < len(batch):
-                (await self.http.post("/internal/events", json=batch[done:done + 200])).raise_for_status()
-                done += 200
+            for part in _chunks(batch, lambda e: len(json.dumps(e))):
+                (await self.http.post("/internal/events", json=part)).raise_for_status()
+                done += len(part)
             self.wait = 0.0
             return True
         except httpx.HTTPError:
@@ -199,7 +201,7 @@ class AuditEmitter:
         """排队文件可能有几百万条，按块读，不整个装进内存。中途断了从断的地方接着传。"""
         with self.spool.open("rb") as f:
             f.seek(self.offset)
-            while lines := list(islice(f, 200)):
+            for lines in _chunks(f, len):
                 events = [e for x in lines if (e := _line(x))]
                 if events:
                     (await self.http.post("/internal/events", json=events)).raise_for_status()
@@ -222,6 +224,20 @@ class AuditEmitter:
             metrics.AUDIT_DISK.labels(self.tenant, self.component).inc()
             self.queue = (batch + self.queue)[-50_000:]
             return False
+
+
+def _chunks(items, size):
+    """每块最多 200 条、4 MB。只按条数切的话，带着加密原文的一批可能超过控制面的请求上限，被拒绝后会一直重试、把后面的也堵住。"""
+    part, total = [], 0
+    for x in items:
+        n = size(x)
+        if part and (len(part) >= 200 or total + n > BATCH_BYTES):
+            yield part
+            part, total = [], 0
+        part.append(x)
+        total += n
+    if part:
+        yield part
 
 
 def _line(text: str | bytes) -> dict | None:

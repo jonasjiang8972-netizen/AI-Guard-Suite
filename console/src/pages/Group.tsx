@@ -27,7 +27,7 @@ export function Group({ user }: { user: User }) {
     {d.tenants.some((t: any) => !t.ready) && <p className="muted" style={{ marginTop: 12 }}>“等待准备”表示数据库里还没有这个租户的表。请运维执行一次数据库迁移（python -m aigs.control.migrate），完成后自动启用。</p>}
     {edit && <Dialog title={edit.id ? `修改 ${edit.name}` : '新建租户'} ok="提交" done="已提交，等另一位受限超级管理员或审计管理员确认" onClose={() => setEdit(null)} init={{ id: edit.id, name: edit.name, issuers: edit.issuers ?? [] }}
       save={async v => { await api('/api/group/tenants', 'POST', { ...v, id: edit.id ?? v.id, issuers: v.issuers ?? [] }); reload() }}>
-      {!edit.id && <Form.Item label="编号" field="id" extra="写在这个租户的全部地址里（/t/编号/），以后不能改" rules={[{ required: true, message: '请填写编号' }, { match: /^[a-z][a-z0-9-]{1,22}$/, message: '用小写字母开头，后面可以有数字和横线' }]}><Input placeholder="如 east" /></Form.Item>}
+      {!edit.id && <Form.Item label="编号" field="id" extra="写在这个租户的全部地址里（/t/编号/），以后不能改" rules={[{ required: true, message: '请填写编号' }, { match: /^(?=.{2,23}$)[a-z][a-z0-9]*(-[a-z0-9]+)*$/, message: '2 至 23 位，小写字母开头，可以有数字和单个横线' }]}><Input placeholder="如 east" /></Form.Item>}
       <Form.Item label="名称" field="name" rules={need('请填写名称')}><Input placeholder="如 华东制造子公司" /></Form.Item>
       <Form.Item label="它自己的身份系统" field="issuers" extra={d.issuers.length ? '不选就用集团的身份系统，靠令牌里的租户字段区分' : '部署配置里只有集团的身份系统。员工靠令牌里的租户字段区分'}><Select mode="multiple" disabled={!d.issuers.length} options={d.issuers} /></Form.Item>
       {!edit.id && <><Form.Item label="第一位受限超级管理员" field="superadmin" extra="他在身份系统里的编号。之后的角色由他分配" rules={need('请填写')}><Input className="mono" /></Form.Item>

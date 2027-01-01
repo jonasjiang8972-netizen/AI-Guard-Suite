@@ -268,6 +268,12 @@ def _engine(settings: Settings, tenant: str, limits: bool = True):
         raw = f"sqlite:///{folder.resolve() / 'control.db'}"
     url = make_url(raw)
     if url.get_backend_name() == "sqlite":
+        if tenant != MAIN and not own and settings.db_url:
+            # SQLite 没有模式，几个租户不能共用一个文件：跟着集团的库放在旁边，各用各的
+            if url.database in (None, "", ":memory:"):
+                raise RuntimeError("内存里的 SQLite 不能用于多个租户")
+            base = Path(url.database)
+            url = url.set(database=str(base.with_name(f"{base.stem}-{tenant}{base.suffix}")))
         engine = create_engine(url)
 
         @event.listens_for(engine, "connect")
@@ -441,7 +447,7 @@ class Store:
         while more and self.lease("chain", 60):
             with self.read() as c:
                 more = self._verify_part(c, state)
-            self._save_verify({"running": True, "checked": state["checked"], "started_at": began})
+            self._save_verify({"running": True, "checked": state["checked"], "started_at": began, "updated_at": now_iso()})
         if more:
             return {}  # 正在归档，或别的实例在校验
         with self.read() as c:
