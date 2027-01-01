@@ -17,6 +17,7 @@ from ..detection.client import DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
 from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt
 from .runtime import Runtime, summarize_hits
+from .slots import keep_json
 
 INDIRECT_ONLY = {"indirect_injection", "hidden_text", "malicious_link"}
 MAX_TOKEN_RUN = 512
@@ -40,6 +41,10 @@ def _slots(messages: list) -> tuple[list[tuple[dict, str, str]], bool]:
                     slots.append((part, "text", role))
                 else:
                     unchecked = True
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                slots.append((fn, "arguments", role))
     return slots, unchecked
 
 
@@ -180,7 +185,7 @@ class AIGateway:
         res = apply_content(rules, "C1", ctx, texts, items)
         denied = RANK[res.action] >= RANK["strip"]
         for (container, key, _), text in zip(slots, res.texts, strict=True):
-            container[key] = text
+            container[key] = keep_json(container[key], text) if key == "arguments" else text
         focus = next((i for i, it in enumerate(items) if it["findings"]), len(texts) - 1 if texts else None)
         eid = self._event(
             app, ident, trace, body.get("model", ""), "C1", hits=res.hits,
@@ -227,7 +232,7 @@ class AIGateway:
         res = apply_content(rules, "C4", ctx, texts, det["items"])
         denied = RANK[res.action] >= RANK["strip"]
         for (container, key), text in zip(slots, res.texts, strict=True):
-            container[key] = text
+            container[key] = keep_json(container[key], text) if key == "arguments" else text
         focus = next((i for i, it in enumerate(det["items"]) if it["findings"]), None)
         effect = "blocked" if denied else "modified" if res.action == "redact" else "passed"
         self._event(
@@ -266,7 +271,7 @@ class AIGateway:
                 for n, text in args.items():
                     sc = scanners.setdefault((index, f"tool_call_{n}"), StreamScanner(self, ctx, app.on_failure))
                     sc.pending = sc.full = text
-                    released = await sc.finish()
+                    released = keep_json(text, await sc.finish())
                     if sc.stopped:
                         return out
                     if released != text:

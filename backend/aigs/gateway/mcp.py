@@ -35,6 +35,7 @@ from ..policy.evaluate import (
 from ..policy.fingerprint import fingerprint
 from ..policy.models import Agent, Server, Tool
 from .runtime import Runtime, summarize_hits
+from .slots import Slots
 
 MODERN = "2026-07-28"
 META_VERSION = "io.modelcontextprotocol/protocolVersion"
@@ -49,9 +50,6 @@ DENY_TEXT = "该操作未获授权，已被安全策略拦截。如需申诉，�
 CONFIRM_TEXT = "该操作需要发起人本人确认后才能执行。确认编号 {id}，请在业务界面或控制台确认后重试。"
 UNAVAILABLE_TEXT = "安全检查暂时不可用，该操作未执行。编号 {id}。"
 DROPPED_TEXT = "[AIGS：返回内容未通过安全检查，已移除]"
-# 不是给模型读的字段，不送检
-SKIP_KEYS = {"uri", "mimeType", "blob", "data", "type", "_meta", "nextCursor", "resultType", "protocolVersion", "requestState"}
-
 
 class UpstreamError(Exception):
     pass
@@ -94,19 +92,6 @@ def check_headers(headers, body: dict) -> str | None:
         if got != value:
             return f"请求头 {name} 与请求体不一致"
     return None
-
-
-def walk_strings(node, out: list):
-    """收集 (容器, 键)，用于把检测后的文本写回原位置。"""
-    it = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
-    for k, v in it:
-        if isinstance(node, dict) and k in SKIP_KEYS:
-            continue
-        if isinstance(v, str):
-            if v:
-                out.append((node, k))
-        else:
-            walk_strings(v, out)
 
 
 class MCPGateway:
@@ -378,17 +363,17 @@ class MCPGateway:
 
         # 参数检测：用于审计摘要和出站规则
         args = copy.deepcopy(args)
-        slots: list = []
-        _all_strings(args, slots)
-        texts = [n[k] for n, k in slots]
+        slots = Slots(args)
+        texts = slots.values
         outbound = bool(c.tool and c.tool.outbound)
         octx = Ctx(**{**c.ctx.__dict__, "destination": c.tool.destination if outbound else ""})
         detected, failure = None, ""
         try:
-            detected = (await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(self.rt.policy.rules, "C4", octx)))["items"]
+            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.rules, "C4", octx))
+            detected = slots.localize(data["items"])
         except DetectionUnavailable as e:
             failure = str(e)
-        c.args_summary = _summarize(args, slots, detected)
+        c.args_summary = _summarize(args, detected)
         c.args_hash = self.rt.audit.content_hash(json.dumps(args, sort_keys=True, ensure_ascii=False))
 
         # C2：授权
@@ -437,8 +422,7 @@ class MCPGateway:
                 excerpt=masked_excerpt(texts[focus], detected[focus]["findings"]) if res.hits else "", latency_ms=ms(), **common)
             if denied:
                 return self.refuse(c, eid, DENY_TEXT)
-            for (node, k), text in zip(slots, res.texts, strict=True):
-                node[k] = text
+            slots.write(res.texts)
 
         fwd = copy.deepcopy(c.body)
         fwd["params"]["arguments"] = args
@@ -532,14 +516,14 @@ class MCPGateway:
         if not isinstance(result, dict):
             return None
         field_hits = self._filter(c, result) if c.tool_name else []
-        slots: list = []
-        walk_strings(result, slots)
-        texts = [n[k] for n, k in slots]
+        slots = Slots(result, envelope=True)
+        texts = slots.values
         untrusted = c.server.untrusted_content or c.server.external
         detectors = ["sensitive", "injection", "indirect"] if untrusted or not c.tool_name else ["sensitive"]
         joined = self.rt.audit.content_hash("\n".join(texts))
         try:
-            data = await self.rt.detection.detect(texts, detectors, keywords_of(self.rt.policy.rules, "C3", c.ctx))
+            data = await self.rt.detection.detect(slots.texts, detectors, keywords_of(self.rt.policy.rules, "C3", c.ctx))
+            slots.localize(data["items"])
         except DetectionUnavailable as e:
             closed = bool(c.tool and c.tool.on_failure == "closed")
             eid = self._event(c, "C3", "deny" if closed else "allow", "fail_closed" if closed else "fail_open", field_hits,
@@ -552,38 +536,26 @@ class MCPGateway:
         denied = RANK[res.action] >= RANK["drop"]
         modified = res.action in ("redact", "strip") or any(h["enforced"] for h in field_hits)
         focus = next((i for i, d in enumerate(data["items"]) if d["findings"]), None)
-        unchecked = any(isinstance(i, dict) and i.get("type") in ("image", "audio") for i in result.get("content") or [] if isinstance(i, dict))
         policy = res.policy_action if res.policy_action != "log" else "redact" if field_hits else "log"
         eid = self._event(
             c, "C3", {"log": "allow", "redact": "redact", "strip": "strip"}.get(policy, "deny"),
             "blocked" if denied else "modified" if modified else "passed", hits, content_hash=joined, detection_status=data["status"],
             excerpt=masked_excerpt(texts[focus], data["items"][focus]["findings"]) if focus is not None and res.hits else "",
             languages=sorted({x for i in data["items"] for x in i["languages"]}), latency_ms=round((time.perf_counter() - t0) * 1000, 1),
-            detail="含未检测的图片或音频" if unchecked else "")
+            detail="含未检测的图片、音频或二进制内容" if slots.has_binary else "")
         if denied:
             return self.refuse(c, eid, DENY_TEXT)
-        for (node, k), text in zip(slots, res.texts, strict=True):
-            node[k] = text
+        slots.write(res.texts)
         return None
 
 
-def _all_strings(node, out: list):
-    for k, v in node.items() if isinstance(node, dict) else enumerate(node):
-        if isinstance(v, str):
-            out.append((node, k))
-        elif isinstance(v, dict | list):
-            _all_strings(v, out)
-
-
-def _summarize(args: dict, slots: list, detected: list | None) -> str:
+def _summarize(args: dict, detected: list | None) -> str:
     """参数摘要：敏感内容打码；检测不可用时只记字段名和类型，不冒险写原文。"""
     if detected is None:
         return json.dumps({k: f"<{type(v).__name__}>" for k, v in args.items()}, ensure_ascii=False)
     shadow = copy.deepcopy(args)
-    flat: list = []
-    _all_strings(shadow, flat)
-    for (node, k), item in zip(flat, detected, strict=True):
-        node[k] = masked_excerpt(node[k], item["findings"], 80)
+    slots = Slots(shadow)
+    slots.write([masked_excerpt(v, item["findings"], 80) for v, item in zip(slots.values, detected, strict=True)])
     return json.dumps(shadow, ensure_ascii=False)[:600]
 
 

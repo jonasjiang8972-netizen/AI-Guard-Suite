@@ -240,7 +240,7 @@ def apply_content(rules: list[Rule], checkpoint: str, c: Ctx, texts: list[str], 
         found: list[tuple[int, dict]] = [
             (i, f) for i, item in enumerate(detected) for f in item["findings"]
             if (f["category"] == "internal.keyword" and f["label"] in r.keywords)
-            or (category_matches(r.categories, f["category"]) and f["score"] >= r.min_score)
+            or (f["category"] != "internal.keyword" and category_matches(r.categories, f["category"]) and f["score"] >= r.min_score)
         ]
         if not found:
             continue

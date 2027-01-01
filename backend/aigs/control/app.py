@@ -256,7 +256,8 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     def put_agent(agent_id: str, body: dict, user: dict = Depends(need(SYSADMIN))):
         with store.write() as c:
             old = db.get_doc(c, db.agents, agent_id) or {}
-            doc = Agent(**{**old, **body, "id": agent_id})
+            # 冻结和恢复只能由安全管理员走专门的接口
+            doc = Agent(**{**old, **{k: v for k, v in body.items() if k != "status"}, "id": agent_id})
             if any(a["client_id"] == doc.client_id and a["id"] != agent_id for a in db.all_docs(c, db.agents)):
                 raise Problem(409, "这个客户端身份已经登记给另一个 Agent；每个 Agent 要有独立身份")
             db.put_doc(c, db.agents, agent_id, doc.model_dump())

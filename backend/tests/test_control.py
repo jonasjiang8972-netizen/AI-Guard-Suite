@@ -178,3 +178,14 @@ def test_alert_grouping_and_handling(demo):
     assert a["count"] >= 3 and a["severity"] == "high"
     assert call(st, "zhao.op", "PATCH", f"/api/alerts/{a['id']}", json={"status": "false_positive", "note": "误报"}).status_code == 200
     assert a["id"] not in {x["id"] for x in call(st, "zhao.op", "GET", "/api/alerts?status=open").json()}
+
+
+def test_sysadmin_cannot_unfreeze_agent(demo):
+    st, _ = demo
+    call(st, "sun.sec", "POST", "/api/agents/lowcode-agent/suspend", json={"reason": "测试冻结"})
+    try:
+        call(st, "qian.sys", "PUT", "/api/agents/lowcode-agent", json={"status": "active", "purpose": "改用途"})
+        a = next(x for x in call(st, "qian.sys", "GET", "/api/assets").json()["agents"] if x["id"] == "lowcode-agent")
+        assert a["status"] == "suspended" and a["purpose"] == "改用途"
+    finally:
+        call(st, "sun.sec", "POST", "/api/agents/lowcode-agent/resume", json={"reason": "恢复"})
