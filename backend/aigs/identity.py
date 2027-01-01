@@ -37,7 +37,7 @@ class Identity:
 
 
 class TokenVerifier:
-    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles"):
+    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles", console_issuers: str = ""):
         iss = [x.strip() for x in issuers.split(",") if x.strip()]
         urls = [x.strip() for x in jwks_urls.split(",") if x.strip()]
         if len(iss) != len(urls):
@@ -45,6 +45,7 @@ class TokenVerifier:
         self.jwks_by_issuer = dict(zip(iss, urls, strict=True))
         self.audience = audience
         self.roles_claim = roles_claim
+        self.console_issuers = [x.strip() for x in console_issuers.split(",") if x.strip()]
         self._keys: dict[str, tuple[float, dict]] = {}
 
     async def _key(self, issuer: str, kid: str):
@@ -88,6 +89,10 @@ class TokenVerifier:
             return claims
         suffix = "@" + issuer.split("://", 1)[-1].rstrip("/")
         return {**claims, "raw_sub": claims["sub"], **{k: f"{claims[k]}{suffix}" for k in ("sub", "client_id", "azp") if claims.get(k)}}
+
+    def console_roles(self, claims: dict) -> list[str]:
+        """能当控制台角色用的。默认只认第一个签发方：合作方的身份系统里有人叫 secadmin，不等于他是我们的安全管理员。"""
+        return self.roles(claims) if claims.get("iss") in (self.console_issuers or [next(iter(self.jwks_by_issuer))]) else []
 
     def roles(self, claims: dict) -> list[str]:
         value = claims.get(self.roles_claim) or []

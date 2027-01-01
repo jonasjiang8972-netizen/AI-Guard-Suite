@@ -14,12 +14,13 @@ const FAILURE = { open: '放行并记录', closed: '拒绝' }
 type Field = [key: string, label: string, kind?: 'bool' | 'list' | 'refs' | Record<string, string>, hint?: string]
 const FORMS: Record<string, Field[]> = {
   apps: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['domain_id', '资源域'], ['data_level', '数据级别'], ['model', '所用模型'], ['template', '类型', TEMPLATE], ['destination', '输出去向', { employee: '内部员工', customer: '外部客户', saas: '第三方 SaaS' }],
-    ['on_failure', '检测不可用时', FAILURE], ['upstream_base_url', '模型地址', undefined, '例如 https://模型服务/v1'], ['credential_ref', '模型凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['block_message', '拦截话术']],
+    ['on_failure', '检测不可用时', FAILURE], ['upstream_base_url', '模型地址', undefined, '例如 https://模型服务/v1'], ['credential_ref', '模型凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['block_message', '拦截话术'], ['require_user_token', '必须带员工令牌', 'bool']],
   agents: [['id', '编号'], ['name', '名称'], ['app_id', '所属应用'], ['owner', '负责人'], ['domain_id', '资源域', undefined, '不填就跟着所属应用'], ['purpose', '用途'], ['client_id', '客户端身份', undefined, '身份系统里的 OAuth 客户端编号'], ['allowed_servers', '可用的 MCP 服务', 'list', '输入编号后按回车，不填表示不限'], ['data_level', '数据级别'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['credentials', '专用凭据（不填就用服务上登记的）', 'refs']],
   servers: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['domain_id', '资源域'], ['upstream_url', '服务地址'], ['credential_ref', '凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['credential_style', '凭据怎么交给后端', { bearer: 'Bearer 令牌', basic: '用户名和密码（Basic）', header: '指定的请求头' }], ['credential_header', '请求头名称', undefined, '只在选“指定的请求头”时用'],
-    ['token_tier', '接入档位', TIER], ['audience', '子令牌的受众', undefined, '令牌交换时用，不填就用服务地址'], ['data_level', '数据级别'], ['external', '第三方提供', 'bool'], ['untrusted_content', '会返回网页、邮件等外部内容', 'bool']],
+    ['token_tier', '接入档位', TIER], ['audience', '子令牌的受众', undefined, '令牌交换时用，不填就用服务地址'], ['data_level', '数据级别'], ['external', '第三方提供', 'bool'], ['untrusted_content', '会返回网页、邮件等外部内容', 'bool'],
+    ['on_failure', '读资源和模板时检测不可用', FAILURE]],
 }
-const DEFAULTS: Record<string, any> = { apps: { on_failure: 'open', template: 'internal', destination: 'employee' }, agents: {}, servers: { token_tier: 'annotated', credential_style: 'bearer', credential_header: 'X-API-Key' } }
+const DEFAULTS: Record<string, any> = { apps: { on_failure: 'open', template: 'internal', destination: 'employee' }, agents: {}, servers: { on_failure: 'open', token_tier: 'annotated', credential_style: 'bearer', credential_header: 'X-API-Key' } }
 const REQUIRED = ['id', 'name', 'client_id', 'upstream_url']
 
 /** Agent 访问各个服务时用的专用凭据引用。 */

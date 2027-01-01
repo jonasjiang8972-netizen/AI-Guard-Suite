@@ -7,9 +7,9 @@ RUN npm run build
 
 FROM python:3.13-slim
 WORKDIR /app
-COPY backend/pyproject.toml ./
+COPY backend/pyproject.toml backend/constraints.txt ./
 COPY backend/aigs ./aigs
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir -c constraints.txt .
 COPY --from=console /src/dist /app/console
 RUN useradd --system --uid 10001 aigs && mkdir /data && chown aigs /data
 USER aigs

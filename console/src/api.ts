@@ -65,8 +65,10 @@ export function useData<T = any>(path: string | null, every = 0) {
   useEffect(() => {
     load()
     if (!every) return
-    const t = setInterval(load, every)
-    return () => clearInterval(t)
+    // 标签页切到后台就不刷新，切回来马上刷新一次
+    const t = setInterval(() => { if (!document.hidden) load() }, every), back = () => { if (!document.hidden) load() }
+    document.addEventListener('visibilitychange', back)
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', back) }
   }, [load, every])
   return { data, error, at, reload: load }
 }

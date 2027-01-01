@@ -167,7 +167,7 @@ class Runtime:
         self.credentials = self.policy.credentials
         self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
         self.sts_registered = float("-inf")
-        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim)
+        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers)
         self._tasks: list[asyncio.Task] = []
 
     def app_for_key(self, key: str) -> App | None:

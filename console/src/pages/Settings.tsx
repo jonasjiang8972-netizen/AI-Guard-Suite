@@ -53,11 +53,11 @@ function Channels({ d, user, reload }: { d: any; user: User; reload: () => void 
 function Bindings({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const [channel, setChannel] = useState<string>(), [im, setIm] = useState(''), [sent, setSent] = useState<any>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const ask = useAsk(), now = d.channels.find((c: any) => c.id === (channel ?? d.channels[0]?.id)), name = (id: string) => d.channels.find((c: any) => c.id === id)?.name ?? id
-  const mine = d.bindings.find((b: any) => b.user_id === user.id && b.channel === now?.id), fresh = sent && mine?.bound_at > sent.at
+  const mine = d.bindings.find((b: any) => b.user_id === user.id && b.channel === now?.id), fresh = sent && mine && mine.bound_at !== sent.before
   async function send() {
     setError(''); setBusy(true)
-    const at = new Date(Date.now() - 2000).toISOString()
-    try { const r = await api(`/api/im-channels/${now.id}/test`, 'POST', { im_user: im.trim() }); setSent({ at, mode: r.mode }); reload() } catch (e) { setSent(null); setError((e as Error).message) } finally { setBusy(false) }
+    const before = mine?.bound_at  // 和服务端上一次的绑定时间比，不看本机时钟
+    try { const r = await api(`/api/im-channels/${now.id}/test`, 'POST', { im_user: im.trim() }); setSent({ before, mode: r.mode }); reload() } catch (e) { setSent(null); setError((e as Error).message) } finally { setBusy(false) }
   }
   return <Card><Title>IM 账号绑定</Title>{now && <><p className="muted" style={{ marginBottom: 12 }}>{can(user, 'approver') ? '绑定后才能收到审批卡片。' : '绑定后可以收到提醒。'}给自己发一张测试卡片，在 IM 里点“收到”就完成绑定，别人不能代你绑定。</p>
     <div className="toolbar"><Space wrap>{d.channels.length > 1 && <Select value={now.id} onChange={v => { setChannel(v); setSent(null) }} options={d.channels.map((c: any) => ({ value: c.id, label: c.name }))} style={{ width: 180 }} />}

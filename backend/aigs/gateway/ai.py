@@ -56,6 +56,23 @@ def _slots(messages: list) -> tuple[list[tuple[dict, str, str]], bool]:
     return slots, unchecked
 
 
+def _tool_texts(body: dict) -> list[tuple[dict, str, str]]:
+    """请求里自带的工具说明。模型一样会读到，按系统提示处理。"""
+    found = []
+
+    def walk(node):
+        for k, v in node.items() if isinstance(node, dict) else ():
+            if k == "description" and isinstance(v, str):
+                found.append((node, k, "system"))
+            else:
+                walk(v)
+        for v in node if isinstance(node, list) else ():
+            walk(v)
+    walk(body.get("tools") or [])
+    walk(body.get("functions") or [])
+    return found
+
+
 def _relevant(finding: dict, role: str) -> bool:
     """系统提示和模型自己的历史回答不算用户注入；间接注入只看工具结果和检索内容。"""
     cat = finding["category"]
@@ -198,6 +215,7 @@ class AIGateway:
         rules = self.rt.policy.rules
         out = copy.deepcopy(body)
         slots, unchecked = _slots(out["messages"])
+        slots += _tool_texts(out)
         texts = [c[k] for c, k, _ in slots]
         joined = "\n".join(texts)
         note = "含未检测的图片或音频" if unchecked else ""
@@ -451,6 +469,9 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
             ident = await classify(rt.verifier, f"Bearer {x_aigs_user_token}" if x_aigs_user_token else "", "")
         except IdentityError as e:
             return err(401, str(e), "invalid_user_token")
+        if not x_aigs_user_token and target.require_user_token:
+            # 不带员工令牌就查不了他的角色和吊销状态。应用 key 泄露后，不能靠省掉这个头绕过去
+            return err(401, "这个应用要求带上员工令牌（X-AIGS-User-Token）", "user_token_required")
         if not x_aigs_user_token:
             ident = Identity(path="nhi", basis="只带应用 key，未提供用户令牌")
         trace = trace_id_from(request.headers)

@@ -4,10 +4,14 @@ import re
 
 # 值本身看不出含义、要靠字段名才认得出来的敏感字段
 _NAMED = re.compile(r"pass|pwd|secret|token|api[_\-]?key|access[_\-]?key|密码|口令|密钥|パスワード|個人番号|マイナンバー|my_?number", re.I)
+# 字段名本身就说明值是密钥的。检测规则认的词少一些，统一换成它认得的“password”。
+# 只列完整的名字：nextPageToken、passenger 这类含有 token、pass 的字段不是密钥
+_SECRET = {"pass", "passwd", "password", "pwd", "secret", "token", "apikey", "apitoken", "accesstoken", "refreshtoken", "authtoken", "sessiontoken", "bearertoken", "idtoken",
+           "clientsecret", "appsecret", "secretkey", "accesskey", "accesskeysecret", "secretaccesskey", "privatekey"}
 _MIN_NUMBER = 10**7  # 更短的数字不可能是手机号、卡号或证件号
 
 # 只在 MCP 返回的信封位置跳过；业务数据（structuredContent）里的同名字段照常检测
-ENVELOPE_KEYS = {"uri", "mimeType", "blob", "data", "type", "_meta", "nextCursor", "resultType", "protocolVersion", "requestState"}
+ENVELOPE_KEYS = {"uri", "mimeType", "blob", "data", "type", "nextCursor", "resultType", "protocolVersion", "requestState"}
 
 
 class Slots:
@@ -33,7 +37,8 @@ class Slots:
                 continue
             if text:
                 # 带上字段名送检，"password": "xxx" 这类值才认得出来
-                self.items.append((node, k, f"{k}: " if isinstance(k, str) and _NAMED.search(k) else "", text))
+                secret = isinstance(k, str) and re.sub(r"[_\-\s]", "", k).lower() in _SECRET
+                self.items.append((node, k, "password: " if secret else f"{k}: " if isinstance(k, str) and _NAMED.search(k) else "", text))
 
     def localize(self, detected: list[dict]) -> list[dict]:
         """把命中位置从"带字段名的文本"换算回值本身。"""

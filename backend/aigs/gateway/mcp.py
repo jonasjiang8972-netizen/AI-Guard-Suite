@@ -90,6 +90,8 @@ def check_headers(headers, body: dict) -> str | None:
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
     meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
     hv, bv = headers.get("mcp-protocol-version"), meta.get(META_VERSION)
+    if bv is not None and not isinstance(bv, str):
+        return "请求体里的协议版本必须是字符串"
     modern = (hv or "") >= MODERN or (bv or "") >= MODERN
     if modern and hv != bv:
         return "MCP-Protocol-Version 与请求体不一致"
@@ -499,6 +501,15 @@ class MCPGateway:
             deny = self.rt.policy.builtin.get("c2.default-deny")
             live_mode = mode_of(rule, c.ctx) if rule else mode_of(deny, c.ctx) if deny and deny.enabled else "observe" if deny else "block"
             self.rt.shadow.grants(c.ctx, c.trace, args, {"allow": "pass", "confirm": "confirm", "deny": "stop"}[decision] if live_mode == "block" else "pass")
+
+
+        def uninspected() -> Response | None:
+            """没检查过又要求拒绝的，在核销确认凭证之前就拒绝，不浪费员工刚确认过的那一次。"""
+            if detected is not None or not (c.tool and c.tool.on_failure == "closed" or oversize and outbound and blocking(self.rt.policy.rules, "C4", octx)):
+                return None
+            eid = self._event(c, "C2", "deny", "fail_closed", detail=failure, detection_status="unavailable", severity="high", latency_ms=ms(), **common)
+            return self.refuse(c, eid, UNAVAILABLE_TEXT)
+
         if decision == "allow":
             self._event(c, "C2", "allow", "passed", rule_id=rule.id, rule_name=rule.name, rule_version=rule.version,
                         mode=mode_of(rule, c.ctx), detail=reason, latency_ms=ms(), **common)
@@ -512,6 +523,8 @@ class MCPGateway:
                 hit, enforced = self._builtin("c2.default-deny", c, reason)
             hits = [hit] if hit else []
             if decision == "confirm" and enforced:
+                if refusal := uninspected():
+                    return refusal
                 outcome = await self._confirmation(c, rule, reason, args, params)
                 if outcome is not None:
                     return outcome
@@ -522,9 +535,8 @@ class MCPGateway:
                     return self.refuse(c, eid, DENY_TEXT)
 
         # C4：出站内容。检测引擎不可用时按工具的故障策略处理
-        if detected is None and (c.tool and c.tool.on_failure == "closed" or oversize and outbound and blocking(self.rt.policy.rules, "C4", octx)):
-            eid = self._event(c, "C2", "deny", "fail_closed", detail=failure, detection_status="unavailable", severity="high", latency_ms=ms(), **common)
-            return self.refuse(c, eid, UNAVAILABLE_TEXT)
+        if refusal := uninspected():
+            return refusal
         if outbound and detected is None:
             self._event(c, "C4", "allow", "fail_open", detail=failure, detection_status="unavailable", destination=octx.destination, **common)
         elif outbound:

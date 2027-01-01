@@ -3,6 +3,7 @@ import asyncio
 import base64
 import binascii
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 
 import httpx
@@ -16,7 +17,8 @@ CHUNK, CHUNK_OVERLAP = 50_000, 9_000
 # 短文字合并后再送检测模型，合并到多长
 MERGE_CHARS = 1_500
 MAX_MODEL_CALLS = 8
-_B64 = re.compile(r"[A-Za-z0-9+/]{32,}={0,2}")
+# 标准和 URL 安全两种写法，也允许中间折行
+_B64 = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{24,}(?:\r?\n[A-Za-z0-9+/_\-]{4,})*={0,2}")
 STRONG = 0.7
 
 
@@ -100,8 +102,9 @@ class Engine:
             found += self._patterns(norm, sets)
         if sets or "sensitive" in detectors:
             for m in _B64.finditer(norm):
+                raw = re.sub(r"[\r\n=]", "", m.group()).replace("-", "+").replace("_", "/")
                 try:
-                    decoded = base64.b64decode(m.group() + "=" * (-len(m.group()) % 4)).decode("utf-8")
+                    decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
                 except (binascii.Error, ValueError, UnicodeDecodeError):
                     continue
                 inner = normalize(decoded)[0]
@@ -121,7 +124,7 @@ class Engine:
         tags = [i for i, c in enumerate(text) if 0xE0000 <= ord(c) <= 0xE007F]
         if sets and tags:
             found.append(Finding("hidden_text", "不可见标签字符", tags[0], tags[-1] + 1, 0.9))
-        return found, languages(norm)
+        return found, languages(unicodedata.normalize("NFKC", text))
 
     async def _models(self, todo: list[tuple[dict, str]], external: bool) -> str:
         """结构化返回动辄几百个短字段，逐个送模型会把算力打满。短的先合并成一段问一次，有问题再逐个问。"""

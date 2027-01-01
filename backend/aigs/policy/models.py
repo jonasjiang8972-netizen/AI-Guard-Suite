@@ -107,6 +107,7 @@ class App(BaseModel):
     destination: Literal["employee", "customer", "external_mail", "saas"] = "employee"
     model: str = ""
     upstream_base_url: str = ""
+    require_user_token: bool = False  # 每次调用都必须带员工令牌
     credential_ref: str = ""
     on_failure: Literal["open", "closed"] = "open"
     block_message: str = "抱歉，这个请求暂时无法处理。如有疑问请联系客服。"

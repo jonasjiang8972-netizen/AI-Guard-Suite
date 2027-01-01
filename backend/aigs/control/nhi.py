@@ -283,7 +283,7 @@ def signed_out(c: Connection, user_id: str) -> bool:
     if since is None:
         return False
     seen = c.execute(select(db.people.c.last_seen).where(db.people.c.id == user_id)).scalar()
-    return not seen or datetime.fromisoformat(seen).timestamp() <= since
+    return not seen or int(datetime.fromisoformat(seen).timestamp()) <= since
 
 
 # ---------- 长期凭据 ----------

@@ -6,6 +6,7 @@
 
 取回的值只在内存里使用，不写日志、不落盘、不进异常信息。
 """
+import asyncio
 import base64
 import os
 import re
@@ -73,8 +74,14 @@ class VaultClient:
         # trust_env=False：凭据请求不走系统代理
         self.http = httpx.AsyncClient(base_url=conn.address.rstrip("/"), timeout=conn.timeout_ms / 1000, transport=transport, trust_env=False)
         self.token, self.until = "", 0.0
+        self.lock = asyncio.Lock()
 
     async def _login(self) -> str:
+        # 登录令牌过期的一刻会有很多请求同时进来，只让一个去登录
+        async with self.lock:
+            return await self._login_once()
+
+    async def _login_once(self) -> str:
         c = self.conn
         if c.auth == "token":
             return _from_env(c.token_env, f"env:{c.token_env}")

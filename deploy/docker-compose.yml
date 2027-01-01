@@ -17,22 +17,29 @@ services:
     environment: { AIGS_DETECTION_URL: "http://detection:8083" }
     volumes: ["control-data:/data"]
     ports: ["8080:8080"]
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"], interval: 15s, timeout: 5s, retries: 4, start_period: 30s }
   detection:
     <<: *service
     command: uvicorn --factory aigs.detection.service:create_app --host 0.0.0.0 --port 8083 --no-access-log
+    # 检测引擎处理的全是外来内容，不给它 .env 里的其他密钥。检测模型要用 key 时，把那个变量名也加在这里
+    env_file: []
+    environment: { AIGS_DETECTION_TOKEN: "${AIGS_DETECTION_TOKEN:?请在 .env 里填写}", AIGS_GUARD_TIERS: "${AIGS_GUARD_TIERS:-}" }
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8083/healthz', timeout=3)"], interval: 15s, timeout: 5s, retries: 4, start_period: 30s }
   ai-gateway:
     <<: *service
     command: uvicorn --factory aigs.gateway.ai:create_app --host 0.0.0.0 --port 8081 --no-access-log
     environment: &gw { AIGS_CONTROL_URL: "http://control:8080", AIGS_DETECTION_URL: "http://detection:8083" }
     volumes: ["ai-data:/data"]
     ports: ["8081:8081"]
-    depends_on: [control, detection]
+    depends_on: &ready { control: { condition: service_healthy }, detection: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/healthz', timeout=3)"], interval: 15s, timeout: 5s, retries: 4, start_period: 30s }
   mcp-gateway:
     <<: *service
     command: uvicorn --factory aigs.gateway.mcp:create_app --host 0.0.0.0 --port 8082 --no-access-log
     environment: *gw
     volumes: ["mcp-data:/data"]
     ports: ["8082:8082"]
-    depends_on: [control, detection]
+    depends_on: *ready
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8082/healthz', timeout=3)"], interval: 15s, timeout: 5s, retries: 4, start_period: 30s }
 
 volumes: { control-data: {}, ai-data: {}, mcp-data: {} }

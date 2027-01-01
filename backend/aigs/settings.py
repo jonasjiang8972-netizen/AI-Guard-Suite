@@ -29,6 +29,8 @@ class Settings:
     idp_issuers: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_ISSUERS", ""))
     idp_jwks_urls: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_JWKS_URLS", ""))
     idp_audience: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_AUDIENCE", "aigs"))
+    # 哪些签发方给的控制台角色算数，逗号分隔。不填只认第一个
+    console_issuers: str = field(default_factory=lambda: os.environ.get("AIGS_CONSOLE_ISSUERS", ""))
     roles_claim: str = field(default_factory=lambda: os.environ.get("AIGS_ROLES_CLAIM", "roles"))
 
     # 平台令牌服务。后端用 issuer 和 MCP 网关的 /sts/jwks 校验子令牌

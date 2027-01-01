@@ -106,7 +106,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
     settings = settings or Settings()
     store = db.Store(settings)
     service.bootstrap(store)
-    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim)
+    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers)
     pool = Pool()
     sts = TokenService(settings.sts_issuer, settings.sts_ttl_seconds)
     credentials = Credentials()
@@ -252,7 +252,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             met.clear()  # 有人被吊销后重新登录，要马上记下新的登录时间
         if why := revoked(Identity(path="delegated", user_id=str(claims["sub"]), user_claims=claims, user_iat=_iat(claims)), gate["since"], gate["disabled"]):
             raise HTTPException(401, why)
-        idp = [r for r in verifier.roles(claims) if r in CONSOLE_ROLES]
+        idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
         user = {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"])}
         with store.read() as c:
             acc = access.resolve(c, user["id"], idp)
