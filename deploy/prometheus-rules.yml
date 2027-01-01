@@ -45,6 +45,11 @@ groups:
         expr: time() - aigs_audit_chain_verified_timestamp > 2 * 86400
         labels: { severity: warning }
         annotations: { summary: "租户 {{ $labels.tenant }} 两天没有校验审计链" }
+      - alert: AigsAuditPartitionLow
+        expr: max by (tenant) (aigs_audit_partition_room) < 5000000
+        for: 10m
+        labels: { severity: critical }
+        annotations: { summary: "租户 {{ $labels.tenant }} 的审计分区快写满，还能写 {{ $value }} 条。控制面没有按时建新分区，查它的日志和数据库权限" }
       - alert: AigsSiemLag
         expr: max by (tenant) (aigs_siem_lag_events) > 5000
         for: 10m

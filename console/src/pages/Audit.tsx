@@ -22,7 +22,7 @@ export function Audit({ user, arg }: { user: User; arg: string }) {
   // 打开管理员操作记录，就算看过超管的变更了
   useEffect(() => { if (tab === 'admin') api('/api/audit/seen', 'POST').catch(() => {}) }, [tab])
   // 翻页时固定在翻页那一刻的最新一条，新记录进来不会让后面几页错位
-  const list = useData(`/api/events?event_type=${tab}&limit=${size}${page > 1 ? `&before=${anchor + 1}&offset=${(page - 1) * size}` : ''}${query}`, page > 1 ? 0 : 5000)
+  const list = useData(`/api/events?event_type=${tab}&limit=${size}${page > 1 ? `&before=${anchor}&offset=${(page - 1) * size}` : ''}${query}`, page > 1 ? 0 : 5000)
   const trace = useData<any[]>(open ? `/api/traces/${open}` : null)
   const items: any[] = list.data?.items ?? []
   const search = (v: any) => {
@@ -39,10 +39,10 @@ export function Audit({ user, arg }: { user: User; arg: string }) {
   return <Card><Title>{TITLE[tab]}</Title>{tab === 'checkpoint' && <Search fields={FIELDS} onSearch={search} />}
     <div className="toolbar"><Space>{may(user, 'export') && <Button icon={<IconSafe />} loading={busy} onClick={verify}>校验完整性</Button>}</Space>
       {may(user, 'export') && !plain && <Button icon={<IconDownload />} onClick={() => download(`/api/events.csv?${query.slice(1)}`, 'audit.csv').then(() => toast('已导出，内容已脱敏')).catch(e => setError(e.message))}>导出</Button>}</div>
-    {chain && <Alert closable onClose={() => setChain(null)} style={{ marginBottom: 16 }} type={chain.running ? 'info' : chain.ok ? 'success' : 'error'} content={chain.running ? `正在后台校验，已完成 ${chain.checked.toLocaleString()} 条。可以离开这一页，结果会保留。` : chain.ok ? `完整，${chain.checked} 条记录没有被改动或删除。` : `第 ${chain.broken_at} 条附近的记录被改动或删除过，请立即保全数据库并排查。`} />}
+    {chain && <Alert closable onClose={() => setChain(null)} style={{ marginBottom: 16 }} type={chain.running ? 'info' : chain.ok ? 'success' : 'error'} content={chain.running ? `正在后台校验，已完成 ${chain.checked.toLocaleString()} 条。可以离开这一页，结果会保留。` : chain.ok ? (chain.since ? `完整，共 ${chain.checked.toLocaleString()} 条。这次校验了新写的 ${chain.fresh.toLocaleString()} 条，重查了以前的 ${chain.again.toLocaleString()} 条；其余的最早在 ${new Date(chain.since).toLocaleDateString('zh-CN')} 校验过。` : `完整，${chain.checked.toLocaleString()} 条记录没有被改动或删除。`) : `第 ${chain.broken_at} 条附近的记录被改动或删除过，请立即保全数据库并排查。`} />}
     <Failed error={error || list.error} retry={list.reload} />
     <Table rowKey="seq" loading={!list.data && !list.error} data={items} columns={plain ? admin : calls} scroll={{ x: 900 }} noDataElement={query ? '没有符合条件的记录，试试放宽条件。' : tab === 'checkpoint' ? '还没有调用经过网关。应用接入后，每次调用都会出现在这里。' : '没有记录。'}
       onRow={plain ? undefined : openRow(e => { location.hash = `#/audit/${tab}/${e.trace_id}` })}
-      pagination={{ current: page, pageSize: size, total: list.data?.total ?? 0, showTotal: n => list.data?.more ? `只显示最近 ${n.toLocaleString()} 条，请缩小条件` : `共 ${n} 条`, sizeCanChange: true, sizeOptions: [20, 50, 100], onChange: (p, n) => { if (page === 1 && items[0]) setAnchor(items[0].seq); setPage(n === size ? p : 1); setSize(n) } }} />
+      pagination={{ current: page, pageSize: size, total: list.data?.total ?? 0, showTotal: n => list.data?.more ? `只显示最近 ${n.toLocaleString()} 条，请缩小条件` : `共 ${n} 条`, sizeCanChange: true, sizeOptions: [20, 50, 100], onChange: (p, n) => { if (page === 1 && list.data) setAnchor(list.data.before); setPage(n === size ? p : 1); setSize(n) } }} />
     <Panel title="完整链路" open={!!open} onClose={() => { location.hash = `#/audit/${tab}` }}><p className="mono muted" style={{ marginBottom: 16 }}>{open}</p><Failed error={trace.error} />{trace.data && <Trace rows={trace.data} extra={e => e.has_original && <Original e={e} user={user} />} />}</Panel></Card>
 }

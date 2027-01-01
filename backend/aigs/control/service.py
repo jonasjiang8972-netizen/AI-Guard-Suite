@@ -559,7 +559,7 @@ def draft_from_alert(store, c: Connection, alert_id: str, handling: str, actor: 
         raise Problem(404, "没有这条告警")
     if handling == "review":
         raise Problem(409, "“人工研判”不是明确的处理结论，先决定放行还是拦截，再存为规则")
-    ev = c.execute(select(db.events.c.payload).where(db.events.c.id == al.event_id)).scalar()
+    ev = c.execute(select(db.events.c.payload).where(db.events.c.trace_id == al.trace_id, db.events.c.id == al.event_id)).scalar()
     ev = json.loads(ev) if ev else {}
     allow = handling == "allow_log"
     reason = f"来自告警 {alert_id}：{al.title}"

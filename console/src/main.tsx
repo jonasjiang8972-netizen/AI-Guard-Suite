@@ -105,7 +105,7 @@ function Shell({ user }: { user: User }) {
 
 function App() {
   const [me, setMe] = useState<User | null>(null), [error, setError] = useState(''), [out, setOut] = useState(false)
-  const load = () => { setError(''); api<User>('/api/me').then(setMe).catch(e => e instanceof Denied ? setOut(true) : setError(e.message)) }
+  const load = () => { setError(''); api<{ signed_in: boolean }>('/api/meta').then(async m => m.signed_in ? setMe(await api<User>('/api/me')) : setOut(true)).catch(e => e instanceof Denied ? setOut(true) : setError(e.message)) }
   useEffect(load, [])
   if (out) return <Login />
   if (me) return <Providers><Shell user={me} /></Providers>

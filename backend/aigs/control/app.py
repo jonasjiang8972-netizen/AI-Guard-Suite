@@ -138,6 +138,8 @@ def gauges(store):
         if last.get("finished_at"):
             m.CHAIN_OK.labels(t).set(int(last["ok"]))
             m.CHAIN_AT.labels(t).set(datetime.fromisoformat(last["finished_at"]).timestamp())
+        if (room := store.room(c)) is not None:
+            m.ROOM.labels(t).set(room)
         if store.settings.siem_url:
             m.SIEM_LAG.labels(t).set((c.execute(select(func.max(db.events.c.seq))).scalar() or 0) - int(store.get_kv(c, "siem_cursor", "0")))
     for task, (_, mine) in store._held.items():
@@ -180,6 +182,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
 
     reload_connectors()
     reload_keys()
+    store.extend()
     forwarder = Forwarder(store, settings.siem_url, settings.siem_token_env) if settings.siem_url else None
 
     async def find_sensitive(texts: list[str]) -> list[list[dict]]:
@@ -229,6 +232,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
 
     async def hourly():
         reload_keys()
+        await asyncio.to_thread(store.extend)
         with store.read() as c:
             ids = list(c.execute(select(db.credentials.c.id).where(db.credentials.c.status != "recycled")).scalars())
         for cid in ids:
@@ -236,11 +240,21 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         with store.write() as c:
             nhi.sweep(store, c, settings.orphan_days)
             last = store.last_verify(c)
-        if last.get("finished_at", "") < (datetime.now(UTC) - timedelta(days=1)).isoformat():
-            out = await asyncio.to_thread(store.verify_in_parts)
+        if last.get("finished_at", "") < (datetime.now(UTC) - timedelta(days=1)).isoformat() and not (daily and daily[0].is_alive()):
+            # 量大时要十几分钟，单独跑，不能让审批升级、到期回收跟着等。停机时不等它，下次接着做
+            daily[:] = [threading.Thread(target=verify_daily, daemon=True, name="verify")]
+            daily[0].start()
+
+    daily: list[threading.Thread] = []
+
+    def verify_daily():
+        try:
+            out = store.verify_in_parts()
             if out and not out["ok"]:
                 with store.write() as c:
                     nhi.notice(store, c, "审计记录被改动", "audit-chain", f"每日校验发现第 {out['broken_at']} 条附近的记录被改动或删除过，请立即保全数据库并排查", "high")
+        except Exception:
+            log.exception("审计校验出错")
 
     async def check_credential(cid: str):
         """去凭据产品核对一次：取得到吗、换过没有。值只在内存里算个指纹。"""
@@ -269,6 +283,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     @asynccontextmanager
     async def lifespan(_):
         reload_connectors()
+        app.state.hourly, app.state.loop = hourly, asyncio.get_running_loop()
         task = asyncio.create_task(sweep())
         app.state.detection = httpx.AsyncClient(
             base_url=settings.detection_url, headers={"X-AIGS-Service": settings.detection_token}, timeout=5, transport=detection_transport)
@@ -405,9 +420,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         metrics.expose(app, "control", settings.metrics_token, lambda: [gauges(a.state.store) for a in registry.apps.values()])
 
     @app.get("/api/meta")
-    def meta():
+    def meta(request: Request):
         refresh_gate()
-        return {"demo": bool(settings.demo_idp_url), "sso": sso.enabled, "token": not sso.enabled or settings.token_login, "siem": bool(forwarder)}
+        return {"demo": bool(settings.demo_idp_url), "sso": sso.enabled, "token": not sso.enabled or settings.token_login, "siem": bool(forwarder),
+                "signed_in": bool(request.headers.get(login.MARK) and sso.find(request))}
 
     if settings.demo_idp_url:
         @app.get("/api/demo/users")
@@ -1095,6 +1111,11 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             cond.append(e.c.ts < end)
         return cond
 
+    def _order(start: str, end: str) -> tuple:
+        """筛选了时间就按时间排，否则按写入顺序。混着来的话，查几天前的一小时要从最新的一条往回翻几千万条。"""
+        e = db.events
+        return (e.c.ts.desc(), e.c.seq.desc()) if start or end else (e.c.seq.desc(),)
+
     def hidden(user: dict) -> list[str]:
         """这个人不能看的记录类型。"""
         see = user["access"].scope
@@ -1117,8 +1138,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             total = c.execute(select(func.count()).select_from(select(db.events.c.seq).where(*cond).limit(MAX_COUNT + 1).subquery())).scalar()
             if before:
                 cond.append(db.events.c.seq < before)
-            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(db.events.c.seq.desc()).offset(offset).limit(limit)).all()
-        return {"total": min(total, MAX_COUNT), "more": total > MAX_COUNT, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
+            else:
+                before = (c.execute(select(func.max(db.events.c.seq))).scalar() or 0) + 1
+            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(*_order(start, end)).offset(offset).limit(limit)).all()
+        return {"total": min(total, MAX_COUNT), "more": total > MAX_COUNT, "before": before, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
 
     @app.get("/api/events.csv")
     def events_csv(
@@ -1129,7 +1152,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 "rule_name", "args_summary", "excerpt", "content_hash", "detail"]
         with store.read() as c:
             cond += within(c, user).cond(db.events)
-            rows = [json.loads(x) for x in c.execute(select(db.events.c.payload).where(db.events.c.event_type.not_in(["admin", "unmask"]), *cond).order_by(db.events.c.seq.desc()).limit(50_000)).scalars()]
+            rows = [json.loads(x) for x in c.execute(select(db.events.c.payload).where(db.events.c.event_type.not_in(["admin", "unmask"]), *cond).order_by(*_order(start, end)).limit(50_000)).scalars()]
         with store.write() as c:
             admin_event(store, c, user, "export", "events", f"导出审计记录 {len(rows)} 行（已脱敏）")
         return _csv(["时间(UTC)", "链路编号", "检查点", "应用", "Agent", "用户", "部门", "身份路径", "MCP 服务", "工具", "判定", "实际结果", "模式", "规则", "参数摘要", "片段", "原文哈希", "说明"],

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import ssl
 import sys
@@ -113,8 +114,12 @@ changes = Table(
     Column("created_at", String(32)), Column("decided_by", String(128)), Column("decided_name", String(128)),
     Column("decided_at", String(32)), Column("comment", Text),
 )
+# PostgreSQL 上审计表每段多少条（基准流量下约 5 天），迁移时定下来
+PARTITION = int(os.environ.get("AIGS_EVENTS_PARTITION", "20000000"))
+# 审计链每校验这么多条记一个位置
+MARK = 200_000
 events = Table(
-    "events", md, Column("seq", Serial, primary_key=True, autoincrement=True), Column("id", String(64), unique=True, nullable=False),
+    "events", md, Column("seq", Serial, primary_key=True, autoincrement=True), Column("id", String(64), nullable=False),
     Column("ts", String(32), index=True), Column("event_type", String(32)), Column("trace_id", String(64), index=True),
     Column("checkpoint", String(4)), Column("app_id", String(64)), Column("agent_id", String(128)), Column("user_id", String(128)),
     Column("server", String(64)), Column("tool", String(128)), Column("decision", String(16)), Column("effect", String(16)),
@@ -124,6 +129,15 @@ events = Table(
 # 审计页的每个筛选项都要有索引，否则查一个很少出现的值要扫完整张表：500 万条时超过 10 秒
 for _col in ("event_type", "app_id", "agent_id", "user_id", "server", "tool", "rule_id"):
     Index(f"ix_events_{_col}_seq", events.c[_col], events.c.seq)
+# 判定、结果和检查点里只有少见的值需要索引：常见的值很快就能凑满一页，全都建索引只会拖慢写入
+RARE = {"effect": "effect <> 'passed'", "decision": "decision <> 'allow'", "checkpoint": "checkpoint = 'C0'"}
+for _col, _when in RARE.items():
+    Index(f"ix_events_{_col}_rare", events.c[_col], events.c.seq, postgresql_where=text(_when), sqlite_where=text(_when))
+# 已经校验过的每一段：从哪到哪、首尾哈希、条数、什么时候校验的。带签名，改库的人伪造不了
+chain_marks = Table(
+    "chain_marks", md, Column("seq", BigInteger, primary_key=True, autoincrement=False), Column("start", BigInteger, nullable=False), Column("start_hash", String(64)), Column("hash", String(64)),
+    Column("n", Integer), Column("checked_at", String(32)), Column("sig", String(64)),
+)
 # 总览和“员工与 Agent”页用的每日汇总，写审计时一起更新，不用每次打开页面都去数原始记录
 event_daily = Table(
     "event_daily", md, *(Column(k, String(n), primary_key=True) for k, n in (("day", 10), ("checkpoint", 4), ("decision", 16), ("effect", 16), ("app_id", 64), ("agent_id", 128), ("server", 64))),
@@ -342,6 +356,7 @@ class Store:
         self.lock = threading.RLock()
         self.node = uuid.uuid4().hex[:12]
         self._held: dict[str, tuple[float, bool]] = {}
+        self._written = 0  # 上次检查分区之后写了多少条
         self.usual: dict = {}  # 每个 Agent、应用平时的用量，见 nhi._usual
         if check:
             auto = os.environ.get("AIGS_AUTO_MIGRATE", "" if self.pg else "true").lower() == "true"
@@ -397,7 +412,8 @@ class Store:
 
     def append_events(self, c: Connection, batch: list[dict]) -> list[dict]:
         """写入审计链：每条记录的哈希包含上一条的哈希，中间改一条或删一条都能校验出来。返回真正写进去的，重复上报的不算。"""
-        known = set(c.execute(select(events.c.id).where(events.c.id.in_([e["id"] for e in batch]))).scalars())
+        # 同一条重复上报时，编号和时间都一样。按时间查重：时间的索引是递增的，老的段一眼就能排除；按随机编号查要翻遍每一段
+        known = set(c.execute(select(events.c.id).where(events.c.ts.in_({e["ts"] for e in batch if e.get("ts")}))).scalars())
         fresh = []
         for e in batch:
             if e["id"] not in known:
@@ -418,6 +434,11 @@ class Store:
             rows.append({**{k: e.get(k) for k in INDEXED}, "payload": payload, "prev_hash": last, "hash": h})
             last = h
         insert_many(c, events, rows)
+        if self.pg and (written := self._written + len(rows)) >= PARTITION // 4:
+            self._extend(c)  # 每小时也会检查一次；这里防的是突然来了特别多
+            written = 0
+        if self.pg:
+            self._written = written
         # 记住链尾，删掉最后几条也能发现
         self.set_kv(c, "chain_count", str(int(self.get_kv(c, "chain_count", "0")) + len(rows)))
         return fresh
@@ -449,21 +470,106 @@ class Store:
                 state["broken_at"] = state["seq"] + 1
         return {"ok": state["broken_at"] is None, "checked": state["checked"], "broken_at": state["broken_at"]}
 
-    def verify_in_parts(self) -> dict:
-        """记录多时在后台分段校验，每段一个短事务。结果存起来给页面和监控看。"""
+    def _sign(self, m: dict) -> str:
+        return keyed_hash(self.hash_key, "mark|" + "|".join(str(m[k]) for k in ("start", "start_hash", "seq", "hash", "n", "checked_at")))
+
+    def put_mark(self, c: Connection, m: dict):
+        c.execute(delete(chain_marks).where(chain_marks.c.seq == m["seq"]))
+        c.execute(insert(chain_marks).values(**m, sig=self._sign(m)))
+
+    def marks(self, c: Connection) -> list[dict]:
+        """从链的起点开始、首尾相接、签名正确的那些段。中间断开的，后面的都不算，重新校验。"""
+        out, seq, last = [], None, self.get_kv(c, "chain_anchor")
+        for r in c.execute(select(chain_marks).order_by(chain_marks.c.seq)):
+            m = dict(r._mapping)
+            sig = m.pop("sig")
+            if sig != self._sign(m) or m["start_hash"] != last or seq is not None and m["start"] != seq:
+                break
+            out.append(m)
+            seq, last = m["seq"], m["hash"]
+        return out
+
+    def check_mark(self, m: dict, held: str = "") -> int | None:
+        """重新校验一段，返回第一条对不上的序号，没有就是空。"""
+        state = {"checked": 0, "seq": m["start"], "hash": m["start_hash"], "broken_at": None}
+        while state["checked"] < m["n"] and (not held or self.lease(held, 60)):
+            with self.read() as c:
+                more = self._verify_part(c, state, min(5000, m["n"] - state["checked"]))
+            if state["broken_at"] is not None:
+                return state["broken_at"]
+            if not more:
+                break
+        return None if (state["seq"], state["hash"], state["checked"]) == (m["seq"], m["hash"], m["n"]) else state["seq"] + 1
+
+    def verify_in_parts(self, again: float = 1 / 30) -> dict:
+        """记录多时在后台分段校验，每段一个短事务。结果存起来给页面和监控看。
+
+        新写的全部校验；以前校验过的，每次重查其中一部分（默认三十分之一，最久没查的先查），所以每天做一次，30 天内每条都会再查一遍。
+        """
         with self.read() as c:
-            state = {"checked": 0, "seq": 0, "hash": self.get_kv(c, "chain_anchor"), "broken_at": None}
-        began, more = now_iso(), True
+            marks = self.marks(c)
+            anchor = self.get_kv(c, "chain_anchor")
+        state = {"checked": 0, "seq": marks[-1]["seq"] if marks else 0, "hash": marks[-1]["hash"] if marks else anchor, "broken_at": None}
+        began, held, more, todo, fresh, old = now_iso(), sum(m["n"] for m in marks), True, 0, [], []
+        begin, tell = {"start": state["seq"], "start_hash": state["hash"], "done": 0}, 0.0
         while more and self.lease("chain", 60):
             with self.read() as c:
                 more = self._verify_part(c, state)
-            self._save_verify({"running": True, "checked": state["checked"], "started_at": began, "updated_at": now_iso()})
+            if more and state["checked"] - begin["done"] >= MARK:
+                m = {"start": begin["start"], "start_hash": begin["start_hash"], "seq": state["seq"], "hash": state["hash"], "n": state["checked"] - begin["done"], "checked_at": now_iso()}
+                with self.write() as c:
+                    self.put_mark(c, m)
+                fresh.append(m)
+                begin = {"start": state["seq"], "start_hash": state["hash"], "done": state["checked"]}
+            if time.monotonic() > tell:  # 几秒记一次进度，不和写审计抢锁
+                tell = time.monotonic() + 3
+                self._save_verify({"running": True, "checked": held + state["checked"], "started_at": began, "updated_at": now_iso()})
         if more:
             return {}  # 正在归档，或别的实例在校验
         with self.read() as c:
-            out = self._verdict(c, state) | {"running": False, "started_at": began, "finished_at": now_iso()}
+            out = self._verdict(c, {**state, "checked": held + state["checked"]})
+        if out["ok"]:
+            old = sorted(marks, key=lambda m: m["checked_at"])
+            for m in old[:math.ceil(len(old) * again)]:
+                bad = self.check_mark(m, "chain")
+                if bad is not None:
+                    with self.read() as c:
+                        if not [x for x in self.marks(c) if x == m]:
+                            return {}  # 校验到一半，这一段被归档了
+                    out |= {"ok": False, "broken_at": bad}
+                    break
+                todo += m["n"]
+                m["checked_at"] = now_iso()
+                with self.write() as c:
+                    self.put_mark(c, m)
+                self._save_verify({"running": True, "checked": out["checked"], "started_at": began, "updated_at": now_iso()})
+        out |= {"running": False, "started_at": began, "finished_at": now_iso(), "fresh": state["checked"], "again": todo, "since": min((m["checked_at"] for m in [*marks, *fresh]), default=began)}
         self._save_verify(out)
         return out
+
+    def extend(self) -> int:
+        """提前建好后面的分区。放着不管，几天后写满就写不进去了。"""
+        if not self.pg:
+            return 0
+        with self.write() as c:
+            return self._extend(c)
+
+    def _extend(self, c: Connection) -> int:
+        last = c.execute(select(func.max(events.c.seq))).scalar() or 0
+        return c.execute(text(f"select {self._fn('aigs_extend_events')}(:n)"), {"n": last}).scalar()
+
+    def drop_empty(self, c: Connection, upto: int) -> int:
+        """归档之后，整段都空了的分区直接删掉，空间马上还给系统。"""
+        return c.execute(text(f"select {self._fn('aigs_drop_events')}(:n)"), {"n": upto}).scalar() if self.pg else 0
+
+    def room(self, c: Connection) -> int | None:
+        """还能写多少条。"""
+        if not self.pg:
+            return None
+        return c.execute(text(f"select max(hi) from {self._fn('event_parts')}")).scalar() - (c.execute(select(func.max(events.c.seq))).scalar() or 0)
+
+    def _fn(self, name: str) -> str:
+        return f'"{self.schema}".{name}' if self.schema else name
 
     def _save_verify(self, v: dict):
         with self.write() as c:
