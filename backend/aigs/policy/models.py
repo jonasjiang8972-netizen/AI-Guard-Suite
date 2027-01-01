@@ -152,3 +152,5 @@ class Bundle(BaseModel):
     agents: list[Agent] = []
     servers: list[Server] = []
     rules: list[Rule] = []
+    # 影子运行中的候选版本：只记录，不生效
+    shadow: list[Rule] = []

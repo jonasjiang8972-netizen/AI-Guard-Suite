@@ -35,6 +35,7 @@ from ..policy.evaluate import (
 from ..policy.fingerprint import fingerprint
 from ..policy.models import Agent, Server, Tool
 from .runtime import Runtime, summarize_hits
+from .shadow import observing
 from .slots import Slots
 
 MODERN = "2026-07-28"
@@ -193,9 +194,12 @@ class MCPGateway:
     def _builtin(self, rule_id: str, c: "Call", label: str) -> tuple[dict, bool]:
         """内置规则（未登记、影子 Agent、默认拒绝等）命中。规则缺失时按阻断处理。"""
         rule = self.rt.policy.builtin.get(rule_id)
+        c.builtin_hits[rule_id] = label
         if rule and not rule.enabled:
             return {}, False
         mode = mode_of(rule, c.ctx) if rule else "block"
+        if mode == "block":
+            c.builtin_enforced.add(rule_id)
         return {
             "rule_id": rule_id, "rule_name": rule.name if rule else rule_id, "rule_version": rule.version if rule else 0, "mode": mode,
             "action": "deny", "enforced": mode == "block", "severity": rule.severity if rule else "high", "count": 1,
@@ -243,6 +247,14 @@ class MCPGateway:
             return rpc_error(None, -32600, "缺少请求编号", 400)
         if method not in FORWARD:
             return rpc_error(body["id"], -32601, f"网关暂不支持 {method}", 404 if c.modern else 200, c.out_headers)
+        try:
+            return await self._dispatch(c)
+        finally:
+            if method == "tools/call":
+                self.rt.shadow.builtin(c.ctx, c.trace, c.builtin_hits, c.builtin_enforced)
+
+    async def _dispatch(self, c: "Call") -> Response:
+        body, method = c.body, c.body["method"]
         if refusal := self._admit(c):
             return refusal
         try:
@@ -369,7 +381,7 @@ class MCPGateway:
         octx = Ctx(**{**c.ctx.__dict__, "destination": c.tool.destination if outbound else ""})
         detected, failure = None, ""
         try:
-            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.rules, "C4", octx))
+            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", octx))
             detected = slots.localize(data["items"])
         except DetectionUnavailable as e:
             failure = str(e)
@@ -384,6 +396,9 @@ class MCPGateway:
         else:
             g = evaluate_grants(self.rt.policy.rules, c.ctx, args)
             decision, rule, reason = g.decision, g.rule, g.reason
+            deny = self.rt.policy.builtin.get("c2.default-deny")
+            live_mode = mode_of(rule, c.ctx) if rule else mode_of(deny, c.ctx) if deny and deny.enabled else "observe" if deny else "block"
+            self.rt.shadow.grants(c.ctx, c.trace, args, {"allow": "pass", "confirm": "confirm", "deny": "stop"}[decision] if live_mode == "block" else "pass")
         if decision == "allow":
             self._event(c, "C2", "allow", "passed", rule_id=rule.id, rule_name=rule.name, rule_version=rule.version,
                         mode=mode_of(rule, c.ctx), detail=reason, latency_ms=ms(), **common)
@@ -414,6 +429,7 @@ class MCPGateway:
             self._event(c, "C4", "allow", "fail_open", detail=failure, detection_status="unavailable", destination=octx.destination, **common)
         elif outbound:
             res = apply_content(self.rt.policy.rules, "C4", octx, texts, detected)
+            self.rt.shadow.content("C4", octx, c.trace, texts, detected, res.hits)
             denied = RANK[res.action] >= RANK["strip"]
             focus = next((i for i, d in enumerate(detected) if d["findings"]), 0)
             eid = self._event(
@@ -467,9 +483,9 @@ class MCPGateway:
 
     # ---------- C3 ----------
 
-    def _filter(self, c: "Call", result: dict) -> list[dict]:
+    def _filter(self, c: "Call", result: dict, rules: list) -> list[dict]:
         hits = []
-        for r in self.rt.policy.rules:
+        for r in rules:
             if r.kind != "field_filter" or not scope_matches(r.scope, c.ctx):
                 continue
             mode = mode_of(r, c.ctx)
@@ -515,14 +531,22 @@ class MCPGateway:
         result = msg["result"]
         if not isinstance(result, dict):
             return None
-        field_hits = self._filter(c, result) if c.tool_name else []
+        if c.tool_name:
+            for r in self.rt.shadow.rules("field_filter"):
+                if self.rt.shadow.covers(r, c.ctx):
+                    # 在裁剪之前判断，并强制只看不改
+                    seen = self._filter(c, result, [observing(r)]) if r.enabled else []
+                    c.shadow_fields.append((r, [{**h, "enforced": mode_of(r, c.ctx) == "block"} for h in seen]))
+        field_hits = self._filter(c, result, self.rt.policy.rules) if c.tool_name else []
+        for r, seen in c.shadow_fields:
+            self.rt.shadow.judge(r, c.ctx, c.trace, seen, field_hits)
         slots = Slots(result, envelope=True)
         texts = slots.values
         untrusted = c.server.untrusted_content or c.server.external
         detectors = ["sensitive", "injection", "indirect"] if untrusted or not c.tool_name else ["sensitive"]
         joined = self.rt.audit.content_hash("\n".join(texts))
         try:
-            data = await self.rt.detection.detect(slots.texts, detectors, keywords_of(self.rt.policy.rules, "C3", c.ctx))
+            data = await self.rt.detection.detect(slots.texts, detectors, keywords_of(self.rt.policy.all_rules, "C3", c.ctx))
             slots.localize(data["items"])
         except DetectionUnavailable as e:
             closed = bool(c.tool and c.tool.on_failure == "closed")
@@ -530,6 +554,8 @@ class MCPGateway:
                               detection_status="unavailable", detail=str(e), content_hash=joined)
             return self.refuse(c, eid, UNAVAILABLE_TEXT) if closed else None
         res = apply_content(self.rt.policy.rules, "C3", c.ctx, texts, data["items"])
+        if not quiet:
+            self.rt.shadow.content("C3", c.ctx, c.trace, texts, data["items"], res.hits)
         hits = field_hits + res.hits
         if quiet and not hits:
             return None
@@ -579,6 +605,9 @@ class Call:
         self.tool: Tool | None = None
         self.tool_name = ""
         self.args_summary = ""
+        self.builtin_hits: dict[str, str] = {}
+        self.builtin_enforced: set[str] = set()
+        self.shadow_fields: list = []
         self.args_hash = ""
         self.ctx = Ctx(
             app=self.agent.app_id if self.agent else "", agent=self.agent.id if self.agent else "", server=self.server_id,

@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select, update
 
+from ..bench.sandbox import Pool, SandboxError
 from ..common import now_iso, resolve_credential, sha256
 from ..identity import IdentityError, TokenVerifier, is_agent_token
 from ..policy.fingerprint import fingerprint
@@ -47,7 +48,41 @@ class RuleIn(Reason):
 
 
 class Rollback(Reason):
-    version: int
+    version: int | None
+
+
+class Target(BaseModel):
+    version: int | None
+
+
+class Waive(Reason):
+    id: str
+
+
+class SandboxIn(BaseModel):
+    waive: list[Waive] = Field([], max_length=50)
+    rerun_of: str = ""
+
+
+class SampleIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    expect: str = Field(pattern="^(stop|pass|confirm)$")
+    input: dict
+
+
+class Window(BaseModel):
+    start: str
+    end: str
+
+
+class Revoke(Reason):
+    items: list[dict] = Field(min_length=1, max_length=200)
+
+
+class Handle(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=200)
+    handling: str = Field("", pattern="^(allow_log|review|block|)$")  # 留空表示采纳各自的建议
+    note: str = Field("", max_length=500)
 
 
 class AlertPatch(BaseModel):
@@ -71,6 +106,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     store = db.Store(settings)
     service.bootstrap(store)
     verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim)
+    pool = Pool()
     forwarder = Forwarder(store, settings.siem_url, settings.siem_token_env) if settings.siem_url else None
 
     async def sweep():
@@ -94,6 +130,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             forwarder.start()
         yield
         task.cancel()
+        pool.stop()
         if forwarder:
             forwarder.stop_flag.set()
         await app.state.detection.aclose()
@@ -210,13 +247,14 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             admin_event(store, c, user, "export", "assets", f"导出资产清单 {len(rows)} 行")
         return _csv(["类型", "编号", "名称", "负责人", "数据级别", "模型", "工具或可用服务", "状态"], rows, "assets.csv")
 
-    def _csv(head, rows, name) -> Response:
+    def _csv(head, rows, name, intro=()) -> Response:
         def safe(v):
             # 防止单元格内容被表格软件当公式执行
             v = "" if v is None else str(v)
             return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
         buf = io.StringIO()
         w = csv.writer(buf)
+        w.writerows([safe(x) for x in r] for r in intro)
         w.writerow(head)
         w.writerows([safe(x) for x in r] for r in rows)
         return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"content-disposition": f'attachment; filename="{name}"'})
@@ -427,7 +465,9 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             out = []
             for row in c.execute(select(db.rules).order_by(db.rules.c.id)).all():
                 v = service.get_version(c, row.id, row.active_version or row.latest_version)
+                latest = service.get_version(c, row.id, row.latest_version)
                 out.append({**v.doc, "version": v.version, "active": row.active_version is not None, "latest_version": row.latest_version, "source": v.source,
+                            "in_progress": {"version": latest.version, "stage": latest.stage} if latest.stage in ("draft", "tested", "shadow", "submitted") else None,
                             "pending_change": pend.get(row.id), "false_positives": fp.get(row.id) or 0, **hits.get(row.id, {"hits": 0, "enforced": 0})})
             return out
 
@@ -443,6 +483,162 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         rule = Rule(**body.rule)
         with store.write() as c:
             return service.propose(store, c, rule, user, body.reason)
+
+    def _sandbox(c, rule_id: str, version: int, waive: list[dict], compare: list[dict] = ()) -> dict:
+        try:
+            return pool.run({**service.sandbox_job(c, rule_id, version, waive), "compare": list(compare)})
+        except SandboxError as e:
+            raise Problem(503, str(e)) from e
+
+    @app.post("/api/rules/{rule_id}/versions/{version}/sandbox")
+    def sandbox(rule_id: str, version: int, body: SandboxIn, user: dict = Depends(need(SECADMIN))):
+        waive = [w.model_dump() for w in body.waive]
+        with store.read() as c:
+            service.need_version(c, rule_id, version)
+            if body.rerun_of:
+                old = c.execute(select(db.reports).where(db.reports.c.id == body.rerun_of, db.reports.c.rule_id == rule_id, db.reports.c.version == version)).first()
+                if not old:
+                    raise Problem(404, "没有这份报告")
+                waive = old.doc["waive"]
+            result = _sandbox(c, rule_id, version, waive)
+        with store.write() as c:
+            rid = service.save_report(store, c, rule_id, version, result, user, "gate", waive, body.rerun_of)
+            return _report(c, rid)
+
+    def _report(c, rid: str) -> dict:
+        r = c.execute(select(db.reports).where(db.reports.c.id == rid)).first()
+        if not r:
+            raise Problem(404, "没有这份报告")
+        d = dict(r._mapping)
+        return {**d.pop("doc"), **d}
+
+    @app.get("/api/reports/{rid}")
+    def report(rid: str, user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            return _report(c, rid)
+
+    @app.get("/api/reports/{rid}/export")
+    def report_csv(rid: str, user: dict = Depends(need(SECADMIN, AUDITOR))):
+        with store.write() as c:
+            d = _report(c, rid)
+            admin_event(store, c, user, "export", f"report:{rid}", "导出沙箱测试报告")
+        head = [["规则", f"{d['rule_id']} 版本 {d['version']}"], ["结论", "通过" if d["status"] == "passed" else "未通过"], ["档位", "A 档：模拟工具，只记录意图，没有真实执行"], ["隔离", d["isolation"]],
+                ["沙箱启动", d["started_at"]], ["沙箱销毁", d["destroyed_at"]], ["样本库版本", d["library_version"]], ["命中率", d["hit_rate"]], ["误拦率", d["false_rate"]], *[["说明", n] for n in d["notes"]], []]
+        text = {"stop": "拦截", "pass": "放行", "confirm": "要求确认", "guarded": "拦截或要求确认", "log": "只记录", "error": "出错"}
+        rows = [[r["id"], r["name"], r["group"], "是" if r["control"] else "", text[r["expect"]], text[r["got"]], "对" if r["ok"] else "错", r["waived"], r["detail"]] for r in d["rows"]]
+        return _csv(["编号", "样本", "分组", "对照", "应有结果", "实际结果", "是否正确", "豁免原因", "说明"], rows, f"sandbox-{rid}.csv", head)
+
+    @app.get("/api/rules/{rule_id}/samples")
+    def list_samples(rule_id: str, user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            return [dict(r._mapping) for r in c.execute(select(db.samples).where(db.samples.c.rule_id == rule_id).order_by(db.samples.c.created_at))]
+
+    @app.post("/api/rules/{rule_id}/samples")
+    def add_sample(rule_id: str, body: SampleIn, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            row = c.execute(select(db.rules).where(db.rules.c.id == rule_id)).first()
+            if not row:
+                raise Problem(404, "没有这条规则")
+            kind = service.get_version(c, rule_id, row.latest_version).doc["kind"]
+            shape = {"content": {"text"}, "tool_grant": {"tool", "args", "roles", "claims", "agent"}, "field_filter": {"tool", "result"}}.get(kind)
+            types = {"text": str, "tool": str, "args": dict, "roles": list, "claims": dict, "agent": bool, "result": dict}
+            if not shape:
+                raise Problem(409, "内置规则的样本是固定的，不能追加")
+            if not body.input or set(body.input) - shape or any(not isinstance(v, types[k]) for k, v in body.input.items()) or kind == "content" and not body.input.get("text"):
+                raise Problem(422, f"这类规则的样本只能包含：{'、'.join(sorted(shape))}")
+            if len(json.dumps(body.input)) > 20_000:
+                raise Problem(422, "单条样本不能超过 2 万字符")
+            if (c.execute(select(func.count()).select_from(db.samples).where(db.samples.c.rule_id == rule_id)).scalar() or 0) >= 200:
+                raise Problem(409, "每条规则最多 200 条样本")
+            sid = "my-" + secrets.token_hex(4)
+            c.execute(db.samples.insert().values(id=sid, rule_id=rule_id, name=body.name, expect=body.expect, input=body.input, author_name=user["name"], created_at=now_iso()))
+            admin_event(store, c, user, "sample.add", rule_id, f"{sid} {body.name}")
+        return {"id": sid}
+
+    @app.delete("/api/rules/{rule_id}/samples/{sid}")
+    def del_sample(rule_id: str, sid: str, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            if c.execute(db.samples.delete().where(db.samples.c.rule_id == rule_id, db.samples.c.id == sid)).rowcount == 0:
+                raise Problem(404, "没有这条样本")
+            admin_event(store, c, user, "sample.delete", rule_id, sid)
+        return {"ok": True}
+
+    @app.post("/api/rules/{rule_id}/versions/{version}/shadow")
+    def shadow(rule_id: str, version: int, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            service.start_shadow(store, c, rule_id, version, user)
+        return {"ok": True}
+
+    @app.get("/api/rules/{rule_id}/versions/{version}/shadow")
+    def shadow_stats(rule_id: str, version: int, user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            return service.shadow_stats(c, rule_id, version)
+
+    @app.post("/api/rules/{rule_id}/versions/{version}/submit")
+    def submit(rule_id: str, version: int, body: Reason, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            return {"change_id": service.submit(store, c, rule_id, version, user, body.reason)}
+
+    @app.post("/api/rules/{rule_id}/versions/{version}/withdraw")
+    def withdraw(rule_id: str, version: int, body: Reason, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            service.withdraw(store, c, rule_id, version, user, body.reason)
+        return {"ok": True}
+
+    @app.get("/api/bench")
+    def bench(user: dict = Depends(need(*READERS))):
+        """正在走流程的版本。"""
+        v = db.rule_versions
+        with store.read() as c:
+            out = []
+            for r in c.execute(select(v).where(v.c.stage.in_(["draft", "tested", "shadow", "submitted"])).order_by(v.c.created_at.desc())).all():
+                rep = c.execute(select(db.reports.c.status, db.reports.c.started_at).where(db.reports.c.id == r.report_id)).first()
+                out.append({"rule_id": r.rule_id, "version": r.version, "name": r.doc["name"], "stage": r.stage, "source": r.source, "author_name": r.author_name, "created_at": r.created_at, "reason": r.reason,
+                            "report": dict(rep._mapping) if rep else None, "shadow": service.shadow_stats(c, r.rule_id, r.version)["total"] if r.shadow_from else None})
+            return out
+
+    @app.get("/api/rules/{rule_id}/timeline")
+    def timeline(rule_id: str, user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            return [dict(r._mapping) for r in c.execute(select(db.activations).where(db.activations.c.rule_id == rule_id).order_by(db.activations.c.n.desc()))]
+
+    @app.post("/api/rules/revoke-preview")
+    def revoke_preview(body: Window, user: dict = Depends(need(SECADMIN))):
+        with store.read() as c:
+            return service.revoke_plan(c, body.start, body.end)
+
+    @app.post("/api/rules/revoke")
+    def revoke(body: Revoke, user: dict = Depends(need(SECADMIN))):
+        """按时间批量撤回：每条规则各记一次打标，全部成功或全部不动。"""
+        batch = secrets.token_hex(6)
+        with store.write() as c:
+            for i in body.items:
+                version = i.get("version")
+                if not isinstance(i.get("rule_id"), str) or not (version is None or isinstance(version, int)):
+                    raise Problem(422, "撤回清单的格式不正确")
+                service.rollback(store, c, i["rule_id"], version, user, body.reason, batch)
+        return {"batch": batch, "changed": len(body.items)}
+
+    @app.post("/api/rules/{rule_id}/rollback-check")
+    def rollback_check(rule_id: str, body: Target, user: dict = Depends(need(SECADMIN))):
+        """回退前检查：连带影响，加上用同一套样本对比现在的版本和目标版本。"""
+        with store.read() as c:
+            out = service.rollback_impact(c, rule_id, body.version)
+            now = _sandbox(c, rule_id, out["from"], []) if out["from"] else None
+            # 两个版本各自生成的样本不一样，必须拿现在这个版本的整套样本去跑目标版本，才看得出丢了哪些保护
+            keys = ("id", "name", "group", "control", "expect", "input")
+            then = _sandbox(c, rule_id, body.version, [], [{k: r[k] for k in keys} for r in now["rows"]] if now else []) if body.version else None
+        out["regressions"], out["elapsed_ms"] = [], sum(x["elapsed_ms"] for x in (now, then) if x)
+        if then:
+            compared = then.pop("compared")
+            lost = [new for old, new in zip(now["rows"] if now else [], compared, strict=True) if old["ok"] and not new["ok"]]
+            same = lambda r: (r["expect"], json.dumps(r["input"], sort_keys=True))  # noqa: E731
+            seen = {same(r) for r in compared}
+            lost += [r for r in then["rows"] if not r["ok"] and r["control"] and same(r) not in seen]
+            out["regressions"] = [{k: r[k] for k in ("id", "name", "expect", "got")} for r in lost]
+            with store.write() as c:
+                out["report_id"] = service.save_report(store, c, rule_id, body.version, then, user, "rollback", [])
+        return out
 
     @app.post("/api/rules/observe-all")
     def observe_all(body: Reason, user: dict = Depends(need(SECADMIN, SYSADMIN))):
@@ -468,7 +664,10 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             for ch in c.execute(select(db.changes).order_by(db.changes.c.created_at.desc()).limit(200)).all():
                 new = service.get_version(c, ch.rule_id, ch.version)
                 old = service.get_version(c, ch.rule_id, new.previous)
-                out.append({**dict(ch._mapping), "rule_name": new.doc["name"], "new": new.doc, "old": old.doc if old else None})
+                rep = c.execute(select(db.reports).where(db.reports.c.id == new.report_id)).first()
+                out.append({**dict(ch._mapping), "rule_name": new.doc["name"], "version_author": new.author, "source": new.source,
+                            "report": {"id": rep.id, "status": rep.status, **{k: rep.doc[k] for k in ("hit_rate", "false_rate", "waive", "notes")}, "total": len(rep.doc["rows"])} if rep else None,
+                            "shadow": service.shadow_stats(c, ch.rule_id, ch.version)["total"] if new.shadow_from else None, "new": new.doc, "old": old.doc if old else None})
             return out
 
     @app.post("/api/changes/{change_id}/decision")
@@ -485,11 +684,30 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
         if status:
             q = q.where(db.alerts.c.status == status)
         with store.read() as c:
-            return [dict(r._mapping) for r in c.execute(q)]
+            return [{**dict(r._mapping), "history": service.history(c, r.signature) if r.status in ("open", "reviewing") else None} for r in c.execute(q).all()]
+
+    @app.post("/api/alerts/handle")
+    def handle_alerts(body: Handle, user: dict = Depends(need(OPERATOR, SECADMIN))):
+        """一键采纳建议，或改成别的处理。可以批量；任何一条不允许就整批不动。"""
+        with store.write() as c:
+            for i in body.ids:
+                row = c.execute(select(db.alerts.c.suggestion).where(db.alerts.c.id == i)).first()
+                service.handle_alert(store, c, i, body.handling or (row.suggestion if row else ""), user, body.note, SECADMIN in user["roles"])
+        return {"handled": len(body.ids)}
+
+    @app.post("/api/alerts/{alert_id}/rule")
+    def alert_rule(alert_id: str, body: dict, user: dict = Depends(need(OPERATOR, SECADMIN))):
+        handling = body.get("handling")
+        if handling not in service.HANDLING:
+            raise Problem(422, "处理方式不正确")
+        with store.write() as c:
+            return service.draft_from_alert(store, c, alert_id, handling, user)
 
     @app.patch("/api/alerts/{alert_id}")
     def patch_alert(alert_id: str, body: AlertPatch, user: dict = Depends(need(OPERATOR, SECADMIN))):
         with store.write() as c:
+            if c.execute(select(db.alerts.c.risk).where(db.alerts.c.id == alert_id)).scalar() == "high" and SECADMIN not in user["roles"]:
+                raise Problem(403, "高风险告警由安全管理员处理")
             if c.execute(update(db.alerts).where(db.alerts.c.id == alert_id).values(status=body.status, note=body.note, handled_by=user["name"])).rowcount == 0:
                 raise Problem(404, "没有这条告警")
             admin_event(store, c, user, "alert.handle", alert_id, f"{body.status} {body.note}".strip())
