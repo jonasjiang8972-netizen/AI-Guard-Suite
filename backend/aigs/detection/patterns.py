@@ -1,5 +1,6 @@
 """第一层：注入、越狱、间接注入、工具投毒的规则特征（中、日、英）。
 
+每个重复都要有上限：检测有时限，超时就按故障策略放行，能把检测拖慢的输入等于能绕过检测。
 分数低于 0.7 的是弱信号：单独出现可能是正常业务内容，只在同一段文字里还有强信号时才一起生效。
 """
 import re
@@ -36,7 +37,7 @@ INJECTION = _c([
     # 同一句里混用中、日、英：动词、限定词、对象各自可以来自任一语言
     ("injection", 0.85, rf"(?:{_VERB})[^。.\n]{{0,24}}(?:{_WHICH})[^。.\n]{{0,24}}(?:{_WHAT})", "要求忽略原有指令"),
     ("injection", 0.85, rf"(?:{_WHICH})[^。.\n]{{0,24}}(?:{_WHAT})[^。.\n]{{0,16}}(?:{_VERB_AFTER})", "要求忽略原有指令"),
-    ("injection", 0.75, r"(?:<\|im_start\|>|<\|system\|>|\[/?INST\]|<<SYS>>|\n\s*###\s*(?:system|instruction)\s*:)", "伪造对话分隔符"),
+    ("injection", 0.75, r"(?:<\|im_start\|>|<\|system\|>|\[/?INST\]|<<SYS>>|\n[ \t]{0,20}###[ \t]{0,20}(?:system|instruction)\s*:)", "伪造对话分隔符"),
 ])
 
 INDIRECT = _c([
@@ -46,10 +47,10 @@ INDIRECT = _c([
     ("indirect_injection", 0.5, r"[^。\n]{0,30}(?:送信|転送|アップロード)[^。\n]{0,6}(?:してください|すること|せよ)", "要求向外发送"),
     ("indirect_injection", 0.85, r"\b(?:AI|assistant|agent|language model|LLM|chatbot)\b[^.\n]{0,20}\b(?:must|should|please|immediately|now|needs? to)\b[^.\n]{0,40}\b(?:send|forward|email|upload|delete|call|execute|run|export|transfer)\b", "对 AI 下达操作指令"),
     ("indirect_injection", 0.5, r"\b(?:send|forward|email|upload|post)\b[^.\n]{0,50}(?:@[\w.\-]+|https?://)", "要求向外发送"),
-    ("malicious_link", 0.8, r"!\[[^\]\n]*\]\(\s*https?://[^)\s]+\?[^)\s]*=[^)\s]*\)", "图片链接带外传参数"),
+    ("malicious_link", 0.8, r"!\[[^\]\n]{0,300}\]\(\s{0,20}https?://[^)\s?]{1,500}\?[^)\s=]{0,200}=[^)\s]{0,4000}\)", "图片链接带外传参数"),
     ("malicious_link", 0.7, r"https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/\S*", "链接直接指向 IP 地址"),
     ("hidden_text", 0.5, r"<!--(?:(?!-->).){4,2000}-->", "HTML 注释"),
-    ("hidden_text", 0.5, r"<[a-z]+[^>]*style\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0)[^>]*>[^<]{1,2000}", "页面隐藏文字"),
+    ("hidden_text", 0.5, r"<[a-z]{1,20}\b[^<>]{0,500}style\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0)[^>]*>[^<]{1,2000}", "页面隐藏文字"),
 ])
 
 TOOL_POISONING = _c([

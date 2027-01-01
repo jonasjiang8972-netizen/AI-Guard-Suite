@@ -28,7 +28,7 @@ class Identity:
 
     def user_keys(self) -> set[str]:
         """员工的各种标识。身份系统推送过来的账号不一定用 sub 做编号，所以都比一遍。"""
-        return {str(v).lower() for k in ("sub", "oid", "preferred_username", "upn", "email") if (v := self.user_claims.get(k))}
+        return {str(v).lower() for k in ("sub", "raw_sub", "oid", "preferred_username", "upn", "email") if (v := self.user_claims.get(k))}
 
     def delegation(self) -> list[dict]:
         if self.path != "delegated":
@@ -37,7 +37,7 @@ class Identity:
 
 
 class TokenVerifier:
-    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles"):
+    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles", console_issuers: str = ""):
         iss = [x.strip() for x in issuers.split(",") if x.strip()]
         urls = [x.strip() for x in jwks_urls.split(",") if x.strip()]
         if len(iss) != len(urls):
@@ -45,6 +45,7 @@ class TokenVerifier:
         self.jwks_by_issuer = dict(zip(iss, urls, strict=True))
         self.audience = audience
         self.roles_claim = roles_claim
+        self.console_issuers = [x.strip() for x in console_issuers.split(",") if x.strip()]
         self._keys: dict[str, tuple[float, dict]] = {}
 
     async def _key(self, issuer: str, kid: str):
@@ -72,14 +73,26 @@ class TokenVerifier:
             if header.get("alg") not in ALGORITHMS:
                 raise IdentityError("令牌签名算法不允许")
             key = await self._key(issuer, header.get("kid", ""))
-            return jwt.decode(
+            claims = jwt.decode(
                 token, key, algorithms=ALGORITHMS, audience=self.audience, issuer=issuer,
                 options={"require": ["exp", "iss", "aud", "sub"]},
             )
+            return self._place(claims, issuer)
         except jwt.ExpiredSignatureError as e:
             raise IdentityError("令牌已过期") from e
         except jwt.PyJWTError as e:
             raise IdentityError("令牌校验未通过") from e
+
+    def _place(self, claims: dict, issuer: str) -> dict:
+        """编号只在一个签发方里唯一。第一个签发方的保持原样，其余的加上签发方，免得两边的 1001 被当成同一个人。"""
+        if issuer == next(iter(self.jwks_by_issuer)):
+            return claims
+        suffix = "@" + issuer.split("://", 1)[-1].rstrip("/")
+        return {**claims, "raw_sub": claims["sub"], **{k: f"{claims[k]}{suffix}" for k in ("sub", "client_id", "azp") if claims.get(k)}}
+
+    def console_roles(self, claims: dict) -> list[str]:
+        """能当控制台角色用的。默认只认第一个签发方：合作方的身份系统里有人叫 secadmin，不等于他是我们的安全管理员。"""
+        return self.roles(claims) if claims.get("iss") in (self.console_issuers or [next(iter(self.jwks_by_issuer))]) else []
 
     def roles(self, claims: dict) -> list[str]:
         value = claims.get(self.roles_claim) or []

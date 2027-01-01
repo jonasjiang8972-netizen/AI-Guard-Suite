@@ -98,13 +98,14 @@ function Rollback({ id, version, onClose, onDone }: { id: string; version: numbe
   const [check, setCheck] = useState<any>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const [form] = Form.useForm()
   const toast = useToast()
-  useEffect(() => { api(`/api/rules/${id}/rollback-check`, 'POST', { version }).then(setCheck, e => setError(e.message)) }, [id, version])
+  const [tries, setTries] = useState(0)
+  useEffect(() => { setError(''); api(`/api/rules/${id}/rollback-check`, 'POST', { version }).then(setCheck, e => setError(e.message)) }, [id, version, tries])
   async function go() { let v: any; try { v = await form.validate() } catch { return } setBusy(true); try { await api(`/api/rules/${id}/rollback`, 'POST', { version, reason: v.reason }); toast(`已回退到版本 ${version}`); onDone(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
-  return <Modal visible title={`回退到版本 ${version}`} okText="回退" okButtonProps={{ status: 'danger', disabled: !check && !error }} confirmLoading={busy} onOk={go} onCancel={onClose}><div className="stack">
+  return <Modal visible title={`回退到版本 ${version}`} okText="回退" okButtonProps={{ status: 'danger', disabled: !check }} confirmLoading={busy} onOk={go} onCancel={onClose}><div className="stack">
     {!check && !error && <Spin tip="正在检查连带影响，并用这条规则的样本重跑两个版本" style={{ display: 'block' }} />}
     {check && <><Alert type={check.impact.length ? 'warning' : 'success'} title="连带影响" content={check.impact.length ? check.impact.map((x: string) => <p key={x}>{x}</p>) : '没有发现牵连其他规则或工具。'} />
       <Alert type={check.regressions.length ? 'error' : 'success'} title="样本重跑" content={check.regressions.length ? <>有 {check.regressions.length} 条样本回退后结果会变差：{check.regressions.map((r: any) => <p key={r.id}>{r.name}（应{OUT[r.expect]}，回退后{OUT[r.got]}）</p>)}</> : `用现在这个版本的样本逐条对比，没有变差，用时 ${check.elapsed_ms} 毫秒。`} /></>}
-    <p className="muted">只影响之后的请求，已拦截或已放行的请求撤不回来。不需要审批，操作会留痕。</p><Form form={form} layout="vertical"><Reason /></Form><Failed error={error} /></div></Modal>
+    <p className="muted">只影响之后的请求，已拦截或已放行的请求撤不回来。不需要审批，操作会留痕。</p><Form form={form} layout="vertical"><Reason /></Form><Failed error={error} retry={check ? undefined : () => setTries(tries + 1)} /></div></Modal>
 }
 
 function Revoke({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
@@ -159,9 +160,9 @@ function Changes({ user }: { user: User }) {
   const decide = (c: any, approve: boolean) => ask({ title: approve ? '通过并生效' : '驳回', action: approve ? '通过' : '驳回', danger: approve && c.new.mode === 'block', done: approve ? '已通过，几秒内在网关生效' : '已驳回',
     impact: <p>「{c.rule_name}」版本 {c.version}{approve ? '会立即生效' : '不会生效，当前版本不变'}。{approve && c.new.mode === 'block' && '这条规则会开始真正拦截。'}</p>, run: async comment => { await api(`/api/changes/${c.id}/decision`, 'POST', { approve, comment }); reload() } })
   return <><Failed error={error} retry={reload} />{pend.length === 0 && <Card><Empty description="没有等待审批的变更" /></Card>}
-    {pend.map(c => { const mine = may(user, 'approval') && c.author !== user.id && c.version_author !== user.id
+    {pend.map(c => { const mine = may(user, 'approval') && c.author !== user.id && c.version_author !== user.id && (!c.approval || !c.only.length || c.only.includes(user.id))
       return <Card key={c.id}><Title extra={mine && <Space><Button onClick={() => decide(c, false)}>驳回</Button><Button type="primary" onClick={() => decide(c, true)}>通过</Button></Space>}>{c.rule_name}　版本 {c.version}</Title>
-        <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!mine && '。等待流程审批人处理，修改人不能审批自己的变更。'}</p>{c.approval && <Progress a={c.approval} />}
+        <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!mine && (may(user, 'approval') && c.author !== user.id && c.version_author !== user.id ? '。这张单走 IM 审批，只有审批链上的人能处理。' : '。等待流程审批人处理，修改人不能审批自己的变更。')}</p>{c.approval && <Progress a={c.approval} />}
         <div className="compare">{c.old && <div><Typography.Title heading={6}>现在</Typography.Title><Body r={c.old} /></div>}<div><Typography.Title heading={6}>{c.old ? '改为' : '新规则（现在没有这条）'}</Typography.Title><Body r={c.new} /></div></div>
         <Typography.Title heading={6}>测试依据</Typography.Title>
         <Facts rows={[['沙箱测试', c.report ? <>{c.report.status === 'passed' ? '通过' : '没有通过'}，{c.report.total} 条样本，应拦的拦住 {percent(c.report.hit_rate)}，误拦 {percent(c.report.false_rate)}。<Link href={`#/rules/bench/${c.rule_id}@${c.version}`}>看报告</Link>{c.report.waive.map((w: any) => <p key={w.id} className="caution">豁免 {w.id}：{w.reason}</p>)}</> : '没有报告'],

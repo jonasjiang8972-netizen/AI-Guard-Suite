@@ -254,8 +254,9 @@ class Store:
 
     def verify_chain(self, c: Connection) -> dict:
         prev, n = "", 0
-        for row in c.execute(select(events.c.seq, events.c.payload, events.c.prev_hash, events.c.hash).order_by(events.c.seq)):
-            if row.prev_hash != prev or keyed_hash(self.hash_key, prev + row.payload) != row.hash:
+        for row in c.execute(select(events).order_by(events.c.seq)):
+            # 查询和导出筛选用的是拆出来的列，也要和原始记录对得上，否则改了列就能把记录藏起来
+            if row.prev_hash != prev or keyed_hash(self.hash_key, prev + row.payload) != row.hash or any(json.loads(row.payload).get(k) != row._mapping[k] for k in INDEXED):
                 return {"ok": False, "checked": n, "broken_at": row.seq}
             prev = row.hash
             n += 1

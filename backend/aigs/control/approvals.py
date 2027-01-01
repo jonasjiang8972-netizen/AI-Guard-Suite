@@ -336,6 +336,8 @@ class Hub:
                     self._bind(c, r, proven=True)
                     c.execute(update(t).where(t.c.id == did).values(clicked_at=now_iso(), result="已确认"))
                 return "收到，回调正常，账号已绑定", True, r.payload
+            # 定时清理每 15 秒才跑一次，这里先把刚到期的处理掉，时限才是准的
+            expire(store, c)
             target = self._target(c, r.approval_id)
             if r.result:
                 notify.event(store, c, "callback.duplicate", target, f"{r.user_name} 重复点击，已丢弃。第一次的结果：{r.result}", change_id=r.approval_id)
@@ -343,6 +345,7 @@ class Hub:
             b, u = notify.binding(c, ch.id, r.user_id), notify.person(c, r.user_id)
             route = c.execute(select(db.approvals.c.route).where(db.approvals.c.id == r.approval_id)).scalar() or {}
             why = ("IM 账号的绑定已解除" if not b or not b.proven or not b.approver or b.im_user != r.to[0] else "账号已在身份系统中禁用" if u and not u.active else "已经没有流程审批人角色" if access.lost(c, r.user_id, "approver")
+                   else "授权已被吊销，请重新登录控制台之后再审批" if nhi.signed_out(c, r.user_id)
                    else "增强校验没有通过：员工目录里没有这个人" if route.get("directory_check") and not u else "")
             if not why:
                 actor = {"id": b.user_id, "name": b.user_name, "roles": ["approver"]}

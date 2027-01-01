@@ -107,6 +107,7 @@ class App(BaseModel):
     destination: Literal["employee", "customer", "external_mail", "saas"] = "employee"
     model: str = ""
     upstream_base_url: str = ""
+    require_user_token: bool = False  # 每次调用都必须带员工令牌
     credential_ref: str = ""
     on_failure: Literal["open", "closed"] = "open"
     block_message: str = "抱歉，这个请求暂时无法处理。如有疑问请联系客服。"
@@ -145,6 +146,9 @@ class Tool(BaseModel):
     description: str = ""
     input_schema: dict = {}
     fingerprint: str = ""
+    fp_version: int = 1  # 指纹算法的版本，见 policy/fingerprint.py
+    title: str = ""
+    annotations: dict = {}
     status: Literal["approved", "pending", "blocked"] = "pending"
     high_risk: bool = False
     # 会把内容送出去的工具（邮件、上传）：参数按 C4 出站规则检测
@@ -169,6 +173,8 @@ class Server(BaseModel):
     data_level: str = ""
     domain_id: str = ""
     external: bool = False
+    # 读资源、取提示词模板这类不经过工具的请求，检测不可用时放行还是拒绝
+    on_failure: Literal["open", "closed"] = "open"
     # 返回网页、邮件、文档等外部内容的服务要查间接注入
     untrusted_content: bool = False
     # 每隔多少秒重新核对一次工具指纹；0 表示每次调用前都核对（FR-03、FR-22 的验收口径）

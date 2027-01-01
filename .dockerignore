@@ -1,0 +1,14 @@
+# 构建镜像只需要 backend/aigs、backend/pyproject.toml、backend/constraints.txt 和 console 源码
+.git
+**/.env
+**/.env.*
+!deploy/.env.example
+**/node_modules
+console/dist
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/*.db
+**/data
+backend/tests
+docs

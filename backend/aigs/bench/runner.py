@@ -10,7 +10,7 @@ from ..control.presets import BUILTIN as BUILTIN_RULES
 from ..detection.service import create_app as detection_app
 from ..gateway import ai, mcp
 from ..gateway.runtime import Runtime
-from ..policy.fingerprint import fingerprint
+from ..policy.fingerprint import FP_VERSION, fingerprint
 from ..policy.models import Agent, App, Bundle, Rule, Server, Tool
 from ..settings import Settings
 from .samples import LIBRARY_VERSION, Sample, builtin_controls, field_controls, grant_controls, library
@@ -94,7 +94,7 @@ class Sandbox:
         tool = next((t for t in server.tools if t.name == name), None)
         if not tool:
             raw = {**SYNTHETIC_TOOL, "name": name}
-            tool = Tool(name=name, description=raw["description"], input_schema=raw["inputSchema"], fingerprint=fingerprint(raw), status="approved", outbound=True)
+            tool = Tool(name=name, description=raw["description"], input_schema=raw["inputSchema"], fingerprint=fingerprint(raw), fp_version=FP_VERSION, status="approved", outbound=True)
             server.tools.append(tool)
             if not name.startswith("sandbox."):
                 self.notes.append(f"工具 {ref} 没有登记，按空参数结构模拟，准确度较低")

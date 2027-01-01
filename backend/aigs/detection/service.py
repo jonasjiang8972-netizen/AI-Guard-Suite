@@ -1,10 +1,12 @@
 import hmac
+import os
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ..settings import Settings
 from . import guard
+from .client import MAX_ITEMS
 from .engine import Engine
 
 
@@ -14,18 +16,19 @@ class Item(BaseModel):
 
 
 class DetectRequest(BaseModel):
-    items: list[Item] = Field(max_length=2000)
+    items: list[Item] = Field(max_length=MAX_ITEMS)
     detectors: list[str] = ["sensitive", "injection"]
     keywords: list[str] = []
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings()
+    # 检测引擎不需要哈希密钥和服务令牌，只要自己的令牌就能启动
+    token = settings.detection_token if settings else os.environ.get("AIGS_DETECTION_TOKEN", "") or Settings().detection_token
     engine = Engine(guard.from_env())
     app = FastAPI(title="AIGS 检测引擎", docs_url=None, redoc_url=None, openapi_url=None)
 
     def service(x_aigs_service: str = Header("")):
-        if not hmac.compare_digest(x_aigs_service.encode(), settings.service_token.encode()):
+        if not hmac.compare_digest(x_aigs_service.encode(), token.encode()):
             raise HTTPException(401, "服务令牌不正确")
 
     @app.get("/healthz")

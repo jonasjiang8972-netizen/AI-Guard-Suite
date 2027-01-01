@@ -17,11 +17,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select, update
 
+from .. import netcheck
 from ..bench.sandbox import Pool, SandboxError
-from ..common import now_iso, sha256
+from ..common import BodyLimit, now_iso, sha256
 from ..credentials import Credentials, auth_headers
 from ..identity import Identity, IdentityError, TokenVerifier, _iat, is_agent_token, revoked
-from ..policy.fingerprint import fingerprint
+from ..policy.fingerprint import FP_VERSION, fingerprint, same_tool
 from ..policy.models import Agent, App, Connector, Rule, Server, Tool
 from ..settings import Settings
 from ..sts import TokenService
@@ -105,7 +106,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
     settings = settings or Settings()
     store = db.Store(settings)
     service.bootstrap(store)
-    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim)
+    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers)
     pool = Pool()
     sts = TokenService(settings.sts_issuer, settings.sts_ttl_seconds)
     credentials = Credentials()
@@ -195,7 +196,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         reload_connectors()
         task = asyncio.create_task(sweep())
         app.state.detection = httpx.AsyncClient(
-            base_url=settings.detection_url, headers={"X-AIGS-Service": settings.service_token}, timeout=5, transport=detection_transport)
+            base_url=settings.detection_url, headers={"X-AIGS-Service": settings.detection_token}, timeout=5, transport=detection_transport)
         sender = asyncio.create_task(deliver())
         if forwarder:
             forwarder.start()
@@ -210,6 +211,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         await app.state.detection.aclose()
 
     app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.add_middleware(BodyLimit)
     app.state.store, app.state.hub, app.state.sweep = store, hub, _sweep
 
     @app.exception_handler(Problem)
@@ -247,9 +249,10 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             with store.read() as c:
                 gate["since"], gate["disabled"] = nhi.revocation_state(c)
             gate["revision"] = rev
+            met.clear()  # 有人被吊销后重新登录，要马上记下新的登录时间
         if why := revoked(Identity(path="delegated", user_id=str(claims["sub"]), user_claims=claims, user_iat=_iat(claims)), gate["since"], gate["disabled"]):
             raise HTTPException(401, why)
-        idp = [r for r in verifier.roles(claims) if r in CONSOLE_ROLES]
+        idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
         user = {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"])}
         with store.read() as c:
             acc = access.resolve(c, user["id"], idp)
@@ -390,6 +393,16 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         refs = lambda x: set((x.get("credentials") or {}).items()) | {("", x.get("credential_ref") or "")} - {("", "")}  # noqa: E731
         if not sc.all and refs(doc.model_dump()) - refs(old):
             raise Problem(403, "凭据引用要由管全部范围的人来填")
+        where = "upstream_base_url" if kind == "apps" else "upstream_url" if kind == "servers" else ""
+        if not where or not getattr(doc, where):
+            return
+        moved = old.get(where) != getattr(doc, where)
+        if moved and not sc.all and doc.credential_ref:
+            raise Problem(403, "这里带着凭据，换地址等于把凭据发到新地址，要由管全部范围的人来改")
+        # 只检查这次改动的，旧地址不合规时不影响改别的字段
+        if moved or doc.credential_ref != old.get("credential_ref", "") or getattr(doc, "token_tier", "") != old.get("token_tier", ""):
+            if why := netcheck.problem(getattr(doc, where), bool(doc.credential_ref) or getattr(doc, "token_tier", "") == "exchange"):
+                raise Problem(422, why)
 
     @app.put("/api/apps/{app_id}")
     def put_app(app_id: str, body: dict, user: dict = Depends(need("assets", scoped=True))):
@@ -487,8 +500,6 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             doc = Server(**{**old, **{k: v for k, v in body.items() if k not in ("status", "tools")}, "id": server_id})
             placed(c, user, "servers", old, doc)
             nhi.check_ref(c, doc.credential_ref)
-            if not doc.upstream_url.startswith(("http://", "https://")):
-                raise Problem(422, "服务地址必须是 http 或 https")
             data = {**doc.model_dump(), "tools": old.get("tools", [])}
             if old and old["upstream_url"] != doc.upstream_url:
                 data["status"] = "pending"  # 换了地址等于换了服务
@@ -516,7 +527,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             raise Problem(502, "连不上这个 MCP 服务，或它没有返回工具清单") from e
         try:
             r = await app.state.detection.post("/v1/detect", json={"detectors": ["injection", "indirect", "tool"], "items": [
-                {"id": t["name"], "text": (t.get("description") or "") + "\n" + json.dumps(t.get("inputSchema") or {}, ensure_ascii=False)} for t in tools]})
+                {"id": t["name"], "text": "\n".join([t.get("description") or "", *(json.dumps(t[k], ensure_ascii=False) for k in ("title", "inputSchema", "annotations", "outputSchema") if t.get(k))])} for t in tools]})
             found = {i["id"]: sorted({f["label"] for f in i["findings"] if f["score"] >= 0.7}) for i in r.raise_for_status().json()["items"]}
         except httpx.HTTPError as e:
             raise Problem(503, "检测引擎不可用，无法检查工具描述，请稍后再试") from e
@@ -528,9 +539,10 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             for t in tools:
                 fp = fingerprint(t)
                 base = old.pop(t["name"], None)
-                new = {"description": t.get("description") or "", "input_schema": t.get("inputSchema") or {}, "fingerprint": fp}
-                if base and base["fingerprint"] == fp:
-                    entry = {**base, "candidate": None}
+                new = {"description": t.get("description") or "", "input_schema": t.get("inputSchema") or {}, "fingerprint": fp, "fp_version": FP_VERSION,
+                       "title": str(t.get("title") or ""), "annotations": t.get("annotations") or {}}
+                if base and same_tool(t, base["fingerprint"], base.get("fp_version", 1)):
+                    entry = {**base, **new, "candidate": None}
                 elif base:
                     entry = {**base, "candidate": {**new, "seen_at": now_iso()}, "status": "blocked" if base["status"] == "blocked" else "pending"}
                 else:
@@ -595,7 +607,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
                 if body.fingerprint != seen:
                     raise Problem(409, "工具描述在你查看之后又变了，请刷新后重新审核")
                 if cand:
-                    tool.update({k: cand[k] for k in ("description", "input_schema", "fingerprint")}, candidate=None)
+                    tool.update({k: cand[k] for k in ("description", "input_schema", "fingerprint", "fp_version", "title", "annotations") if k in cand}, candidate=None)
             if body.status and len(body.reason.strip()) < 2:
                 raise Problem(422, "审核或封禁需要填原因")
             tool.update(changes)
@@ -846,7 +858,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
                 out.append({**dict(ch._mapping), "rule_name": new.doc["name"], "version_author": new.author, "source": new.source,
                             "report": {"id": rep.id, "status": rep.status, **{k: rep.doc[k] for k in ("hit_rate", "false_rate", "waive", "notes")}, "total": len(rep.doc["rows"])} if rep else None,
                             "shadow": service.shadow_stats(c, ch.rule_id, ch.version)["total"] if new.shadow_from else None, "new": new.doc, "old": old.doc if old else None,
-                            "approval": approval_api.progress(c, ch.id)})
+                            "approval": approval_api.progress(c, ch.id), "only": sorted(service.chain(c, ch.id) or [])})
             return out
 
     @app.post("/api/changes/{change_id}/decision")
@@ -859,12 +871,13 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
 
     @app.get("/api/alerts")
     def list_alerts(status: str = "", user: dict = Depends(need("alerts", "view", True))):
-        q = select(db.alerts).order_by(db.alerts.c.last_ts.desc()).limit(500)
-        if status:
-            q = q.where(db.alerts.c.status == status)
+        """没处理完的全部返回，处理过的只返回最近 500 条：不能让新的告警把还没处理的挤出列表。"""
+        t, live = db.alerts, ("open", "reviewing")
         with store.read() as c:
-            q = q.where(*within(c, user).cond(db.alerts))
-            return [{**dict(r._mapping), "history": service.history(c, r.signature) if r.status in ("open", "reviewing") else None} for r in c.execute(q).all()]
+            q = select(t).where(*within(c, user).cond(t), *([t.c.status == status] if status else [])).order_by(t.c.last_ts.desc())
+            rows = [*c.execute(q.where(t.c.status.in_(live))), *c.execute(q.where(t.c.status.not_in(live)).limit(500))]
+            rows.sort(key=lambda r: r.last_ts, reverse=True)
+            return [{**dict(r._mapping), "history": service.history(c, r.signature) if r.status in live else None} for r in rows]
 
     def my_alert(c, user: dict, alert_id: str):
         sc = within(c, user)
@@ -945,9 +958,10 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         cond = _filters(start, end, trace_id=trace_id, app_id=app_id, agent_id=agent_id, user_id=user_id, server=server, tool=tool, checkpoint=checkpoint, decision=decision, effect=effect)
         cols = ["ts", "trace_id", "checkpoint", "app_id", "agent_id", "user_name", "department", "identity_path", "server", "tool", "decision", "effect", "mode",
                 "rule_name", "args_summary", "excerpt", "content_hash", "detail"]
-        with store.write() as c:
+        with store.read() as c:
             cond += within(c, user).cond(db.events)
             rows = [json.loads(x) for x in c.execute(select(db.events.c.payload).where(db.events.c.event_type.not_in(["admin", "unmask"]), *cond).order_by(db.events.c.seq.desc()).limit(50_000)).scalars()]
+        with store.write() as c:
             admin_event(store, c, user, "export", "events", f"导出审计记录 {len(rows)} 行（已脱敏）")
         return _csv(["时间(UTC)", "链路编号", "检查点", "应用", "Agent", "用户", "部门", "身份路径", "MCP 服务", "工具", "判定", "实际结果", "模式", "规则", "参数摘要", "片段", "原文哈希", "说明"],
                     [[r.get(k) for k in cols] for r in rows], "audit.csv")
@@ -967,8 +981,12 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
 
     @app.get("/api/confirmations/mine")
     def mine(user: dict = Depends(person)):
-        with store.write() as c:
-            service.expire_confirmations(store, c)
+        with store.read() as c:
+            late = service.has_expired(c)
+        if late:
+            with store.write() as c:
+                service.expire_confirmations(store, c)
+        with store.read() as c:
             cols = [x for x in db.confirmations.c if x.name not in ("token_hash", "args_hash")]
             return [dict(r._mapping) for r in c.execute(select(*cols).where(db.confirmations.c.user_id == user["id"]).order_by(db.confirmations.c.created_at.desc()).limit(50))]
 
@@ -979,8 +997,17 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
 
     # ---------- 数据面接口 ----------
 
+    beats: dict[str, tuple] = {}
+
     @app.get("/internal/bundle", dependencies=[Depends(internal)])
     def get_bundle(revision: int = -1, component: str = ""):
+        now, key = time.monotonic(), component[:32]
+        # 网关每几秒来问一次。心跳隔 15 秒记一次就够，其余时候只读，不占写锁
+        if not key or now - beats.get(key, (float("-inf"), None))[0] < 15 and beats[key][1] == revision:
+            with store.read() as c:
+                if int(store.get_kv(c, "revision", "0")) == revision:
+                    return Response(status_code=204)
+        beats[key] = (now, revision)
         with store.write() as c:
             if component and c.execute(update(db.heartbeats).where(db.heartbeats.c.component == component[:32]).values(ts=now_iso(), revision=revision)).rowcount == 0:
                 c.execute(db.heartbeats.insert().values(component=component[:32], ts=now_iso(), revision=revision))
