@@ -47,6 +47,8 @@ class Settings:
     # SIEM：syslog://host:514、syslog+tcp://host:514 或 http(s)://...，留空则不转发
     siem_url: str = field(default_factory=lambda: os.environ.get("AIGS_SIEM_URL", ""))
     siem_token_env: str = field(default_factory=lambda: os.environ.get("AIGS_SIEM_TOKEN_ENV", ""))
+    # 保存原文时加密用的密钥，是凭据引用（vault:… 或 env:变量名）。网关和控制面都要配置，不配置就不能开启保存原文
+    original_key_ref: str = field(default_factory=lambda: os.environ.get("AIGS_ORIGINAL_KEY_REF", ""))
     # 邮件：客户的 SMTP 中继。密码是凭据引用（env:变量名 或 vault:…），不直接写在这里
     smtp_host: str = field(default_factory=lambda: os.environ.get("AIGS_SMTP_HOST", ""))
     smtp_port: int = field(default_factory=lambda: int(os.environ.get("AIGS_SMTP_PORT", "587")))

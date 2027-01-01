@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ..im.generic import sign
 
-PEOPLE = {"im-zhou": "周衡", "im-wu": "吴宁", "im-qian": "钱越", "im-sun": "孙岚"}
+PEOPLE = {"im-zhou": "周衡", "im-wu": "吴宁", "im-qian": "钱越", "im-sun": "孙岚", "im-li": "李正"}
 STYLE = """body{margin:0;font:14px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;background:#f2f3f5;color:#1d2129}main{max-width:720px;margin:0 auto;padding:24px 16px}
 h1{font-size:18px;margin:0}header p{margin:4px 0 20px;color:#86909c}article{background:#fff;border:1px solid #e5e6eb;border-radius:4px;padding:16px;margin-bottom:12px}h2{font-size:15px;margin:0 0 4px}
 .who{color:#86909c;font-size:13px;margin-bottom:10px}dl{display:grid;grid-template-columns:72px 1fr;gap:4px 12px;margin:0 0 12px}dt{color:#86909c}dd{margin:0;overflow-wrap:anywhere}form{display:flex;gap:8px;align-items:center;flex-wrap:wrap}

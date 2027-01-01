@@ -112,8 +112,9 @@ def binding(c: Connection, channel: str, user_id: str):
 
 def start(store, c: Connection, change_id: str, target: str, facts: list, banned: set[str]):
     """提交审批时调用。没有配置 IM 审批就什么都不做，仍在控制台审批。"""
+    from .access import modules
     doc = db.get_doc(c, db.notify_routes, RULE_CHANGE)
-    if not doc or not doc["enabled"]:
+    if not doc or not doc["enabled"] or not modules(c)["im"]:
         return
     c.execute(insert(db.approvals).values(id=change_id, route={**doc, "facts": facts, "target": target, "banned": sorted(banned)}, level=-1))
     if doc["cc"] and store.settings.smtp_host:
@@ -123,13 +124,14 @@ def start(store, c: Connection, change_id: str, target: str, facts: list, banned
 
 def advance(store, c: Connection, change_id: str) -> bool:
     """推给下一个能审批的人。没有下一个人时返回 False。"""
+    from .access import lost
     t = db.approvals
     row = c.execute(select(t).where(t.c.id == change_id)).first()
     route, first = row.route, row.level == -1
     for i, lv in enumerate(route["levels"][row.level + 1:], row.level + 1):
         b = binding(c, route["channel"], lv["user_id"])
         u = person(c, lv["user_id"])
-        why = "是这次变更的提交人或修改人" if lv["user_id"] in route["banned"] else "没有绑定这个 IM 账号，或绑定已解除" if not b or not b.approver else "账号已在身份系统中禁用" if u and not u.active else ""
+        why = "是这次变更的提交人或修改人" if lv["user_id"] in route["banned"] else "没有绑定这个 IM 账号，或绑定已解除" if not b or not b.approver else "已经没有流程审批人角色" if lost(c, lv["user_id"], "approver") else "账号已在身份系统中禁用" if u and not u.active else ""
         if why:
             event(store, c, "skip", route["target"], f"跳过{lv['title']} {b.user_name if b else lv['user_id']}：{why}", change_id=change_id)
             continue
@@ -148,10 +150,30 @@ def advance(store, c: Connection, change_id: str) -> bool:
 
 # ---------- 通知负责人 ----------
 
+def to_role(store, c: Connection, role: str, title: str, facts: list, path: str):
+    """发给有某个角色的人：绑定过 IM 的发 IM，员工目录里有邮箱的发邮件。一个都找不到时发给默认收件邮箱。"""
+    from . import access
+    doc = db.get_doc(c, db.notify_routes, NOTICE)
+    if not doc or not doc["enabled"] or not access.modules(c)["im"]:
+        return
+    ids = [p for p in c.execute(select(db.people.c.id)).scalars() if access.holds(c, p, role)]
+    sent = False
+    for uid in ids:
+        if doc["channel"] and (b := binding(c, doc["channel"], uid)):
+            queue(c, "notice", doc["channel"], [b.im_user], title, facts, path, user_id=uid, user_name=b.user_name)
+            sent = True
+        if store.settings.smtp_host and (e := email_of(person(c, uid))):
+            queue(c, "mail", "", [e], title, facts, path)
+            sent = True
+    if not sent and store.settings.smtp_host and doc["emails"]:
+        queue(c, "mail", "", doc["emails"], title, facts, path)
+
+
 def owner_notice(store, c: Connection, title: str, target: str, detail: str, owner: str, not_via: str = ""):
     """not_via：通道自己坏了的消息，不再往这个通道发。"""
+    from .access import modules
     doc = db.get_doc(c, db.notify_routes, NOTICE)
-    if not doc or not doc["enabled"]:
+    if not doc or not doc["enabled"] or not modules(c)["im"]:
         return
     u = person(c, owner) if owner else None
     facts = [["对象", target], ["说明", detail]]

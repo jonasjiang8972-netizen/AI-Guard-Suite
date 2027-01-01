@@ -1,7 +1,7 @@
 import { Alert, Badge, Button, Card, Checkbox, Empty, Form, Input, InputTag, Modal, Select, Skeleton, Space, Switch, Table, Typography } from '@arco-design/web-react'
 import { IconDelete, IconDownload, IconPlus, IconSync } from '@arco-design/web-react/icon'
 import { useState } from 'react'
-import { type User, api, can, download, useData } from '../api'
+import { type User, api, download, may, useData } from '../api'
 import { Identity } from './Identity'
 import { DEST, Facts, Failed, Search, type SearchField, TIER, Time, Title, match, options, pages, useAsk, useToast } from '../ui'
 
@@ -13,10 +13,10 @@ const FAILURE = { open: '放行并记录', closed: '拒绝' }
 
 type Field = [key: string, label: string, kind?: 'bool' | 'list' | 'refs' | Record<string, string>, hint?: string]
 const FORMS: Record<string, Field[]> = {
-  apps: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['data_level', '数据级别'], ['model', '所用模型'], ['template', '类型', TEMPLATE], ['destination', '输出去向', { employee: '内部员工', customer: '外部客户', saas: '第三方 SaaS' }],
+  apps: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['domain_id', '资源域'], ['data_level', '数据级别'], ['model', '所用模型'], ['template', '类型', TEMPLATE], ['destination', '输出去向', { employee: '内部员工', customer: '外部客户', saas: '第三方 SaaS' }],
     ['on_failure', '检测不可用时', FAILURE], ['upstream_base_url', '模型地址', undefined, '例如 https://模型服务/v1'], ['credential_ref', '模型凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['block_message', '拦截话术']],
-  agents: [['id', '编号'], ['name', '名称'], ['app_id', '所属应用'], ['owner', '负责人'], ['purpose', '用途'], ['client_id', '客户端身份', undefined, '身份系统里的 OAuth 客户端编号'], ['allowed_servers', '可用的 MCP 服务', 'list', '输入编号后按回车，不填表示不限'], ['data_level', '数据级别'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['credentials', '专用凭据（不填就用服务上登记的）', 'refs']],
-  servers: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['upstream_url', '服务地址'], ['credential_ref', '凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['credential_style', '凭据怎么交给后端', { bearer: 'Bearer 令牌', basic: '用户名和密码（Basic）', header: '指定的请求头' }], ['credential_header', '请求头名称', undefined, '只在选“指定的请求头”时用'],
+  agents: [['id', '编号'], ['name', '名称'], ['app_id', '所属应用'], ['owner', '负责人'], ['domain_id', '资源域', undefined, '不填就跟着所属应用'], ['purpose', '用途'], ['client_id', '客户端身份', undefined, '身份系统里的 OAuth 客户端编号'], ['allowed_servers', '可用的 MCP 服务', 'list', '输入编号后按回车，不填表示不限'], ['data_level', '数据级别'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['credentials', '专用凭据（不填就用服务上登记的）', 'refs']],
+  servers: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['domain_id', '资源域'], ['upstream_url', '服务地址'], ['credential_ref', '凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['credential_style', '凭据怎么交给后端', { bearer: 'Bearer 令牌', basic: '用户名和密码（Basic）', header: '指定的请求头' }], ['credential_header', '请求头名称', undefined, '只在选“指定的请求头”时用'],
     ['token_tier', '接入档位', TIER], ['audience', '子令牌的受众', undefined, '令牌交换时用，不填就用服务地址'], ['data_level', '数据级别'], ['external', '第三方提供', 'bool'], ['untrusted_content', '会返回网页、邮件等外部内容', 'bool']],
 }
 const DEFAULTS: Record<string, any> = { apps: { on_failure: 'open', template: 'internal', destination: 'employee' }, agents: {}, servers: { token_tier: 'annotated', credential_style: 'bearer', credential_header: 'X-API-Key' } }
@@ -30,7 +30,7 @@ function Refs({ value = {}, onChange = () => {} }: { value?: Record<string, stri
     <Button type="dashed" icon={<IconPlus />} onClick={() => setRows([...rows, ['', '']])}>添加</Button></>
 }
 
-function Edit({ kind, item, onClose, onSaved }: { kind: string; item: any; onClose: () => void; onSaved: () => void }) {
+function Edit({ kind, item, domains, onClose, onSaved }: { kind: string; item: any; domains: any[]; onClose: () => void; onSaved: () => void }) {
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const [form] = Form.useForm()
   const toast = useToast()
@@ -44,14 +44,14 @@ function Edit({ kind, item, onClose, onSaved }: { kind: string; item: any; onClo
   }
   return <Modal visible title={item.id ? `编辑 ${item.id}` : `新建${/^\w/.test(LABEL[kind]) ? ' ' : ''}${LABEL[kind]}`} okText="保存" confirmLoading={busy} onOk={save} onCancel={onClose} style={{ width: 720, maxWidth: '94vw' }}>
     <Form form={form} layout="vertical" initialValues={{ ...DEFAULTS[kind], ...item }} className="two">{FORMS[kind].map(([k, label, t, hint]) => <Form.Item key={k} field={k} label={label} className={t === 'refs' ? 'wide' : undefined} triggerPropName={t === 'bool' ? 'checked' : undefined} rules={REQUIRED.includes(k) ? [{ required: true, message: `请填写${label}` }] : []}>
-      {t === 'refs' ? <Refs /> : t === 'bool' ? <Switch checkedText="是" uncheckedText="否" /> : t === 'list' ? <InputTag allowClear saveOnBlur tokenSeparators={[',', '，', ' ']} placeholder={hint} /> : t ? <Select options={options(t)} /> : <Input placeholder={hint} disabled={k === 'id' && !!item.id} />}</Form.Item>)}</Form>
+      {t === 'refs' ? <Refs /> : t === 'bool' ? <Switch checkedText="是" uncheckedText="否" /> : t === 'list' ? <InputTag allowClear saveOnBlur tokenSeparators={[',', '，', ' ']} placeholder={hint} /> : t ? <Select options={options(t)} /> : k === 'domain_id' ? <Select options={[{ value: '', label: hint ?? '还没有归属' }, ...domains.map(x => ({ value: x.id, label: x.name }))]} /> : <Input placeholder={hint} disabled={k === 'id' && !!item.id} />}</Form.Item>)}</Form>
     <Failed error={error} /></Modal>
 }
 
-function Server({ s, user, reload }: { s: any; user: User; reload: () => void }) {
+function Server({ s, domains, user, reload }: { s: any; domains: any[]; user: User; reload: () => void }) {
   const ask = useAsk(), toast = useToast()
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
-  const sec = can(user, 'secadmin'), edit = can(user, 'sysadmin', 'secadmin')
+  const sec = may(user, 'admission'), edit = may(user, 'servers')
   const act = async (f: () => Promise<unknown>, msg: string) => { setBusy(true); setError(''); try { await f(); toast(msg); reload() } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
   const patch = (t: any, body: any) => api(`/api/servers/${s.id}/tools/${encodeURIComponent(t.name)}`, 'PATCH', body)
   const review = (t: any) => ask({
@@ -63,7 +63,7 @@ function Server({ s, user, reload }: { s: any; user: User; reload: () => void })
     {edit && <Button icon={<IconSync />} loading={busy} onClick={() => act(() => api(`/api/servers/${s.id}/discover`, 'POST'), '工具清单已更新')}>读取工具清单</Button>}
     {sec && s.status !== 'approved' && <Button type="primary" onClick={() => ask({ title: `审核通过 ${s.id}`, action: '审核通过', done: `${s.id} 已通过审核`, impact: <p>通过后，Agent 可以经网关连接这个服务。每个工具仍要单独审核和授权。</p>, run: async reason => { await api(`/api/servers/${s.id}/approve`, 'POST', { reason }); reload() } })}>审核通过</Button>}
     {sec && s.status !== 'blocked' && <Button status="danger" onClick={() => ask({ title: `封禁 ${s.id}`, action: '封禁', danger: true, done: `${s.id} 已封禁`, impact: <p>所有 Agent 对 {s.name} 的调用会立即被拒绝，不受观察模式影响。</p>, run: async reason => { await api(`/api/servers/${s.id}/block`, 'POST', { reason }); reload() } })}>封禁</Button>}</Space>}>{s.name} <Typography.Text type="secondary" className="mono">{s.id}</Typography.Text></Title>
-    <Facts cols={3} rows={[['状态', <Status v={s.status} />], ['负责人', s.owner || <span className="caution">没有负责人</span>], ['提供方', s.external ? '第三方' : '内部'], ['返回内容', s.untrusted_content || s.external ? '检查间接注入和敏感信息' : '只检查敏感信息'], ['数据级别', s.data_level || '未填'], ['接入档位', TIER[s.token_tier ?? 'annotated']], ['凭据', s.token_tier === 'exchange' ? '每次调用换一个短期子令牌' : s.credential_ref ? <span className="mono">{s.credential_ref}</span> : '没有登记'], ['服务地址', <span className="mono">{s.upstream_url}</span>]]} />
+    <Facts cols={3} rows={[['状态', <Status v={s.status} />], ['负责人', s.owner || <span className="caution">没有负责人</span>], ['提供方', s.external ? '第三方' : '内部'], ['资源域', domains.find(x => x.id === s.domain_id)?.name ?? '没有归属'], ['返回内容', s.untrusted_content || s.external ? '检查间接注入和敏感信息' : '只检查敏感信息'], ['数据级别', s.data_level || '未填'], ['接入档位', TIER[s.token_tier ?? 'annotated']], ['凭据', s.token_tier === 'exchange' ? '每次调用换一个短期子令牌' : s.credential_ref ? <span className="mono">{s.credential_ref}</span> : '没有登记'], ['服务地址', <span className="mono">{s.upstream_url}</span>]]} />
     <div style={{ height: 16 }} /><Failed error={error} />
     <Table rowKey="name" data={s.tools} pagination={false} scroll={{ x: 900 }} noDataElement={edit ? '还没有工具。点“读取工具清单”从服务取回。' : '还没有读取工具清单。'} columns={[
       { title: '工具', render: (_, t: any) => <><strong className="mono">{t.name}</strong>{t.candidate ? <div className="diff"><p>原描述：<del>{t.description || '（无描述）'}</del></p><p>现描述：<ins>{t.candidate.description || '（无描述）'}</ins></p></div> : <div className="muted">{t.description}</div>}
@@ -88,12 +88,13 @@ function List({ user, arg }: { user: User; arg: string }) {
   const { data: d, error, reload } = useData('/api/assets', 10000)
   const [edit, setEdit] = useState<{ kind: string; item: any } | null>(null), [key, setKey] = useState<{ id: string; key: string } | null>(null), [problem, setProblem] = useState(''), [q, setQ] = useState<any>({})
   const ask = useAsk()
-  const sys = can(user, 'sysadmin'), sec = can(user, 'secadmin')
+  const sys = may(user, 'assets'), sec = may(user, 'admission')
   if (!d) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation text={{ rows: 6 }} />}</Card>
   const owner = { title: '负责人', dataIndex: 'owner', render: (v: string) => v || <span className="caution">没有负责人</span> }
+  const place = { title: '资源域', dataIndex: 'domain_id', render: (v: string) => d.domains.find((x: any) => x.id === v)?.name ?? (v || <span className="muted">没有归属</span>) }
   const columns: Record<string, any[]> = {
-    apps: [{ title: '应用', render: (_: any, a: any) => <><strong>{a.id}</strong> {a.name}</> }, { title: '类型', dataIndex: 'template', render: (v: string) => (TEMPLATE as any)[v] }, owner, { title: '数据级别', dataIndex: 'data_level' }, { title: '模型', dataIndex: 'model' }, { title: '输出去向', dataIndex: 'destination', render: (v: string) => DEST[v] }, { title: '网关 key', dataIndex: 'has_key', render: (v: boolean) => <Badge status={v ? 'success' : 'default'} text={v ? '已生成' : '未生成'} /> },
-      ...(sys ? [{ title: '操作', width: 170, render: (_: any, a: any) => <><Button type="text" size="small" onClick={() => setEdit({ kind: 'apps', item: a })}>编辑</Button><Button type="text" size="small" onClick={() => ask({ title: `给 ${a.id} 生成网关 key`, action: '生成', done: '已生成新 key', needReason: false, impact: <p>{a.has_key ? '旧 key 会立即失效，应用要换上新 key 才能继续调用。' : '应用用这个 key 访问 AI 网关。'}key 只显示一次。</p>, run: async () => { setKey({ id: a.id, key: (await api(`/api/apps/${a.id}/key`, 'POST')).key }); reload() } })}>生成 key</Button></> }] : [])],
+    apps: [{ title: '应用', render: (_: any, a: any) => <><strong>{a.id}</strong> {a.name}</> }, { title: '类型', dataIndex: 'template', render: (v: string) => (TEMPLATE as any)[v] }, owner, place, { title: '数据级别', dataIndex: 'data_level' }, { title: '模型', dataIndex: 'model' }, { title: '输出去向', dataIndex: 'destination', render: (v: string) => DEST[v] }, { title: '网关 key', dataIndex: 'has_key', render: (v: boolean) => <Badge status={v ? 'success' : 'default'} text={v ? '已生成' : '未生成'} /> },
+      ...(sys ? [{ title: '操作', width: 200, render: (_: any, a: any) => <><Button type="text" size="small" onClick={() => setEdit({ kind: 'apps', item: a })}>编辑</Button><Button type="text" size="small" onClick={() => ask({ title: `给 ${a.id} 生成网关 key`, action: '生成', done: '已生成新 key', needReason: false, impact: <p>{a.has_key ? '旧 key 会立即失效，应用要换上新 key 才能继续调用。' : '应用用这个 key 访问 AI 网关。'}key 只显示一次。</p>, run: async () => { setKey({ id: a.id, key: (await api(`/api/apps/${a.id}/key`, 'POST')).key }); reload() } })}>生成 key</Button></> }] : [])],
     agents: [{ title: 'Agent', render: (_: any, a: any) => <><strong>{a.id}</strong> {a.name}</> }, { title: '所属应用', dataIndex: 'app_id' }, owner, { title: '用途', dataIndex: 'purpose' }, { title: '可用服务', dataIndex: 'allowed_servers', render: (v: string[]) => v.length ? <span className="mono">{v.join('、')}</span> : <span className="muted">不限</span> }, { title: '状态', dataIndex: 'status', render: (v: string) => <Status v={v} /> },
       ...(sys || sec ? [{ title: '操作', width: 140, render: (_: any, a: any) => <>{sys && <Button type="text" size="small" onClick={() => setEdit({ kind: 'agents', item: a })}>编辑</Button>}
         {sec && (a.status === 'active' ? <Button type="text" size="small" status="danger" onClick={() => ask({ title: `冻结 ${a.id}`, action: '冻结', danger: true, done: `${a.id} 已冻结`, impact: <p>{a.name} 的所有 MCP 调用会立即被拒绝，包括员工通过它发起的任务。</p>, run: async reason => { await api(`/api/agents/${a.id}/suspend`, 'POST', { reason }); reload() } })}>冻结</Button>
@@ -104,11 +105,11 @@ function List({ user, arg }: { user: User; arg: string }) {
   }
   const rows = tab === 'discovered' ? d.discovered.filter((x: any) => x.status === 'new') : d[tab].filter((x: any) => match(x, q, SEARCH[tab] ?? []))
   const empty: Record<string, string> = { apps: '没有符合条件的应用。', agents: '没有符合条件的 Agent。', discovered: '没有待登记的资产。有 Agent 调用没登记的服务，或没登记的 Agent 来调用时，会出现在这里。' }
-  const bar = <div className="toolbar" style={tab === 'servers' ? { marginBottom: 0 } : undefined}><Space>{(sys || sec && tab === 'servers') && tab !== 'discovered' && <Button type="primary" icon={<IconPlus />} onClick={() => setEdit({ kind: tab, item: {} })}>新建</Button>}</Space>
+  const bar = <div className="toolbar" style={tab === 'servers' ? { marginBottom: 0 } : undefined}><Space>{may(user, tab === 'servers' ? 'servers' : 'assets') && tab !== 'discovered' && <Button type="primary" icon={<IconPlus />} onClick={() => setEdit({ kind: tab, item: {} })}>新建</Button>}</Space>
     <Button icon={<IconDownload />} onClick={() => download('/api/assets.csv', 'assets.csv').catch(e => setProblem(e.message))}>导出</Button></div>
   return <><Failed error={error || problem} />
     <Card><Title>{LABEL[tab]}</Title>{SEARCH[tab] && <Search fields={SEARCH[tab]} onSearch={setQ} />}{bar}{tab !== 'servers' && <Table rowKey={tab === 'discovered' ? 'key' : 'id'} data={rows} columns={columns[tab]} pagination={pages()} scroll={{ x: 900 }} noDataElement={empty[tab]} />}</Card>
-    {tab === 'servers' && (d.servers.length ? d.servers.map((s: any) => <Server key={s.id} s={s} user={user} reload={reload} />) : <Card><Empty description="还没有登记 MCP 服务。新建后读取工具清单，再审核。" /></Card>)}
-    {edit && <Edit {...edit} onClose={() => setEdit(null)} onSaved={reload} />}
+    {tab === 'servers' && (d.servers.length ? d.servers.map((s: any) => <Server key={s.id} s={s} domains={d.domains} user={user} reload={reload} />) : <Card><Empty description="还没有登记 MCP 服务。新建后读取工具清单，再审核。" /></Card>)}
+    {edit && <Edit {...edit} domains={d.domains} onClose={() => setEdit(null)} onSaved={reload} />}
     <Modal title={`${key?.id} 的网关 key`} visible={!!key} closable={false} maskClosable={false} escToExit={false} footer={<Button type="primary" onClick={() => setKey(null)}>我已保存</Button>}><Alert type="warning" content="请现在复制并存进凭据系统，关闭后无法再次查看。" /><Typography.Paragraph copyable className="secret mono" style={{ marginTop: 16 }}>{key?.key}</Typography.Paragraph></Modal></>
 }

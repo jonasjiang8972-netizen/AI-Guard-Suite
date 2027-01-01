@@ -13,6 +13,7 @@ from ..common import keyed_hash, now_iso, sha256
 from ..credentials import Credentials
 from ..detection.client import DetectionClient
 from ..identity import Identity, TokenVerifier, revoked
+from ..originals import seal
 from ..policy.models import Agent, App, Bundle, Rule, Server
 from ..settings import Settings
 from ..sts import TokenService
@@ -70,8 +71,10 @@ class PolicyCache:
 class AuditEmitter:
     """异步批量上报；控制面不可达时写本地文件排队，恢复后补传。事件自带编号，重复上报不会重复入库。"""
 
-    def __init__(self, settings: Settings, http: httpx.AsyncClient, component: str):
+    def __init__(self, settings: Settings, http: httpx.AsyncClient, component: str, credentials: Credentials | None = None):
         self.http, self.component = http, component
+        self.credentials, self.original_ref = credentials, settings.original_key_ref
+        self._original_key = (float("-inf"), "")
         self.hash_key, self.location = settings.hash_key, settings.location
         self.spool = Path(settings.data_dir) / f"audit-spool-{component}.jsonl"
         self.queue: list[dict] = []
@@ -88,9 +91,27 @@ class AuditEmitter:
     def content_hash(self, text: str) -> str:
         return keyed_hash(self.hash_key, text) if text else ""
 
+    async def _seal(self, e: dict):
+        """原文加密后再离开这个进程。取不到密钥就不存，并在审计里说明。明文不写日志、不进本地排队文件。"""
+        text = e.pop("_original", "")
+        if not text:
+            return
+        try:
+            at, key = self._original_key
+            if time.monotonic() - at > 300:
+                key = await self.credentials.get(self.original_ref) if self.credentials else ""
+                self._original_key = (time.monotonic(), key)
+            if not key:
+                raise ValueError
+            e["original"] = seal(key, text, f"{e['id']}|{e['app_id']}")
+        except ValueError:
+            e["detail"] = "；".join(x for x in (e.get("detail"), "没有取到加密密钥，原文没有保存") if x)
+
     async def flush(self):
         async with self.lock:
             batch, self.queue = self.queue, []
+            for e in batch:
+                await self._seal(e)
             pending = []
             if self.spool.exists():
                 pending = [json.loads(x) for x in self.spool.read_text("utf-8").splitlines() if x.strip()]
@@ -117,7 +138,7 @@ class Runtime:
             base_url=s.control_url, headers={"X-AIGS-Service": s.service_token}, timeout=5, transport=control_transport
         )
         self.policy = PolicyCache(s, self.control, component)
-        self.audit = AuditEmitter(s, self.control, component)
+        self.audit = AuditEmitter(s, self.control, component, self.policy.credentials)
         self.detection = DetectionClient(
             s.detection_url, s.service_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
         )

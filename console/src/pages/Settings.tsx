@@ -1,7 +1,7 @@
 import { Alert, Badge, Button, Card, Empty, Form, Input, InputNumber, InputTag, Link, Modal, Radio, Select, Skeleton, Space, Switch, Table, Tag, Typography } from '@arco-design/web-react'
 import { IconArrowDown, IconArrowUp, IconDelete, IconPlus } from '@arco-design/web-react/icon'
 import { useState } from 'react'
-import { type User, api, can, useData } from '../api'
+import { type User, api, can, may, useData } from '../api'
 import { Facts, Failed, Time, Title, options, useAsk, useToast } from '../ui'
 
 const KIND: Record<string, string> = { feishu: '飞书', dingtalk: '钉钉', wecom: '企业微信', teams: 'Teams', generic: '其他（通用接口）' }
@@ -23,7 +23,7 @@ function State({ s }: { s?: any }) {
 
 function Channels({ d, user, reload }: { d: any; user: User; reload: () => void }) {
   const [edit, setEdit] = useState<any>(null), [error, setError] = useState(''), [busy, setBusy] = useState(''), [form] = Form.useForm()
-  const toast = useToast(), ask = useAsk(), sys = can(user, 'sysadmin'), kind = Form.useWatch('kind', form) ?? edit?.kind ?? 'feishu', mode = Form.useWatch('mode', form) ?? edit?.mode ?? 'card'
+  const toast = useToast(), ask = useAsk(), sys = may(user, 'channels'), kind = Form.useWatch('kind', form) ?? edit?.kind ?? 'feishu', mode = Form.useWatch('mode', form) ?? edit?.mode ?? 'card'
   const id = Form.useWatch('id', form) ?? edit?.id
   const open = (c: any) => { setError(''); setEdit(c) }
   async function save() {
@@ -65,7 +65,7 @@ function Bindings({ d, user, reload }: { d: any; user: User; reload: () => void 
     {sent && <Alert style={{ marginBottom: 16 }} type={fresh ? 'success' : 'info'} content={fresh ? '绑定成功。' : '卡片已发出，请到 IM 里点“收到”。'} />}<Failed error={error} /></>}
     <Table rowKey={(r: any) => `${r.channel}|${r.user_id}`} data={d.bindings} pagination={false} scroll={{ x: 760 }} noDataElement={<Empty description="还没有人绑定" />} columns={[{ title: '人员', render: (_, b: any) => <>{b.user_name}<div className="mono muted">{b.user_id}</div></> }, { title: 'IM', render: (_, b: any) => <>{name(b.channel)}<div className="mono muted">{b.im_user}</div></> },
       { title: '可以审批', width: 190, render: (_, b: any) => !b.approver ? <span className="muted">不是流程审批人</span> : b.proven ? <Tag size="small" color="green">可以在卡片里审批</Tag> : <Tag size="small" color="orange">只收链接</Tag> }, { title: '绑定时间', dataIndex: 'bound_at', width: 150, render: v => <Time v={v} /> },
-      { title: '操作', width: 90, render: (_, b: any) => (b.user_id === user.id || can(user, 'sysadmin', 'secadmin')) && <Button type="text" size="small" status="danger" onClick={() => ask({ title: `解除 ${b.user_name} 的绑定`, action: '解除', danger: true, needReason: false, done: '已解除', impact: <p>{b.user_name} 不再收到卡片，已经发出去的卡片也不能再用来审批。</p>, run: async () => { await api(`/api/im-channels/${b.channel}/bindings/${encodeURIComponent(b.user_id)}`, 'DELETE'); reload() } })}>解除</Button> }]} /></Card>
+      { title: '操作', width: 90, render: (_, b: any) => (b.user_id === user.id || (may(user, 'channels') || may(user, 'routing'))) && <Button type="text" size="small" status="danger" onClick={() => ask({ title: `解除 ${b.user_name} 的绑定`, action: '解除', danger: true, needReason: false, done: '已解除', impact: <p>{b.user_name} 不再收到卡片，已经发出去的卡片也不能再用来审批。</p>, run: async () => { await api(`/api/im-channels/${b.channel}/bindings/${encodeURIComponent(b.user_id)}`, 'DELETE'); reload() } })}>解除</Button> }]} /></Card>
 }
 
 /** 审批顺序：从上往下推送，可以上下移动。 */
@@ -79,7 +79,7 @@ function Levels({ value = [], onChange, people, disabled }: { value?: any[]; onC
 }
 
 function Route({ d, user, reload }: { d: any; user: User; reload: () => void }) {
-  const [form] = Form.useForm(), [error, setError] = useState(''), [busy, setBusy] = useState(false), toast = useToast(), sec = can(user, 'secadmin'), v = d.rule_change
+  const [form] = Form.useForm(), [error, setError] = useState(''), [busy, setBusy] = useState(false), toast = useToast(), sec = may(user, 'routing'), v = d.rule_change
   const channel = Form.useWatch('channel', form) ?? v?.channel ?? d.channels[0]?.id, on = Form.useWatch('enabled', form) ?? v?.enabled ?? false
   const people = d.bindings.filter((b: any) => b.channel === channel && b.approver)
   async function save() {
@@ -101,7 +101,7 @@ function Route({ d, user, reload }: { d: any; user: User; reload: () => void }) 
 }
 
 function Notice({ d, user, reload }: { d: any; user: User; reload: () => void }) {
-  const [form] = Form.useForm(), [error, setError] = useState(''), [busy, setBusy] = useState(false), toast = useToast(), sec = can(user, 'secadmin'), channel = Form.useWatch('channel', form) ?? d.notice?.channel ?? ''
+  const [form] = Form.useForm(), [error, setError] = useState(''), [busy, setBusy] = useState(false), toast = useToast(), sec = may(user, 'routing'), channel = Form.useWatch('channel', form) ?? d.notice?.channel ?? ''
   async function save() {
     let x: any
     try { x = await form.validate() } catch { return }
@@ -122,7 +122,7 @@ function Mail({ d, user }: { d: any; user: User }) {
   const send = async () => { setBusy(true); setError(''); try { await api('/api/mail/test', 'POST', { to: to.trim() }); toast('已发出，请查收') } catch (e) { setError((e as Error).message) } finally { setBusy(false) } }
   return <Card><Title>邮件</Title><Facts rows={[['邮件服务器', d.mail.configured ? <span className="mono">{d.mail.host}</span> : <span className="caution">没有配置，不能抄送，也不能在 IM 中断时改发邮件</span>], ...(d.mail.configured ? [['发件地址', <span className="mono">{d.mail.from}</span>], ['状态', <State s={d.mail.state} />]] as any : [])]} />
     <p className="muted" style={{ margin: '12px 0' }}>邮件服务器在部署配置里填（AIGS_SMTP_ 开头的几项），不在这里改。</p>
-    {d.mail.configured && can(user, 'sysadmin') && <Space wrap><Input value={to} onChange={setTo} placeholder="收件邮箱" aria-label="收件邮箱" style={{ width: 280 }} /><Button loading={busy} disabled={!to.trim()} onClick={send}>发测试邮件</Button></Space>}<Failed error={error} /></Card>
+    {d.mail.configured && may(user, 'channels') && <Space wrap><Input value={to} onChange={setTo} placeholder="收件邮箱" aria-label="收件邮箱" style={{ width: 280 }} /><Button loading={busy} disabled={!to.trim()} onClick={send}>发测试邮件</Button></Space>}<Failed error={error} /></Card>
 }
 
 /** P-17 流程审批通道。 */

@@ -84,7 +84,7 @@ export function Providers({ children }: { children: ReactNode }) {
 }
 
 /** 一次任务的完整链路，按检查点先后排列。 */
-export function Trace({ rows }: { rows: any[] }) {
+export function Trace({ rows, extra }: { rows: any[]; extra?: (e: any) => ReactNode }) {
   return <Timeline className="trace">{rows.map(e => {
     const hit = e.decision !== 'allow' || e.hits?.length > 0 || e.event_type === 'identity', stop = e.effect === 'blocked' || e.effect === 'fail_closed', human = e.event_type === 'confirmation', note = e.event_type === 'identity'
     return <Timeline.Item key={e.id} dotColor={stop ? 'rgb(var(--red-6))' : hit || e.effect === 'fail_open' ? 'rgb(var(--orange-6))' : 'rgb(var(--green-6))'}>
@@ -93,7 +93,7 @@ export function Trace({ rows }: { rows: any[] }) {
       {(e.server || e.model) && <p className="mono">{e.tool ? `${e.server}/${e.tool}` : e.server || e.model}{e.destination && e.checkpoint === 'C4' ? `，去向：${DEST[e.destination] ?? e.destination}` : ''}</p>}
       {e.args_summary && <p>参数：<code>{e.args_summary}</code></p>}
       {e.hits?.map((h: any, i: number) => <p key={i}>{h.rule_name} <Mode v={h.mode} /> {h.labels?.join('、')}</p>)}
-      {e.excerpt && <blockquote>{e.excerpt}</blockquote>}{e.detail && <p className="muted">{e.detail}</p>}
+      {e.excerpt && <blockquote>{e.excerpt}</blockquote>}{e.detail && <p className="muted">{e.detail}</p>}{extra?.(e)}
     </Timeline.Item>
   })}</Timeline>
 }

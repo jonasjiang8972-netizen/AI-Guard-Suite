@@ -212,6 +212,9 @@ class MCPGateway:
 
     def _event(self, c: "Call", checkpoint: str, decision: str, effect: str, hits=(), **kw) -> str:
         hits = list(hits)
+        original = kw.pop("original", "")
+        if original and hits and self._keeps_original(c):
+            kw |= {"_original": original}
         return self.rt.audit.emit(
             event_type="checkpoint", trace_id=c.trace, checkpoint=checkpoint, decision=decision, effect=effect, hits=hits,
             app_id=c.agent.app_id if c.agent else "", agent_id=c.agent_label, user_id=c.ident.user_id, user_name=c.ident.user_name,
@@ -220,6 +223,10 @@ class MCPGateway:
             credential_ref=c.credential_ref, token_tier=c.server.token_tier if c.server else "", source=c.source, data_level=c.server.data_level if c.server else "",
             policy_revision=self.rt.policy.bundle.revision, **{**summarize_hits(hits), **kw},
         )
+
+    def _keeps_original(self, c: "Call") -> bool:
+        app = self.rt.policy.apps.get(c.agent.app_id) if c.agent else None
+        return bool(app and app.keep_original_days)
 
     def _builtin(self, rule_id: str, c: "Call", label: str) -> tuple[dict, bool]:
         """内置规则（未登记、影子 Agent、默认拒绝等）命中。规则缺失时按阻断处理。"""
@@ -427,11 +434,12 @@ class MCPGateway:
         except DetectionUnavailable as e:
             failure = str(e)
         c.args_summary = _summarize(args, detected)
-        c.args_hash = self.rt.audit.content_hash(json.dumps(args, sort_keys=True, ensure_ascii=False))
+        raw = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        c.args_hash, c.args_raw = self.rt.audit.content_hash(raw), raw if self._keeps_original(c) else ""
 
         # C2：授权
         ms = lambda: round((time.perf_counter() - t0) * 1000, 1)  # noqa: E731
-        common = {"args_summary": c.args_summary, "content_hash": c.args_hash}
+        common = {"args_summary": c.args_summary, "content_hash": c.args_hash, "original": c.args_raw}
         if c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
             decision, rule, reason = "deny", None, "此 Agent 没有登记使用该服务"
         else:
@@ -499,7 +507,7 @@ class MCPGateway:
         bind = {"user_id": c.ident.user_id, "agent_id": c.agent_label, "server": c.server_id, "tool": c.tool_name, "args_hash": c.args_hash}
         hit = {"rule_id": rule.id, "rule_name": rule.name, "rule_version": rule.version, "mode": "block", "action": "deny", "enforced": True,
                "severity": rule.severity, "count": 1, "categories": ["confirmation"], "labels": [reason]}
-        common = {"args_summary": c.args_summary, "content_hash": c.args_hash}
+        common = {"args_summary": c.args_summary, "content_hash": c.args_hash, "original": c.args_raw}
         if not c.ident.user_id:
             eid = self._event(c, "C2", "confirm", "blocked", [hit], detail="Agent 自主调用，没有可以确认的发起人，按拒绝处理", **common)
             return self.refuse(c, eid, DENY_TEXT)
@@ -580,6 +588,7 @@ class MCPGateway:
                     # 在裁剪之前判断，并强制只看不改
                     seen = self._filter(c, result, [observing(r)]) if r.enabled else []
                     c.shadow_fields.append((r, [{**h, "enforced": mode_of(r, c.ctx) == "block"} for h in seen]))
+        raw = "\n".join(Slots(result, envelope=True).values) if self._keeps_original(c) else ""  # 裁剪之前的
         field_hits = self._filter(c, result, self.rt.policy.rules) if c.tool_name else []
         for r, seen in c.shadow_fields:
             self.rt.shadow.judge(r, c.ctx, c.trace, seen, field_hits)
@@ -594,7 +603,7 @@ class MCPGateway:
         except DetectionUnavailable as e:
             closed = bool(c.tool and c.tool.on_failure == "closed")
             eid = self._event(c, "C3", "deny" if closed else "allow", "fail_closed" if closed else "fail_open", field_hits,
-                              detection_status="unavailable", detail=str(e), content_hash=joined)
+                              detection_status="unavailable", detail=str(e), content_hash=joined, original=raw)
             return self.refuse(c, eid, UNAVAILABLE_TEXT) if closed else None
         res = apply_content(self.rt.policy.rules, "C3", c.ctx, texts, data["items"])
         if not quiet:
@@ -608,7 +617,7 @@ class MCPGateway:
         policy = res.policy_action if res.policy_action != "log" else "redact" if field_hits else "log"
         eid = self._event(
             c, "C3", {"log": "allow", "redact": "redact", "strip": "strip"}.get(policy, "deny"),
-            "blocked" if denied else "modified" if modified else "passed", hits, content_hash=joined, detection_status=data["status"],
+            "blocked" if denied else "modified" if modified else "passed", hits, content_hash=joined, original=raw, detection_status=data["status"],
             excerpt=masked_excerpt(texts[focus], data["items"][focus]["findings"]) if focus is not None and res.hits else "",
             languages=sorted({x for i in data["items"] for x in i["languages"]}), latency_ms=round((time.perf_counter() - t0) * 1000, 1),
             detail="含未检测的图片、音频或二进制内容" if slots.has_binary else "")
@@ -652,6 +661,7 @@ class Call:
         self.builtin_enforced: set[str] = set()
         self.shadow_fields: list = []
         self.args_hash = ""
+        self.args_raw = ""  # 只有这个应用开启了保存原文才有
         self.source = request.client.host if request.client else ""
         # 这次要取用的凭据引用：Agent 有自己的就用自己的。换子令牌的服务不用长期凭据
         self.credential_ref = "" if not self.server or self.server.token_tier == "exchange" else (

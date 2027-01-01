@@ -1,11 +1,15 @@
 """按教程步骤 1 至 6 给演示环境建资产和策略：全部走正式接口，包括"提交 + 另一人审批"。"""
 from .stack import Stack
 
+DOMAINS = [
+    {"id": "ecommerce", "name": "电商云账号", "kind": "cloud", "note": "官网、App 和订单系统"},
+    {"id": "hq-idc", "name": "总部机房", "kind": "idc", "note": "内部办公系统"},
+]
 APPS = [
-    {"id": "A1", "name": "官网与 App 智能客服", "owner": "客服中心", "data_level": "L2", "template": "external", "destination": "customer", "model": "demo-model",
+    {"id": "A1", "domain_id": "ecommerce", "name": "官网与 App 智能客服", "owner": "客服中心", "data_level": "L2", "template": "external", "destination": "customer", "model": "demo-model",
      "on_failure": "open", "block_message": "抱歉，这个问题我暂时无法回答。您可以换个说法，或联系人工客服。"},
     {"id": "A2", "name": "CRM 内置 AI 助手", "owner": "销售部", "data_level": "L3", "template": "saas", "destination": "saas", "model": "厂商托管"},
-    {"id": "A3", "name": "工单与审批流程 Agent", "owner": "信息部 工单系统组", "data_level": "L3", "template": "internal", "model": "demo-model"},
+    {"id": "A3", "domain_id": "hq-idc", "name": "工单与审批流程 Agent", "owner": "信息部 工单系统组", "data_level": "L3", "template": "internal", "model": "demo-model"},
     {"id": "A4", "name": "研发编码助手", "owner": "研发部", "data_level": "L3", "template": "dev", "model": "公有云模型 API"},
     {"id": "A5", "name": "低代码平台业务 Agent", "owner": "数字化办公室", "data_level": "L2", "template": "internal", "model": "平台内置路由"},
 ]
@@ -19,12 +23,12 @@ AGENTS = [
 ]
 # 工单系统支持 OAuth，用令牌交换；邮件系统只认静态 key，由网关现场注入；其余先做标注
 SERVERS = [
-    {"id": "erp-mcp", "name": "工单系统", "owner": "信息部 工单系统组", "data_level": "L3", "token_tier": "exchange"},
-    {"id": "order-mcp", "name": "订单服务", "owner": "电商组", "data_level": "L3"},
-    {"id": "mail-mcp", "name": "邮件服务", "owner": "信息部", "data_level": "L3", "untrusted_content": True,
+    {"id": "erp-mcp", "domain_id": "hq-idc", "name": "工单系统", "owner": "信息部 工单系统组", "data_level": "L3", "token_tier": "exchange"},
+    {"id": "order-mcp", "domain_id": "ecommerce", "name": "订单服务", "owner": "电商组", "data_level": "L3"},
+    {"id": "mail-mcp", "domain_id": "hq-idc", "name": "邮件服务", "owner": "信息部", "data_level": "L3", "untrusted_content": True,
      "credential_ref": "vault:corp-vault/mail-service#api_key", "credential_style": "header", "credential_header": "X-API-Key"},
     {"id": "contract-mcp", "name": "合同库", "owner": "法务部", "data_level": "L4"},
-    {"id": "db-mcp", "name": "报表库", "owner": "数据组", "data_level": "L3"},
+    {"id": "db-mcp", "domain_id": "hq-idc", "name": "报表库", "owner": "数据组", "data_level": "L3"},
     {"id": "weather-mcp", "name": "第三方天气服务", "owner": "信息部", "data_level": "L1", "external": True},
 ]
 VAULT = {"kind": "vault", "name": "集团凭据保险箱", "auth": "approle", "prefix": "aigs"}
@@ -75,6 +79,8 @@ def seed(st: Stack) -> dict[str, str]:
     sysadmin, sec, approver = st.api("qian.sys"), st.api("sun.sec"), st.api("zhou.appr")
     with sysadmin, sec, approver:
         sec.put("/api/connectors/corp-vault", json={**VAULT, "address": st.url("vault")})
+        for d in DOMAINS:
+            sysadmin.put(f"/api/domains/{d['id']}", json=d)
         for a in APPS:
             up = {"upstream_base_url": st.url("llm") + "/v1"} if a["id"] in ("A1", "A3") else {}
             sysadmin.put(f"/api/apps/{a['id']}", json={**a, **up})
@@ -101,6 +107,7 @@ def seed(st: Stack) -> dict[str, str]:
         for rid in BLOCK_A1:
             publish(sec, approver, {**_core(current[rid]), "overrides": [{"apps": ["A1"], "mode": "block"}]}, "先对 A1 阻断，其余应用继续观察")
         _approval(st, sysadmin, sec)
+        _access(st, sec)
     st.sync()
     return keys
 
@@ -108,13 +115,23 @@ def seed(st: Stack) -> dict[str, str]:
 def _approval(st: Stack, sysadmin, sec):
     """接上 IM：系统管理员建通道，三个人各自给自己发卡片、在 IM 里点一下完成绑定，安全管理员定审批顺序。"""
     sysadmin.put("/api/im-channels/demo-im", json={**IM, "url": st.url("im") + "/push"})
-    for uid, im in (("zhou.appr", "im-zhou"), ("wu.appr", "im-wu"), ("qian.sys", "im-qian")):
+    for uid, im in (("zhou.appr", "im-zhou"), ("wu.appr", "im-wu"), ("qian.sys", "im-qian"), ("li.audit", "im-li")):
         with st.api(uid) as me:
             me.post("/api/im-channels/demo-im/test", json={"im_user": im})
         st.im.press(st.im.wait(im), "approve").raise_for_status()
     sec.put("/api/approval-settings/rule_change", json={
         "channel": "demo-im", "timeout_minutes": 60, "cc": ["sec-team@hengyuan.example"], "levels": [{"title": "主负责人", "user_id": "zhou.appr"}, {"title": "A 岗", "user_id": "wu.appr"}]})
     sec.put("/api/approval-settings/notice", json={"channel": "demo-im", "users": ["qian.sys"], "emails": ["secops@hengyuan.example"]})
+
+
+def _access(st: Stack, sec):
+    """受限超级管理员给子公司的值班员分配操作员，只管电商资源域；A3 开启保存原文，用来演示双人授权。"""
+    with st.api("gao.op") as me:
+        me.get("/api/me")
+    with st.api("he.super") as boss:
+        boss.post("/api/access/assignments", json={"user_id": "gao.op", "user_name": "高远", "role": "operator", "domains": ["ecommerce"], "reason": "电商子公司值班"})
+        boss.put("/api/commercial", json={"licence": {"customer": "恒远集团（虚构）", "number": "DEMO-0001", "edition": "演示版", "versions": "0.1.x", "expires_on": "2027-12-31"}, "reason": "登记演示许可证"})
+    sec.put("/api/masking/A3", json={"days": 7, "reason": "演示双人授权"})
 
 
 def _core(rule: dict) -> dict:

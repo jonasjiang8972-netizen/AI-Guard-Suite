@@ -2,7 +2,7 @@ import { Alert, Button, Card, Checkbox, DatePicker, Empty, Form, Input, InputNum
 import { IconDelete, IconPlus } from '@arco-design/web-react/icon'
 import { type ReactNode, useEffect, useState } from 'react'
 import { Bench, OUT, percent } from './Bench'
-import { type User, api, can, useData } from '../api'
+import { type User, api, may, useData } from '../api'
 import { ACTION, CHECKPOINTS, DEST, Facts, Failed, MODE, Mode, Panel, Reason, SEVERITY, Search, type SearchField, Time, Title, match, openRow, options, pages, useAsk, useToast } from '../ui'
 
 const KIND: Record<string, string> = { content: '内容检测', tool_grant: '工具授权', field_filter: '返回字段', builtin: '内置' }
@@ -130,11 +130,11 @@ function Detail({ r, user, reload }: { r: any; user: User; reload: () => void })
   const vs = useData<any[]>(`/api/rules/${r.id}/versions`), line = useData<any[]>(`/api/rules/${r.id}/timeline`)
   const [edit, setEdit] = useState(false), [to, setTo] = useState(0)
   const ask = useAsk()
-  const sec = can(user, 'secadmin'), back = () => { reload(); vs.reload(); line.reload() }
+  const sec = may(user, 'rules'), back = () => { reload(); vs.reload(); line.reload() }
   return <div className="stack"><div><p className="mono muted">{r.id}</p>{r.description && <p>{r.description}</p>}</div>
     {r.in_progress && <Alert type="info" content={<>版本 {r.in_progress.version} 正在测试台。<Link href={`#/rules/bench/${r.id}@${r.in_progress.version}`}>去查看</Link></>} />}
-    {(sec || can(user, 'sysadmin')) && <Space>{sec && <Button type="primary" onClick={() => setEdit(true)}>修改</Button>}
-      {can(user, 'secadmin', 'sysadmin') && r.active && (r.mode !== 'observe' || r.overrides.length > 0) && <Button status="danger" onClick={() => ask({ title: '退回观察模式', action: '退回观察', danger: true, done: '已退回观察，几秒内在网关生效', impact: <p>「{r.name}」立即停止拦截，只记录。不需要审批，操作会留痕。已经拦截或放行的请求不受影响。</p>, run: async reason => { await api(`/api/rules/${r.id}/observe`, 'POST', { reason }); back() } })}>退回观察</Button>}</Space>}
+    {(sec || may(user, 'observe')) && <Space>{sec && <Button type="primary" onClick={() => setEdit(true)}>修改</Button>}
+      {may(user, 'observe') && r.active && (r.mode !== 'observe' || r.overrides.length > 0) && <Button status="danger" onClick={() => ask({ title: '退回观察模式', action: '退回观察', danger: true, done: '已退回观察，几秒内在网关生效', impact: <p>「{r.name}」立即停止拦截，只记录。不需要审批，操作会留痕。已经拦截或放行的请求不受影响。</p>, run: async reason => { await api(`/api/rules/${r.id}/observe`, 'POST', { reason }); back() } })}>退回观察</Button>}</Space>}
     <Body r={r} />
     <Tabs><Tabs.TabPane key="v" title="版本"><Failed error={vs.error} /><List dataSource={vs.data ?? []} render={v => <List.Item key={v.version} extra={<Space direction="vertical" align="end">{v.report_id && <Link href={`#/rules/bench/${r.id}@${v.version}`}>测试报告</Link>}{sec && !v.active && v.activated_at && <Button size="small" onClick={() => setTo(v.version)}>回退到这里</Button>}</Space>}>
       <p><strong>版本 {v.version}</strong> {v.active ? '生效中' : v.activated_at ? '曾经生效' : ({ rejected: '被驳回', superseded: '没有生效' } as any)[v.stage] ?? '还在测试台'} <Mode v={v.doc.mode} /></p><p>{v.reason}</p><p className="muted">{v.source}，{v.author_name}，<Time v={v.created_at} />{v.approved_by && `，审批：${v.approved_by}`}</p></List.Item>} /></Tabs.TabPane>
@@ -159,7 +159,7 @@ function Changes({ user }: { user: User }) {
   const decide = (c: any, approve: boolean) => ask({ title: approve ? '通过并生效' : '驳回', action: approve ? '通过' : '驳回', danger: approve && c.new.mode === 'block', done: approve ? '已通过，几秒内在网关生效' : '已驳回',
     impact: <p>「{c.rule_name}」版本 {c.version}{approve ? '会立即生效' : '不会生效，当前版本不变'}。{approve && c.new.mode === 'block' && '这条规则会开始真正拦截。'}</p>, run: async comment => { await api(`/api/changes/${c.id}/decision`, 'POST', { approve, comment }); reload() } })
   return <><Failed error={error} retry={reload} />{pend.length === 0 && <Card><Empty description="没有等待审批的变更" /></Card>}
-    {pend.map(c => { const mine = can(user, 'approver') && c.author !== user.id && c.version_author !== user.id
+    {pend.map(c => { const mine = may(user, 'approval') && c.author !== user.id && c.version_author !== user.id
       return <Card key={c.id}><Title extra={mine && <Space><Button onClick={() => decide(c, false)}>驳回</Button><Button type="primary" onClick={() => decide(c, true)}>通过</Button></Space>}>{c.rule_name}　版本 {c.version}</Title>
         <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!mine && '。等待流程审批人处理，修改人不能审批自己的变更。'}</p>{c.approval && <Progress a={c.approval} />}
         <div className="compare">{c.old && <div><Typography.Title heading={6}>现在</Typography.Title><Body r={c.old} /></div>}<div><Typography.Title heading={6}>{c.old ? '改为' : '新规则（现在没有这条）'}</Typography.Title><Body r={c.new} /></div></div>
@@ -178,10 +178,10 @@ export function Rules({ user, arg }: { user: User; arg: string }) {
   if (arg === 'changes') return <Changes user={user} />
   if (arg === 'bench' || arg.startsWith('bench/')) return <Bench user={user} arg={arg.slice(6)} />
   if (!data) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation text={{ rows: 6 }} />}</Card>
-  const sel = data.find(r => r.id === arg), on = data.filter(r => r.active && (r.mode !== 'observe' || r.overrides.length)), sec = can(user, 'secadmin')
+  const sel = data.find(r => r.id === arg), on = data.filter(r => r.active && (r.mode !== 'observe' || r.overrides.length)), sec = may(user, 'rules')
   return <Card><Title>规则</Title><Search fields={FIELDS} onSearch={setQ} />
     <div className="toolbar"><Space wrap>{sec && <Button type="primary" icon={<IconPlus />} onClick={() => setCreating(true)}>新建规则</Button>}{sec && <Button onClick={() => setRevoking(true)}>按时间撤回</Button>}</Space>
-      {can(user, 'secadmin', 'sysadmin') && on.length > 0 && <Button status="danger" onClick={() => ask({ title: '全部退回观察模式', action: '全部退回观察', danger: true, done: '全部规则已退回观察', impact: <p>{on.length} 条规则立即停止拦截和告警，只记录。已封禁的服务、工具和已冻结的 Agent 不受影响。用于业务受影响时快速止损。</p>, run: async reason => { await api('/api/rules/observe-all', 'POST', { reason }); reload() } })}>全部退回观察</Button>}</div>
+      {may(user, 'observe') && on.length > 0 && <Button status="danger" onClick={() => ask({ title: '全部退回观察模式', action: '全部退回观察', danger: true, done: '全部规则已退回观察', impact: <p>{on.length} 条规则立即停止拦截和告警，只记录。已封禁的服务、工具和已冻结的 Agent 不受影响。用于业务受影响时快速止损。</p>, run: async reason => { await api('/api/rules/observe-all', 'POST', { reason }); reload() } })}>全部退回观察</Button>}</div>
     <Failed error={error} retry={reload} />
     <Table rowKey="id" data={data.filter(r => match(r, q, FIELDS)).sort((a, b) => a.checkpoint.localeCompare(b.checkpoint))} pagination={pages(20)} scroll={{ x: 980 }} noDataElement="没有符合条件的规则。" onRow={openRow(r => { location.hash = `#/rules/${r.id}` })} columns={[
       { title: '检查点', dataIndex: 'checkpoint', width: 130, render: v => `${v} ${CHECKPOINTS.find(c => c[0] === v)?.[1]}` }, { title: '规则', render: (_, r: any) => <><strong>{r.name}</strong>{!r.active && <div className="caution">没有生效</div>}{r.in_progress && <div className="caution">版本 {r.in_progress.version} 在测试台</div>}{!r.enabled && <div className="muted">已停用</div>}</> }, { title: '类型', dataIndex: 'kind', width: 110, render: v => KIND[v] },
