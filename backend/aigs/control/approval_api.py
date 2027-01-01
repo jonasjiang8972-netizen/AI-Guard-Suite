@@ -7,7 +7,7 @@ from sqlalchemy import delete, select, update
 from ..im import Callback, Channel
 from ..mail import MailError
 from . import db, nhi, notify
-from .approvals import Hub
+from .approvals import Hub, void_tests
 from .service import Problem, admin_event
 
 SYSADMIN, SECADMIN, APPROVER = "sysadmin", "secadmin", "approver"
@@ -61,6 +61,7 @@ def register(app, store, settings, need, hub: Hub):
             if old and any(old.get(k) != getattr(ch, k) for k in IDENTITY):
                 c.execute(update(db.bindings).where(db.bindings.c.channel == cid).values(proven=False))
                 c.execute(delete(db.channel_state).where(db.channel_state.c.id == cid))
+                void_tests(c, cid)
             admin_event(store, c, user, "im-channel.save", cid, f"{ch.name}（{'卡片按钮' if ch.mode == 'card' else '链接方式'}）")
         return {"ok": True}
 
@@ -73,6 +74,7 @@ def register(app, store, settings, need, hub: Hub):
                 raise Problem(404, "没有这个通道")
             c.execute(delete(db.bindings).where(db.bindings.c.channel == cid))
             c.execute(delete(db.channel_state).where(db.channel_state.c.id == cid))
+            void_tests(c, cid)
             admin_event(store, c, user, "im-channel.delete", cid)
         return {"ok": True}
 
@@ -96,6 +98,7 @@ def register(app, store, settings, need, hub: Hub):
             if not row:
                 raise Problem(404, "没有这个绑定")
             c.execute(delete(t).where(t.c.channel == cid, t.c.user_id == user_id))
+            void_tests(c, cid, user_id)
             notify.event(store, c, "unbind", row.user_name, f"解除 IM 账号 {row.im_user} 的绑定（通道 {cid}）", user)
         return {"ok": True}
 

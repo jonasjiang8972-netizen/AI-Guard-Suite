@@ -225,6 +225,59 @@ def test_binding_needs_the_person_in_im(demo):
     assert call(st, "sun.sec", "DELETE", CH + "/bindings/sun.sec").status_code == 200
 
 
+def test_one_im_account_cannot_become_two_people(demo):
+    """两个人都在对方绑定之前给同一个 IM 账号发了卡片：只有先点的那张算数。"""
+    st, _ = demo
+    try:
+        cards = []
+        for who in ("sun.sec", "zhao.op"):
+            n = len(st.im.cards)
+            assert call(st, who, "POST", CH + "/test", json={"im_user": "im-sun"}).status_code == 200
+            cards.append(st.im.wait("im-sun", n))
+        assert st.im.press(cards[0], "approve").json()["ok"]
+        r = st.im.press(cards[1], "approve").json()
+        assert r["ok"] is False and "已经绑定给" in r["message"]
+        assert [b["user_id"] for b in call(st, "sun.sec", "GET", "/api/approval-settings").json()["bindings"] if b["im_user"] == "im-sun"] == ["sun.sec"]
+    finally:
+        call(st, "sun.sec", "DELETE", CH + "/bindings/sun.sec")
+
+
+def test_old_test_cards_cannot_restore_a_removed_binding(demo):
+    st, _ = demo
+    store = st.services["control"].app.state.store
+
+    def send():
+        n = len(st.im.cards)
+        assert call(st, "wu.appr", "POST", CH + "/test", json={"im_user": "im-wu"}).status_code == 200
+        return st.im.wait("im-wu", n)
+    bound = lambda: any(b["user_id"] == "wu.appr" for b in call(st, "sun.sec", "GET", "/api/approval-settings").json()["bindings"])  # noqa: E731
+    try:
+        old = send()
+        assert call(st, "sun.sec", "DELETE", CH + "/bindings/wu.appr").status_code == 200
+        assert st.im.press(old, "approve").json()["ok"] is False and not bound()
+        late = send()
+        with store.write() as c:
+            c.execute(update(db.deliveries).where(db.deliveries.c.id == late["token"][:32]).values(created_at="2020-01-01T00:00:00+00:00"))
+        assert st.im.press(late, "approve").json()["ok"] is False and not bound()
+        first, second = send(), send()
+        assert st.im.press(first, "approve").json()["ok"] is False  # 重发后旧的作废
+    finally:
+        assert st.im.press(second, "approve").json()["ok"] and bound()
+
+
+def test_first_bad_callback_on_a_new_channel(demo):
+    """刚接入、还没推送过的通道收到伪造回调，也要正常拒绝并留痕。"""
+    st, _ = demo
+    doc = {"name": "新通道", "kind": "generic", "url": "https://x.example/push", "secret_ref": "vault:corp-vault/im-demo#secret"}
+    assert call(st, "qian.sys", "PUT", "/api/im-channels/fresh", json=doc).status_code == 200
+    try:
+        assert httpx.post(st.url("control") + "/im/fresh/callback", content=b"{}", trust_env=False).status_code == 401
+        ch = next(x for x in call(st, "qian.sys", "GET", "/api/approval-settings").json()["channels"] if x["id"] == "fresh")
+        assert ch["state"]["bad_count"] == 1 and ch["state"]["bad_reason"] == "签名不正确"
+    finally:
+        call(st, "qian.sys", "DELETE", "/api/im-channels/fresh")
+
+
 def test_changing_the_channel_voids_old_proofs(demo):
     st, _ = demo
     doc = {k: v for k, v in call(st, "qian.sys", "GET", "/api/approval-settings").json()["channels"][0].items() if k not in ("state", "callback_url")}

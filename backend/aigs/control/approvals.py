@@ -19,6 +19,8 @@ from .service import Problem
 log = logging.getLogger("aigs.approvals")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # 企业微信把密钥放在地址参数里，不能进日志
 
+# 测试卡片多久内点才算数：审批人角色是发卡片时确认的，隔久了可能已经收回
+TEST_MINUTES = 30
 # 失败后隔多久重试；用完就降级
 RETRY = (5, 20)
 UNCHECKED = "（没能检查其中有没有敏感内容，请到控制台查看）"
@@ -27,7 +29,14 @@ UNCHECKED = "（没能检查其中有没有敏感内容，请到控制台查看�
 def record_state(c, cid: str, **v):
     t = db.channel_state
     if c.execute(update(t).where(t.c.id == cid).values(**v)).rowcount == 0:
-        c.execute(insert(t).values(id=cid, bad_count=0, **v))
+        c.execute(insert(t).values(**{"bad_count": 0, **v, "id": cid}))
+
+
+def void_tests(c, channel: str, user_id: str = ""):
+    """作废还没点的测试卡片：重发、解除绑定、换了通道配置之后，旧卡片不能再用来绑定。"""
+    t = db.deliveries
+    cond = [t.c.kind == "test", t.c.channel == channel, t.c.result.is_(None)] + ([t.c.user_id == user_id] if user_id else [])
+    c.execute(update(t).where(*cond).values(result="已作废"))
 
 
 def expire(store, c):
@@ -231,6 +240,7 @@ class Hub:
         im_user = im_user.strip()
         t = db.deliveries
         with self.store.write() as c:
+            void_tests(c, cid, user["id"])
             b = db.bindings
             if taken := c.execute(select(b.c.user_name).where(b.c.channel == cid, b.c.im_user == im_user, b.c.user_id != user["id"])).scalar():
                 raise Problem(409, f"这个 IM 账号已经绑定给 {taken}")
@@ -313,6 +323,12 @@ class Hub:
                 return "这张卡片不是发给你的，没有处理", False, None
             if r.kind == "test":
                 if not r.clicked_at:
+                    b = db.bindings
+                    taken = c.execute(select(b.c.user_name).where(b.c.channel == ch.id, b.c.im_user == r.to[0], b.c.user_id != r.user_id)).scalar()
+                    why = "这张测试卡片已作废，请重新发一张" if r.result or r.created_at < notify.later(minutes=-TEST_MINUTES) else f"这个 IM 账号已经绑定给 {taken}" if taken else ""
+                    if why:
+                        notify.event(store, c, "callback.ignored", r.user_name, f"点了测试卡片，没有绑定：{why}", im_user=r.to[0])
+                        return why, False, None
                     record_state(c, ch.id, callback_at=now_iso())
                     self._bind(c, r, proven=True)
                     c.execute(update(t).where(t.c.id == did).values(clicked_at=now_iso(), result="已确认"))

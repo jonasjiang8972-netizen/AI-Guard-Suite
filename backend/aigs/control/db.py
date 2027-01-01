@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     insert,
@@ -161,7 +162,7 @@ channel_state = Table(
 # 平台账号和 IM 账号的对应关系，由本人登录后发卡片给自己、在 IM 里点一下建立
 bindings = Table(
     "bindings", md, Column("channel", String(32), primary_key=True), Column("user_id", String(128), primary_key=True), Column("user_name", String(128)), Column("im_user", String(160)),
-    Column("approver", Boolean), Column("proven", Boolean), Column("bound_at", String(32)),
+    Column("approver", Boolean), Column("proven", Boolean), Column("bound_at", String(32)), UniqueConstraint("channel", "im_user"),
 )
 approvals = Table(
     "approvals", md, Column("id", String(32), primary_key=True), Column("route", JSON, nullable=False), Column("level", Integer), Column("user_id", String(128)), Column("user_name", String(128)),
