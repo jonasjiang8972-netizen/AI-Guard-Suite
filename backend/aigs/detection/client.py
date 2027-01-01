@@ -1,7 +1,11 @@
 """网关侧的检测客户端：超时加熔断。检测引擎全挂时网关仍能按故障策略工作（架构 §19）。"""
+import re
 import time
 
 import httpx
+
+MAX_ITEMS = 20_000
+_LONE = re.compile(r"[\ud800-\udfff]")
 
 
 class DetectionUnavailable(Exception):
@@ -32,11 +36,17 @@ class DetectionClient:
             return {"items": [{"id": str(i), "findings": [], "languages": []} for i in range(len(texts))], "status": "ok"}
         if self.state == "open":
             raise DetectionUnavailable("熔断中")
+        if len(texts) > MAX_ITEMS:
+            raise DetectionOversize("内容条数超过检测上限")
+        # 半个代理字符编不进 UTF-8，不换掉的话请求发不出去，会被当成引擎故障，连续几次还会触发熔断
+        texts = [_LONE.sub("\ufffd", t) for t in texts]
         try:
             resp = await self.http.post("/v1/detect", json={
                 "items": [{"id": str(i), "text": t} for i, t in enumerate(texts)],
                 "detectors": detectors, "keywords": list(keywords),
             }, timeout=self.timeout + sum(map(len, texts)) / 200_000)  # 长内容按长度放宽，不能因为长就超时放行
+            if resp.status_code in (413, 422):
+                raise DetectionOversize("内容超出检测引擎能接受的范围")
             data = resp.raise_for_status().json()
         except (httpx.HTTPError, ValueError) as e:
             self.failures += 1

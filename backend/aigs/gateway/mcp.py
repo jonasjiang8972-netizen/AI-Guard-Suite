@@ -16,7 +16,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from ..common import from_source, make_traceparent, trace_id_from
+from ..common import BodyLimit, from_source, loads, make_traceparent, trace_id_from
 from ..credentials import CredentialError, auth_headers
 from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
@@ -195,7 +195,7 @@ class MCPGateway:
                         raise UpstreamError("返回内容过大")
                 if not raw:
                     raise UpstreamError(f"MCP 服务返回 {r.status_code}")
-                msg = json.loads(raw)
+                msg = loads(raw if isinstance(raw, bytes) else raw.encode())
                 if not isinstance(msg, dict) or "result" not in msg and "error" not in msg:
                     raise UpstreamError("MCP 服务返回的格式不正确")
                 return r.status_code, msg, back
@@ -280,7 +280,7 @@ class MCPGateway:
         if len(raw) > MAX_BODY:
             return rpc_error(None, -32600, "请求体过大", 413)
         try:
-            body = json.loads(raw)
+            body = loads(raw)
         except ValueError:
             return rpc_error(None, -32700, "请求体不是合法的 JSON", 400)
         if not isinstance(body, dict) or not isinstance(body.get("method"), str):
@@ -743,6 +743,7 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
         await gw.http.aclose()
 
     app = FastAPI(title="AIGS MCP 网关", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.add_middleware(BodyLimit)
     app.state.gw = gw
 
     @app.get("/healthz")

@@ -204,6 +204,15 @@ def _passed(c: Connection, v):
         raise Problem(409, "这个版本没有通过沙箱测试，不能生效")
 
 
+def chain(c: Connection, change_id: str) -> set[str] | None:
+    """走 IM 审批的单子，只有审批链上的人能处理，在控制台里点也一样。没有走 IM，或链上没有人能收到，返回 None：流程审批人都能处理。"""
+    from .access import modules
+    row = c.execute(select(db.approvals.c.route, db.approvals.c.level).where(db.approvals.c.id == change_id)).first()
+    if not row or row.level >= len(row.route["levels"]) or not modules(c)["im"]:
+        return None
+    return {lv["user_id"] for lv in row.route["levels"]}
+
+
 def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, comment: str, **via):
     """via：从 IM 来的决定，存档通道、IM 账号、审批单号和验签结果。"""
     ch = c.execute(select(db.changes).where(db.changes.c.id == change_id)).first()
@@ -214,6 +223,9 @@ def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, com
     v = need_version(c, ch.rule_id, ch.version)
     if actor["id"] in (ch.author, v.author):
         raise Problem(403, "修改人和提交人不能审批自己的变更")
+    who = chain(c, change_id)
+    if who is not None and actor["id"] not in who:
+        raise Problem(403, "这张审批单走 IM 审批，只有审批链上的人能处理")
     status = "approved" if approve else "rejected"
     if approve:
         _passed(c, v)
@@ -302,6 +314,9 @@ def revoke_plan(c: Connection, start: str, end: str) -> list[dict]:
         item = {"rule_id": rid, "name": latest.doc["name"], "changes": n, **rollback_impact(c, rid, before)}
         if row.active_version == before:
             item["skip"] = "现在生效的就是这段时间之前的版本"
+        elif c.execute(select(a.c.n).where(a.c.rule_id == rid, a.c.ts >= end).limit(1)).first():
+            # 直接撤会连后来的改动一起撤掉
+            item["skip"] = "这段时间之后又改过，请到规则详情里单独回退"
         out.append(item)
     return out
 
@@ -505,6 +520,10 @@ def draft_from_alert(store, c: Connection, alert_id: str, handling: str, actor: 
         hint = "已按 Agent 自主调用生成授权，请补上参数条件" if nhi else "请补上允许使用的员工角色和参数条件，否则测试不会通过"
     else:
         raise Problem(409, "这类告警不适合自动生成规则，请在策略页手工新建或修改")
+    row = c.execute(select(db.rules).where(db.rules.c.id == rule.id)).first()
+    if row and (cur := get_version(c, rule.id, row.latest_version)) and cur.version != row.active_version and cur.stage in ("draft", "tested", "shadow", "submitted"):
+        # 草稿以生效版本为底，直接存会把别人没走完的修改盖掉
+        raise Problem(409, f"这条规则的版本 {cur.version} 还在测试或审批，请等它处理完，或直接在那个版本上改")
     out = propose(store, c, rule, actor, reason, "告警建议")
     c.execute(update(db.alerts).where(db.alerts.c.id == alert_id).values(draft_rule=rule.id))
     return {**out, "hint": hint}
@@ -573,6 +592,11 @@ def decide_confirmation(store, c: Connection, cid: str, approve: bool, user_id: 
     c.execute(update(t).where(t.c.id == cid).values(status=status, decided_at=now_iso(), token_hash=sha256(token) if approve else None, key_params=None))
     _confirm_event(store, c, row, status, "发起人同意" if approve else "发起人拒绝")
     return {"status": status, **({"token": token} if approve else {})}
+
+
+def has_expired(c: Connection) -> bool:
+    t = db.confirmations
+    return bool(c.execute(select(t.c.id).where(t.c.status.in_(["pending", "approved"]), t.c.expires_at < now_iso()).limit(1)).first())
 
 
 def redeem(store, c: Connection, cid: str, req: dict) -> bool:

@@ -79,6 +79,7 @@ class AuditEmitter:
         self.spool = Path(settings.data_dir) / f"audit-spool-{component}.jsonl"
         self.queue: list[dict] = []
         self.lock = asyncio.Lock()
+        self.retry_at, self.wait = 0.0, 0.0
 
     def emit(self, **e):
         e.setdefault("id", uuid.uuid4().hex)
@@ -107,27 +108,47 @@ class AuditEmitter:
         except ValueError:
             e["detail"] = "；".join(x for x in (e.get("detail"), "没有取到加密密钥，原文没有保存") if x)
 
-    async def flush(self):
+    async def flush(self, final: bool = False):
         async with self.lock:
             batch, self.queue = self.queue, []
             for e in batch:
                 await self._seal(e)
+            # 半个代理字符写不进数据库，会让整批都存不下
+            batch = [json.loads(json.dumps(e, ensure_ascii=False).encode("utf-8", "replace")) for e in batch]
+            if time.monotonic() < self.retry_at and not final:
+                # 控制面还没恢复：先追加到本地，不去反复读整个排队文件
+                self._save(batch)
+                return
             pending = []
             if self.spool.exists():
-                pending = [json.loads(x) for x in self.spool.read_text("utf-8").splitlines() if x.strip()]
+                pending = [e for x in self.spool.read_text("utf-8").splitlines() if (e := _line(x))]
             todo = pending + batch
             if not todo:
                 return
             try:
                 for i in range(0, len(todo), 200):
                     (await self.http.post("/internal/events", json=todo[i:i + 200])).raise_for_status()
-                if pending:
-                    self.spool.unlink(missing_ok=True)
+                self.spool.unlink(missing_ok=True)
+                self.wait = 0.0
             except httpx.HTTPError:
-                if batch:
-                    with self.spool.open("a", encoding="utf-8") as f:
-                        os.chmod(self.spool, 0o600)
-                        f.writelines(json.dumps(e, ensure_ascii=False) + "\n" for e in batch)
+                self.wait = min(self.wait * 2 or 1.0, 30.0)
+                self.retry_at = time.monotonic() + self.wait
+                self._save(batch)
+
+    def _save(self, batch: list[dict]):
+        if not batch:
+            return
+        with self.spool.open("a", encoding="utf-8") as f:
+            os.chmod(self.spool, 0o600)
+            f.writelines(json.dumps(e) + "\n" for e in batch)
+
+
+def _line(text: str) -> dict | None:
+    """断电时最后一行可能只写了一半，跳过它，不能让后面的都补传不了。"""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 class Runtime:
@@ -140,7 +161,7 @@ class Runtime:
         self.policy = PolicyCache(s, self.control, component)
         self.audit = AuditEmitter(s, self.control, component, self.policy.credentials)
         self.detection = DetectionClient(
-            s.detection_url, s.service_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
+            s.detection_url, s.detection_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
         )
         self.shadow = Shadow(self)
         self.credentials = self.policy.credentials
@@ -197,7 +218,7 @@ class Runtime:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         await self._flush_shadow()
-        await self.audit.flush()
+        await self.audit.flush(final=True)
         await self.control.aclose()
         await self.credentials.aclose()
         await self.detection.http.aclose()

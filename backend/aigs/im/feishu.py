@@ -39,6 +39,11 @@ class Feishu(Adapter):
 
     async def parse(self, cb: Callback) -> Click | Reply:
         key, token = await self.secret("key_ref"), await self.secret("token_ref")
+        ts, sig = cb.headers.get("x-lark-request-timestamp", ""), cb.headers.get("x-lark-signature", "")
+        want = hashlib.sha256((ts + cb.headers.get("x-lark-request-nonce", "") + key).encode() + cb.body).hexdigest()
+        # 先验签再解密，不拿来历不明的密文去解
+        if sig and not hmac.compare_digest(want.encode(), sig.encode()):
+            raise BadCallback("签名不正确")
         try:
             d = json.loads(cb.body)
             if enc := d.get("encrypt"):
@@ -52,9 +57,7 @@ class Feishu(Adapter):
             if not same(d.get("token")):
                 raise BadCallback("Verification Token 不一致")
             return Reply({"challenge": d.get("challenge")})
-        ts = cb.headers.get("x-lark-request-timestamp", "")
-        want = hashlib.sha256((ts + cb.headers.get("x-lark-request-nonce", "") + key).encode() + cb.body).hexdigest()
-        if not hmac.compare_digest(want.encode(), cb.headers.get("x-lark-signature", "").encode()):
+        if not sig:
             raise BadCallback("签名不正确")
         fresh(ts)
         head, ev = d.get("header") or {}, d.get("event") or {}

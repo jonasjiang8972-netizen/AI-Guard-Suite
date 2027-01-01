@@ -28,7 +28,7 @@ class Identity:
 
     def user_keys(self) -> set[str]:
         """员工的各种标识。身份系统推送过来的账号不一定用 sub 做编号，所以都比一遍。"""
-        return {str(v).lower() for k in ("sub", "oid", "preferred_username", "upn", "email") if (v := self.user_claims.get(k))}
+        return {str(v).lower() for k in ("sub", "raw_sub", "oid", "preferred_username", "upn", "email") if (v := self.user_claims.get(k))}
 
     def delegation(self) -> list[dict]:
         if self.path != "delegated":
@@ -72,14 +72,22 @@ class TokenVerifier:
             if header.get("alg") not in ALGORITHMS:
                 raise IdentityError("令牌签名算法不允许")
             key = await self._key(issuer, header.get("kid", ""))
-            return jwt.decode(
+            claims = jwt.decode(
                 token, key, algorithms=ALGORITHMS, audience=self.audience, issuer=issuer,
                 options={"require": ["exp", "iss", "aud", "sub"]},
             )
+            return self._place(claims, issuer)
         except jwt.ExpiredSignatureError as e:
             raise IdentityError("令牌已过期") from e
         except jwt.PyJWTError as e:
             raise IdentityError("令牌校验未通过") from e
+
+    def _place(self, claims: dict, issuer: str) -> dict:
+        """编号只在一个签发方里唯一。第一个签发方的保持原样，其余的加上签发方，免得两边的 1001 被当成同一个人。"""
+        if issuer == next(iter(self.jwks_by_issuer)):
+            return claims
+        suffix = "@" + issuer.split("://", 1)[-1].rstrip("/")
+        return {**claims, "raw_sub": claims["sub"], **{k: f"{claims[k]}{suffix}" for k in ("sub", "client_id", "azp") if claims.get(k)}}
 
     def roles(self, claims: dict) -> list[str]:
         value = claims.get(self.roles_claim) or []

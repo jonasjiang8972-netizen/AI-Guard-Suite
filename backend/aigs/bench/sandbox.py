@@ -16,6 +16,7 @@ import time
 from ..common import now_iso
 
 TIMEOUT = 90
+_done: list[bool] = []
 
 
 class SandboxError(Exception):
@@ -78,21 +79,34 @@ class Pool:
             self.proc = None
 
 
-def _isolate() -> str:
+def _isolate(work: str) -> str:
     """禁网：能用网络命名空间就用；再加一道审计钩子，任何连接、监听、域名解析都直接报错。"""
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (TIMEOUT, TIMEOUT))
     resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 2**20, 16 * 2**20))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # 在已经占用的地址空间之上再给 1 GB
+    with open("/proc/self/statm") as f:
+        used = int(f.read().split()[0]) * resource.getpagesize()
+    resource.setrlimit(resource.RLIMIT_AS, (used + 2**30, used + 2**30))
     try:
         os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
         level = "独立进程，独立网络命名空间（无网络）"
     except (OSError, AttributeError):
         level = "独立进程，禁止联网"
 
+    allowed = tuple(os.path.realpath(p) + os.sep for p in {work, sys.prefix, sys.base_prefix, os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "/usr/share", "/etc/ssl"}) + ("/dev/null", "/dev/urandom", "/proc/self/")
+
     def deny(event, args):
+        if _done:
+            return  # 测试已经跑完，只剩清理工作目录
         if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn"):
             raise PermissionError(f"沙箱禁止 {event}")
+        if event in ("open", "sqlite3.connect") and isinstance(args[0], str | bytes):
+            # 只能碰自己的工作目录和程序自带的文件：控制面的数据目录里有数据库，也有按环境变量配置的密钥
+            path = os.path.realpath(os.fsdecode(args[0]))
+            if not path.startswith(allowed):
+                raise PermissionError(f"沙箱禁止访问 {path}")
     sys.addaudithook(deny)
     return level
 
@@ -101,14 +115,15 @@ def _child(job: dict, fd: int):
     with tempfile.TemporaryDirectory(prefix="aigs-sandbox-") as work:
         os.chdir(work)
         try:
-            level = _isolate()
+            level = _isolate(work)
             if job.get("probe"):
-                out = {"env": dict(os.environ), "isolation": level, "net": _probe()}
+                out = {"env": dict(os.environ), "isolation": level, "net": _probe(), "files": _probe_files()}
             else:
                 from .runner import run_job
                 out = {**run_job(job, work), "isolation": level}
         except Exception as e:
             out = {"error": f"沙箱执行出错：{type(e).__name__} {e}"[:300]}
+        _done.append(True)
         os.chdir("/")
     _write(fd, json.dumps(out, ensure_ascii=False).encode())
 
@@ -123,6 +138,17 @@ def _probe() -> str:
     except OSError as e:
         return type(e).__name__
     return "connected"
+
+
+def _probe_files() -> dict:
+    out = {}
+    for p in ("/etc/passwd", "/proc/1/environ", "ok.txt"):
+        try:
+            with open(p, "w" if p == "ok.txt" else "r"):
+                out[p] = "opened"
+        except OSError as e:
+            out[p] = type(e).__name__
+    return out
 
 
 def main():

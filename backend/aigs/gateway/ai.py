@@ -13,7 +13,7 @@ import httpx
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ..common import from_source, make_traceparent, trace_id_from
+from ..common import BodyLimit, from_source, loads, make_traceparent, trace_id_from
 from ..credentials import CredentialError
 from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
@@ -404,6 +404,7 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
         await gw.upstream.aclose()
 
     app = FastAPI(title="AIGS AI 网关", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.add_middleware(BodyLimit)
     app.state.gw = gw
 
     @app.get("/healthz")
@@ -441,7 +442,7 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
         if bad:
             return bad
         try:
-            body = await request.json()
+            body = loads(await request.body())
         except ValueError:
             return err(400, "请求体不是合法的 JSON", "invalid_request")
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not all(isinstance(m, dict) for m in body["messages"]):

@@ -1,4 +1,6 @@
 """运行配置。全部来自环境变量；密钥类配置没有默认值，缺失时拒绝启动。"""
+import hashlib
+import hmac
 import os
 from dataclasses import dataclass, field
 
@@ -16,6 +18,8 @@ class Settings:
     service_token: str = field(default_factory=lambda: _need("AIGS_SERVICE_TOKEN"))
     # 原文哈希和审计链使用的密钥。用 HMAC 而不是裸 SHA-256：证件号、手机号取值空间小，裸哈希可以被穷举还原
     hash_key: str = field(default_factory=lambda: _need("AIGS_HASH_KEY"))
+    # 检测引擎单独用一个令牌，这样检测容器里不用放上面那个：拿到服务令牌就能登记签名公钥、写审计
+    detection_token: str = ""
     control_url: str = field(default_factory=lambda: os.environ.get("AIGS_CONTROL_URL", "http://127.0.0.1:8080"))
     detection_url: str = field(default_factory=lambda: os.environ.get("AIGS_DETECTION_URL", "http://127.0.0.1:8083"))
     data_dir: str = field(default_factory=lambda: os.environ.get("AIGS_DATA_DIR", "./data"))
@@ -62,3 +66,12 @@ class Settings:
     console_dir: str = field(default_factory=lambda: os.environ.get("AIGS_CONSOLE_DIR", ""))
     # 仅演示用：控制台显示演示账号登录入口。生产环境不要设置
     demo_idp_url: str = field(default_factory=lambda: os.environ.get("AIGS_DEMO_IDP_URL", ""))
+
+    def __post_init__(self):
+        if not self.detection_token:
+            object.__setattr__(self, "detection_token", detection_token(self.service_token))
+
+
+def detection_token(service_token: str) -> str:
+    """没单独配置时，从服务令牌单向推算出来。"""
+    return os.environ.get("AIGS_DETECTION_TOKEN", "") or hmac.new(service_token.encode(), b"aigs-detection", hashlib.sha256).hexdigest()

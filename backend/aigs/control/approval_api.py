@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, update
 
+from .. import netcheck
 from ..im import Callback, Channel
 from ..mail import MailError
 from . import db, nhi, notify
@@ -52,6 +53,8 @@ def register(app, store, settings, need, hub: Hub):
             raise Problem(422, "链接方式要先用 AIGS_CONSOLE_URL 配置控制台地址，否则卡片里没有链接")
         with store.write() as c:
             old = db.get_doc(c, db.im_channels, cid)
+            if ch.url and (not old or old.get("url") != ch.url) and (why := netcheck.problem(ch.url, True)):
+                raise Problem(422, why)
             for ref in ch.refs():
                 nhi.check_ref(c, ref)
                 nhi.adopt(store, c, ref, "", f"{ch.name} 通知通道")

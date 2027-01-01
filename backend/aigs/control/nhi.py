@@ -277,6 +277,15 @@ def revocation_state(c: Connection) -> tuple[dict, set[str]]:
     return {(r.kind, r.id): r.since for r in c.execute(select(db.revocations))}, set(disabled_users(c))
 
 
+def signed_out(c: Connection, user_id: str) -> bool:
+    """授权被吊销后还没有重新登录过。IM 里点按钮不带令牌，只能这样判断。"""
+    since = c.execute(select(func.max(db.revocations.c.since)).where(db.revocations.c.kind == "user", db.revocations.c.id == user_id.lower())).scalar()
+    if since is None:
+        return False
+    seen = c.execute(select(db.people.c.last_seen).where(db.people.c.id == user_id)).scalar()
+    return not seen or datetime.fromisoformat(seen).timestamp() <= since
+
+
 # ---------- 长期凭据 ----------
 
 def _users_of(c: Connection) -> dict[str, list[dict]]:

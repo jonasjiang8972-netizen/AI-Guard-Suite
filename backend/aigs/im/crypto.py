@@ -3,6 +3,7 @@ import base64
 import binascii
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.padding import PKCS7
 
 from .base import BadCallback
 
@@ -13,10 +14,11 @@ def decrypt(key: bytes, iv: bytes, data: bytes, block: int = 16) -> bytes:
         raise BadCallback("密文长度不正确")
     d = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
     out = d.update(data) + d.finalize()
-    n = out[-1]
-    if not 1 <= n <= block or out[-n:] != bytes([n]) * n:
-        raise BadCallback("解密失败，请检查加密密钥")
-    return out[:-n]
+    unpad = PKCS7(block * 8).unpadder()
+    try:
+        return unpad.update(out) + unpad.finalize()
+    except ValueError as e:
+        raise BadCallback("解密失败，请检查加密密钥") from e
 
 
 def unbase64(text: str) -> bytes:

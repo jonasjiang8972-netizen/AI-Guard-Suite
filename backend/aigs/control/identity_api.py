@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
+from .. import netcheck
 from ..credentials import parse_ref
 from ..policy.models import Connector
 from . import db, nhi
@@ -161,6 +162,9 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
     def put_connector(cid: str, body: dict, user: dict = Depends(need("revoke"))):
         doc = Connector(**{**body, "id": cid})
         with store.write() as c:
+            old = db.get_doc(c, db.connectors, cid)
+            if (not old or old.get("address") != doc.address) and (why := netcheck.problem(doc.address, True)):
+                raise Problem(422, why)
             db.put_doc(c, db.connectors, cid, doc.model_dump())
             store.bump(c)
             admin_event(store, c, user, "connector.save", cid, f"{doc.address}，认证方式 {doc.auth}，路径前缀 {doc.prefix or '（无）'}")
