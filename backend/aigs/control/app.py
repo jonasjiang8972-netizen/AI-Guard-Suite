@@ -722,7 +722,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
     def list_events(
         event_type: str = "", trace_id: str = "", app_id: str = "", agent_id: str = "", user_id: str = "", server: str = "", tool: str = "",
         checkpoint: str = "", decision: str = "", effect: str = "", rule_id: str = "", start: str = "", end: str = "",
-        before: int = 0, limit: int = Query(50, ge=1, le=200), user: dict = Depends(need(*READERS))):
+        before: int = 0, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), user: dict = Depends(need(*READERS))):
         cond = _filters(start, end, event_type=event_type, trace_id=trace_id, app_id=app_id, agent_id=agent_id, user_id=user_id, server=server, tool=tool,
                         checkpoint=checkpoint, decision=decision, effect=effect, rule_id=rule_id)
         if event_type == "admin" and AUDITOR not in user["roles"]:
@@ -733,7 +733,7 @@ def create_app(settings: Settings | None = None, detection_transport=None) -> Fa
             total = c.execute(select(func.count()).select_from(db.events).where(*cond)).scalar()
             if before:
                 cond.append(db.events.c.seq < before)
-            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(db.events.c.seq.desc()).limit(limit)).all()
+            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(db.events.c.seq.desc()).offset(offset).limit(limit)).all()
         return {"total": total, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
 
     @app.get("/api/events.csv")

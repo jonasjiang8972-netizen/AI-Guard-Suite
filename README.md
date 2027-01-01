@@ -27,5 +27,5 @@
 | 目录 | 内容 |
 | --- | --- |
 | `backend/` | 控制面、两个网关、检测引擎、演示环境和测试（Python） |
-| `console/` | 控制台（React） |
+| `console/` | 控制台（React，Arco Design Pro 风格） |
 | `deploy/` | 容器镜像和单机部署文件 |

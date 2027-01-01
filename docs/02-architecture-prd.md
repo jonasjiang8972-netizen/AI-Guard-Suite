@@ -726,6 +726,8 @@ BSD 和 MIT、Apache 2.0 一样直接可用（2027-01-01 用户确认）；其�
 | garak | 红队测试 | 测试工具链 | Apache 2.0 | 直接用 | 仓库 NVIDIA/garak |
 | promptfoo | 红队与回归测试 | 测试工具链 | MIT | 直接用 | 仓库 promptfoo/promptfoo |
 | Keycloak | 令牌交换、客户没有 IdP 时的身份服务 | 身份连接器、STS | Apache 2.0 | 直接用 | 仓库 keycloak/keycloak |
+| Arco Design（@arco-design/web-react） | 控制台界面组件 | 控制台 | MIT | 直接用 | 仓库 arco-design/arco-design；间接依赖为 MIT，另有 react-transition-group（BSD-3）和 tslib（0BSD） |
+| Arco Design Pro | 控制台版式参照 | 控制台 | MIT | 直接用 | 仓库 arco-design/arco-design-pro；只参照布局和尺寸，没有复制代码 |
 | Open Policy Agent | 策略判定引擎（可选） | 策略中心、网关插件 | Apache 2.0 | 直接用 | 仓库 open-policy-agent/opa |
 | MCP Python SDK | 协议解析 | MCP 网关、包装程序 | MIT | 直接用 | 仓库 modelcontextprotocol/python-sdk |
 | MCP TypeScript SDK | 协议解析 | MCP 网关、包装程序 | 从 MIT 迁移到 Apache 2.0，新代码为 Apache 2.0，部分旧贡献仍为 MIT | 直接用 | 仓库 modelcontextprotocol/typescript-sdk；两种都在规则内 |
