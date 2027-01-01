@@ -1,0 +1,627 @@
+"""MCP 网关（MCP 安全代理）：C0 准入、C2 授权与确认、出站检测（C4）、C3 返回检测。
+
+同时支持 2026-07-28 版（每个请求独立、带 Mcp-Method/Mcp-Name 请求头）和更早的有会话版本。
+授权判断一律以请求体为准（架构 §12）。
+"""
+import base64
+import binascii
+import copy
+import json
+import time
+import uuid
+from contextlib import asynccontextmanager
+from urllib.parse import quote
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+
+from ..common import make_traceparent, resolve_credential, trace_id_from
+from ..detection.client import DetectionUnavailable
+from ..identity import Identity, IdentityError, classify
+from ..policy.evaluate import (
+    RANK,
+    Ctx,
+    apply_content,
+    evaluate_grants,
+    filter_fields,
+    get_arg,
+    keywords_of,
+    masked_excerpt,
+    mode_of,
+    scope_matches,
+    try_json,
+)
+from ..policy.fingerprint import fingerprint
+from ..policy.models import Agent, Server, Tool
+from .runtime import Runtime, summarize_hits
+from .slots import Slots
+
+MODERN = "2026-07-28"
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+MAX_BODY = 4 * 1024 * 1024
+MAX_RESPONSE = 16 * 1024 * 1024
+NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+FORWARD = {
+    "initialize", "ping", "server/discover", "tools/list", "tools/call", "resources/list", "resources/templates/list",
+    "resources/read", "prompts/list", "prompts/get", "completion/complete", "logging/setLevel",
+}
+DENY_TEXT = "该操作未获授权，已被安全策略拦截。如需申诉，请提供编号 {id}。"
+CONFIRM_TEXT = "该操作需要发起人本人确认后才能执行。确认编号 {id}，请在业务界面或控制台确认后重试。"
+UNAVAILABLE_TEXT = "安全检查暂时不可用，该操作未执行。编号 {id}。"
+DROPPED_TEXT = "[AIGS：返回内容未通过安全检查，已移除]"
+
+class UpstreamError(Exception):
+    pass
+
+
+def rpc_error(rid, code: int, message: str, status: int = 200, headers=None) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}, status, headers=headers)
+
+
+def decode_header(v: str) -> str:
+    if v.startswith("=?base64?") and v.endswith("?="):
+        try:
+            return base64.b64decode(v[9:-2], validate=True).decode()
+        except (binascii.Error, UnicodeDecodeError) as e:
+            raise ValueError("请求头编码不正确") from e
+    return v
+
+
+def check_headers(headers, body: dict) -> str | None:
+    """核对请求头与请求体，不一致返回原因。防止改请求头绕过按请求头路由的设备。"""
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+    hv, bv = headers.get("mcp-protocol-version"), meta.get(META_VERSION)
+    modern = (hv or "") >= MODERN or (bv or "") >= MODERN
+    if modern and hv != bv:
+        return "MCP-Protocol-Version 与请求体不一致"
+    want = {"mcp-method": body["method"]}
+    if body["method"] in NAMED:
+        want["mcp-name"] = params.get(NAMED[body["method"]])
+    for name, value in want.items():
+        got = headers.get(name)
+        if got is None:
+            if modern:
+                return f"缺少请求头 {name}"
+            continue
+        try:
+            got = decode_header(got)
+        except ValueError as e:
+            return str(e)
+        if got != value:
+            return f"请求头 {name} 与请求体不一致"
+    return None
+
+
+class MCPGateway:
+    def __init__(self, rt: Runtime, upstream_transport=None):
+        self.rt = rt
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=5), transport=upstream_transport)
+        self.verified: dict[str, tuple[float, int, dict[str, dict]]] = {}
+        self.reported: dict[tuple[str, str], str] = {}
+
+    # ---------- 上游通信 ----------
+
+    def _headers(self, request: Request, server: Server, ident: Identity, agent_id: str, trace: str) -> dict:
+        """只转发协议需要的请求头。员工令牌不透传给下游（MCP 授权规范），改为标注发起人（接入第二档）。"""
+        h = {k: v for k, v in request.headers.items() if k.startswith("mcp-")}
+        h |= {"content-type": "application/json", "accept": "application/json, text/event-stream", "traceparent": make_traceparent(trace)}
+        if ident.user_id:
+            h["x-aigs-user"] = quote(ident.user_id)
+        if agent_id:
+            h["x-aigs-agent"] = quote(agent_id)
+        if cred := resolve_credential(server.credential_ref):
+            h["authorization"] = f"Bearer {cred}"
+        return h
+
+    async def _send(self, server: Server, headers: dict, body: dict) -> tuple[int, dict | None, dict]:
+        """发一条消息，返回（状态码, JSON-RPC 响应, 要带回的响应头）。上游用 SSE 时读到最终响应为止。"""
+        try:
+            async with self.http.stream("POST", server.upstream_url, json=body, headers=headers) as r:
+                back = {"mcp-session-id": r.headers["mcp-session-id"]} if "mcp-session-id" in r.headers else {}
+                if "id" not in body:
+                    return r.status_code, None, back
+                if r.headers.get("content-type", "").startswith("text/event-stream"):
+                    buf, size = [], 0
+                    async for line in r.aiter_lines():
+                        size += len(line)
+                        if size > MAX_RESPONSE:
+                            raise UpstreamError("返回内容过大")
+                        if line.startswith("data:"):
+                            buf.append(line[5:].lstrip(" "))
+                        elif not line and buf:
+                            msg = json.loads("\n".join(buf))
+                            buf = []
+                            if "method" in msg and "id" in msg:
+                                raise UpstreamError("MCP 服务在处理过程中向客户端发起请求，网关暂不支持")
+                            if msg.get("id") == body["id"] and "method" not in msg:
+                                return r.status_code, msg, back
+                    raise UpstreamError("MCP 服务没有返回结果")
+                raw = b""
+                async for part in r.aiter_bytes():
+                    raw += part
+                    if len(raw) > MAX_RESPONSE:
+                        raise UpstreamError("返回内容过大")
+                if not raw:
+                    raise UpstreamError(f"MCP 服务返回 {r.status_code}")
+                msg = json.loads(raw)
+                if not isinstance(msg, dict) or "result" not in msg and "error" not in msg:
+                    raise UpstreamError("MCP 服务返回的格式不正确")
+                return r.status_code, msg, back
+        except (httpx.HTTPError, ValueError) as e:
+            raise UpstreamError("MCP 服务不可用或返回格式不正确") from e
+
+    async def _live_tools(self, server: Server, headers: dict, body: dict) -> dict[str, dict]:
+        """取上游当前的工具清单用于核对指纹。沿用本次调用的协议版本和会话。"""
+        now = time.monotonic()
+        rev = self.rt.policy.bundle.revision
+        cached = self.verified.get(server.id)
+        if cached and server.verify_interval_s > 0 and now - cached[0] < server.verify_interval_s and cached[1] == rev:
+            return cached[2]
+        h = {k: v for k, v in headers.items() if k != "mcp-name" and not k.startswith("mcp-param-")}
+        if "mcp-method" in h:
+            h["mcp-method"] = "tools/list"
+        meta = (body.get("params") or {}).get("_meta")
+        meta = {k: v for k, v in meta.items() if k.startswith("io.modelcontextprotocol/")} if isinstance(meta, dict) else None
+        tools, cursor = {}, None
+        for _ in range(50):
+            params = ({"_meta": meta} if meta else {}) | ({"cursor": cursor} if cursor else {})
+            _, msg, _ = await self._send(server, h, {"jsonrpc": "2.0", "id": f"aigs-{uuid.uuid4().hex}", "method": "tools/list", "params": params})
+            if "result" not in msg:
+                raise UpstreamError("无法核对工具清单")
+            tools |= {t["name"]: t for t in msg["result"].get("tools", []) if isinstance(t, dict) and "name" in t}
+            cursor = msg["result"].get("nextCursor")
+            if not cursor:
+                break
+        self.verified[server.id] = (now, rev, tools)
+        return tools
+
+    # ---------- 审计 ----------
+
+    def _event(self, c: "Call", checkpoint: str, decision: str, effect: str, hits=(), **kw) -> str:
+        hits = list(hits)
+        return self.rt.audit.emit(
+            event_type="checkpoint", trace_id=c.trace, checkpoint=checkpoint, decision=decision, effect=effect, hits=hits,
+            app_id=c.agent.app_id if c.agent else "", agent_id=c.agent_label, user_id=c.ident.user_id, user_name=c.ident.user_name,
+            department=c.ident.department, identity_path=c.ident.path, identity_basis=c.ident.basis, delegation=c.ident.delegation(),
+            server=c.server_id, tool=c.tool_name, tool_fingerprint=c.tool.fingerprint if c.tool else "",
+            credential_ref=c.server.credential_ref if c.server else "", data_level=c.server.data_level if c.server else "",
+            policy_revision=self.rt.policy.bundle.revision, **{**summarize_hits(hits), **kw},
+        )
+
+    def _builtin(self, rule_id: str, c: "Call", label: str) -> tuple[dict, bool]:
+        """内置规则（未登记、影子 Agent、默认拒绝等）命中。规则缺失时按阻断处理。"""
+        rule = self.rt.policy.builtin.get(rule_id)
+        if rule and not rule.enabled:
+            return {}, False
+        mode = mode_of(rule, c.ctx) if rule else "block"
+        return {
+            "rule_id": rule_id, "rule_name": rule.name if rule else rule_id, "rule_version": rule.version if rule else 0, "mode": mode,
+            "action": "deny", "enforced": mode == "block", "severity": rule.severity if rule else "high", "count": 1,
+            "categories": [rule_id], "labels": [label],
+        }, mode == "block"
+
+    def refuse(self, c: "Call", eid: str, text: str, decision: str = "deny", extra: dict | None = None) -> JSONResponse:
+        """tools/call 用工具错误返回，Agent 能读懂并继续；其他方法用 JSON-RPC 错误。话术不暴露命中的规则。"""
+        text = text.format(id=eid)
+        if c.body.get("method") != "tools/call":
+            return rpc_error(c.body.get("id"), -32000, text, 403 if c.modern else 200, c.out_headers)
+        result = {"content": [{"type": "text", "text": text}], "isError": True,
+                  "_meta": {"aigs/decision": decision, "aigs/event_id": eid, **(extra or {})}}
+        if c.modern:
+            result["resultType"] = "complete"
+        return JSONResponse({"jsonrpc": "2.0", "id": c.body["id"], "result": result}, headers=c.out_headers)
+
+    # ---------- 主流程 ----------
+
+    async def handle(self, server_id: str, request: Request) -> Response:
+        raw = await request.body()
+        if len(raw) > MAX_BODY:
+            return rpc_error(None, -32600, "请求体过大", 413)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return rpc_error(None, -32700, "请求体不是合法的 JSON", 400)
+        if not isinstance(body, dict) or not isinstance(body.get("method"), str):
+            # 2025-03-26 版允许批量消息，网关不支持：逐条发送即可，批量会让一次授权覆盖多条调用
+            return rpc_error(None, -32600, "只接受单条 JSON-RPC 请求", 400)
+        method = body["method"]
+        if "params" in body and not isinstance(body["params"], dict):
+            return rpc_error(body.get("id"), -32602, "params 必须是对象", 400)
+        if reason := check_headers(request.headers, body):
+            return rpc_error(body.get("id"), -32020, f"Header mismatch: {reason}", 400)
+        try:
+            ident = await classify(self.rt.verifier, request.headers.get("authorization", ""), request.headers.get("x-aigs-agent-token", ""))
+        except IdentityError as e:
+            return rpc_error(body.get("id"), -32001, str(e), 401, {"www-authenticate": 'Bearer error="invalid_token"'})
+
+        c = Call(self, server_id, request, body, ident)
+        if method.startswith("notifications/") and "id" not in body:
+            return await self._notification(c)
+        if "id" not in body or not isinstance(body["id"], str | int):
+            return rpc_error(None, -32600, "缺少请求编号", 400)
+        if method not in FORWARD:
+            return rpc_error(body["id"], -32601, f"网关暂不支持 {method}", 404 if c.modern else 200, c.out_headers)
+        if refusal := self._admit(c):
+            return refusal
+        try:
+            if method == "tools/call":
+                return await self._tools_call(c)
+            if method == "tools/list":
+                return await self._tools_list(c)
+            status, msg, back = await self._send(c.server, c.up_headers(), body)
+            if "result" in msg and method != "ping":
+                refusal = await self._check_result(c, msg, quiet=method not in ("resources/read", "prompts/get"))
+                if refusal:
+                    return refusal
+            return JSONResponse(msg, status, headers={**c.out_headers, **back})
+        except UpstreamError as e:
+            return rpc_error(body["id"], -32002, str(e), 502, c.out_headers)
+        except ValueError as e:  # 凭据引用取不到
+            return rpc_error(body["id"], -32003, str(e), 500, c.out_headers)
+
+    async def _notification(self, c: "Call") -> Response:
+        if not c.server or c.server.status == "blocked" or c.server.status == "pending" and self._builtin("c0.unreviewed-server", c, "")[1]:
+            return Response(status_code=403)
+        try:
+            status, _, back = await self._send(c.server, c.up_headers(), c.body)
+        except (UpstreamError, ValueError):
+            return Response(status_code=502)
+        return Response(status_code=status, headers={**c.out_headers, **back})
+
+    def _admit(self, c: "Call") -> Response | None:
+        """C0 服务准入和身份分流，所有方法都要过。"""
+        if not c.server:
+            # 没登记就没有上游地址，任何模式都无法转发；记录后进入待登记清单
+            hit, _ = self._builtin("c0.unregistered-server", c, "服务未登记")
+            hit = hit or {"rule_id": "c0.unregistered-server", "rule_name": "未登记的 MCP 服务", "rule_version": 0, "mode": "block", "action": "deny",
+                          "severity": "high", "count": 1, "categories": [], "labels": []}
+            eid = self._event(c, "C0", "deny", "blocked", [{**hit, "enforced": True}], detail="服务未登记，网关没有它的地址，无法转发")
+            return self.refuse(c, eid, DENY_TEXT)
+        if c.server.status == "blocked":
+            return self.refuse(c, self._event(c, "C0", "deny", "blocked", detail="服务已封禁", severity="high"), DENY_TEXT)
+        if c.agent and c.agent.status == "suspended":
+            return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail="Agent 已被冻结", severity="high"), DENY_TEXT)
+        if c.server.status == "pending":
+            hit, enforced = self._builtin("c0.unreviewed-server", c, "服务未审核")
+            if hit:
+                eid = self._event(c, "C0", "deny", "blocked" if enforced else "passed", [hit], detail="服务尚未审核通过")
+                if enforced:
+                    return self.refuse(c, eid, DENY_TEXT)
+        if c.shadow:
+            hit, enforced = self._builtin("c2.shadow-agent", c, "影子 Agent")
+            if hit:
+                eid = self._event(c, "C2", "deny", "blocked" if enforced else "passed", [hit], detail=c.ident.basis)
+                if enforced:
+                    return self.refuse(c, eid, DENY_TEXT)
+        return None
+
+    def _tool_problem(self, server: Server, live: dict | None, name: str) -> tuple[str, dict]:
+        """返回（问题, 附加字段）。live 是上游当前的工具定义。"""
+        pinned = next((t for t in server.tools if t.name == name), None)
+        if pinned and pinned.status == "blocked":
+            return "blocked", {}
+        snapshot = {"tool_snapshot": {"server": server.id, "tool": live}} if live else {}
+        if not pinned:
+            return "工具未登记", snapshot
+        if live and fingerprint(live) != pinned.fingerprint:
+            return "工具描述或参数与登记时不一致", snapshot
+        if pinned.status == "pending":
+            return "工具待审核", {}
+        return "", {}
+
+    async def _tools_list(self, c: "Call") -> Response:
+        status, msg, back = await self._send(c.server, c.up_headers(), c.body)
+        if "result" in msg and isinstance(msg["result"].get("tools"), list):
+            keep = []
+            for t in msg["result"]["tools"]:
+                if not isinstance(t, dict) or "name" not in t:
+                    continue
+                c.set_tool(str(t["name"]))
+                problem, extra = self._tool_problem(c.server, t, c.tool_name)
+                if problem == "blocked":
+                    continue
+                if problem:
+                    hit, enforced = self._builtin("c0.tool-changed", c, problem)
+                    fp = fingerprint(t)
+                    # 同一处变化只报一次，Agent 每次连接都会拉清单
+                    if hit and self.reported.get((c.server_id, c.tool_name)) != fp:
+                        self.reported[(c.server_id, c.tool_name)] = fp
+                        self._event(c, "C0", "deny", "blocked" if enforced else "passed", [hit], detail=problem, **extra)
+                    if enforced:
+                        continue
+                if any(r.kind == "field_filter" and scope_matches(r.scope, c.ctx) and mode_of(r, c.ctx) == "block" for r in self.rt.policy.rules):
+                    # 返回字段会被裁剪或打码，原来的返回结构声明不再成立，留着会让客户端校验失败
+                    t.pop("outputSchema", None)
+                keep.append(t)
+            msg["result"]["tools"] = keep
+        return JSONResponse(msg, status, headers={**c.out_headers, **back})
+
+    async def _tools_call(self, c: "Call") -> Response:
+        t0 = time.perf_counter()
+        params = c.body.get("params") or {}
+        name, args = params.get("name"), params.get("arguments") or {}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            return rpc_error(c.body["id"], -32602, "缺少工具名或参数格式不正确", 400, c.out_headers)
+        c.set_tool(name)
+        up = c.up_headers()
+
+        # C0：工具指纹
+        problem, extra = self._tool_problem(c.server, None, name)
+        if not problem:
+            live = (await self._live_tools(c.server, up, c.body)).get(name)
+            problem, extra = self._tool_problem(c.server, live, name)
+        if problem == "blocked":
+            return self.refuse(c, self._event(c, "C0", "deny", "blocked", detail="工具已封禁", severity="high"), DENY_TEXT)
+        if problem:
+            hit, enforced = self._builtin("c0.tool-changed", c, problem)
+            if hit:
+                eid = self._event(c, "C0", "deny", "blocked" if enforced else "passed", [hit], detail=problem, **extra)
+                if enforced:
+                    return self.refuse(c, eid, DENY_TEXT)
+
+        # 参数检测：用于审计摘要和出站规则
+        args = copy.deepcopy(args)
+        slots = Slots(args)
+        texts = slots.values
+        outbound = bool(c.tool and c.tool.outbound)
+        octx = Ctx(**{**c.ctx.__dict__, "destination": c.tool.destination if outbound else ""})
+        detected, failure = None, ""
+        try:
+            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.rules, "C4", octx))
+            detected = slots.localize(data["items"])
+        except DetectionUnavailable as e:
+            failure = str(e)
+        c.args_summary = _summarize(args, detected)
+        c.args_hash = self.rt.audit.content_hash(json.dumps(args, sort_keys=True, ensure_ascii=False))
+
+        # C2：授权
+        ms = lambda: round((time.perf_counter() - t0) * 1000, 1)  # noqa: E731
+        common = {"args_summary": c.args_summary, "content_hash": c.args_hash}
+        if c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
+            decision, rule, reason = "deny", None, "此 Agent 没有登记使用该服务"
+        else:
+            g = evaluate_grants(self.rt.policy.rules, c.ctx, args)
+            decision, rule, reason = g.decision, g.rule, g.reason
+        if decision == "allow":
+            self._event(c, "C2", "allow", "passed", rule_id=rule.id, rule_name=rule.name, rule_version=rule.version,
+                        mode=mode_of(rule, c.ctx), detail=reason, latency_ms=ms(), **common)
+        else:
+            if rule:
+                mode = mode_of(rule, c.ctx)
+                hit = {"rule_id": rule.id, "rule_name": rule.name, "rule_version": rule.version, "mode": mode, "action": "deny",
+                       "enforced": mode == "block", "severity": rule.severity, "count": 1, "categories": ["authorization"], "labels": [reason]}
+                enforced = hit["enforced"]
+            else:
+                hit, enforced = self._builtin("c2.default-deny", c, reason)
+            hits = [hit] if hit else []
+            if decision == "confirm" and enforced:
+                outcome = await self._confirmation(c, rule, reason, args, params)
+                if outcome is not None:
+                    return outcome
+                self._event(c, "C2", "allow", "passed", hits, detail="发起人已确认", latency_ms=ms(), **common)
+            else:
+                eid = self._event(c, "C2", decision, "blocked" if enforced else "passed", hits, detail=reason, latency_ms=ms(), **common)
+                if enforced:
+                    return self.refuse(c, eid, DENY_TEXT)
+
+        # C4：出站内容。检测引擎不可用时按工具的故障策略处理
+        if detected is None and c.tool and c.tool.on_failure == "closed":
+            eid = self._event(c, "C2", "deny", "fail_closed", detail=failure, detection_status="unavailable", severity="high", latency_ms=ms(), **common)
+            return self.refuse(c, eid, UNAVAILABLE_TEXT)
+        if outbound and detected is None:
+            self._event(c, "C4", "allow", "fail_open", detail=failure, detection_status="unavailable", destination=octx.destination, **common)
+        elif outbound:
+            res = apply_content(self.rt.policy.rules, "C4", octx, texts, detected)
+            denied = RANK[res.action] >= RANK["strip"]
+            focus = next((i for i, d in enumerate(detected) if d["findings"]), 0)
+            eid = self._event(
+                c, "C4", {"log": "allow", "redact": "redact"}.get(res.policy_action, "deny"),
+                "blocked" if denied else "modified" if res.action == "redact" else "passed", res.hits, destination=octx.destination,
+                excerpt=masked_excerpt(texts[focus], detected[focus]["findings"]) if res.hits else "", latency_ms=ms(), **common)
+            if denied:
+                return self.refuse(c, eid, DENY_TEXT)
+            slots.write(res.texts)
+
+        fwd = copy.deepcopy(c.body)
+        fwd["params"]["arguments"] = args
+        if isinstance(fwd["params"].get("_meta"), dict):
+            fwd["params"]["_meta"] = {k: v for k, v in fwd["params"]["_meta"].items() if not k.startswith("aigs/")}
+            if not fwd["params"]["_meta"]:
+                del fwd["params"]["_meta"]
+        status, msg, back = await self._send(c.server, up, fwd)
+        if "result" in msg and (refusal := await self._check_result(c, msg)):
+            return refusal
+        return JSONResponse(msg, status, headers={**c.out_headers, **back})
+
+    async def _confirmation(self, c: "Call", rule, reason: str, args: dict, params: dict) -> Response | None:
+        """操作确认。返回 None 表示凭证有效、可以继续执行。"""
+        bind = {"user_id": c.ident.user_id, "agent_id": c.agent_label, "server": c.server_id, "tool": c.tool_name, "args_hash": c.args_hash}
+        hit = {"rule_id": rule.id, "rule_name": rule.name, "rule_version": rule.version, "mode": "block", "action": "deny", "enforced": True,
+               "severity": rule.severity, "count": 1, "categories": ["confirmation"], "labels": [reason]}
+        common = {"args_summary": c.args_summary, "content_hash": c.args_hash}
+        if not c.ident.user_id:
+            eid = self._event(c, "C2", "confirm", "blocked", [hit], detail="Agent 自主调用，没有可以确认的发起人，按拒绝处理", **common)
+            return self.refuse(c, eid, DENY_TEXT)
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        proof = meta.get("aigs/confirmation")
+        try:
+            if isinstance(proof, dict) and proof.get("id") and proof.get("token"):
+                r = await self.rt.control.post(f"/internal/confirmations/{quote(str(proof['id']), safe='')}/redeem", json={**bind, "token": str(proof["token"])})
+                if r.status_code == 200:
+                    return None
+                eid = self._event(c, "C2", "confirm", "blocked", [hit], detail="确认凭证无效、已使用或与本次参数不符", **common)
+                return self.refuse(c, eid, DENY_TEXT)
+            watched = sorted({x.arg for x in rule.confirm_if}) or sorted(args)
+            shown = {k: str(get_arg(args, k))[:200] for k in watched}
+            r = await self.rt.control.post("/internal/confirmations", json={
+                **bind, "trace_id": c.trace, "rule_id": rule.id, "reason": reason, "user_name": c.ident.user_name, "key_params": shown,
+                "app_id": c.agent.app_id if c.agent else ""})
+            conf = r.raise_for_status().json()
+        except httpx.HTTPError:
+            eid = self._event(c, "C2", "confirm", "fail_closed", [hit], detail="确认服务不可用，按拒绝处理", **common)
+            return self.refuse(c, eid, UNAVAILABLE_TEXT)
+        self._event(c, "C2", "confirm", "pending", [hit], detail=reason, confirmation_id=conf["id"], **common)
+        return self.refuse(c, conf["id"], CONFIRM_TEXT, "confirm", {"aigs/confirmation": {"id": conf["id"], "expires_at": conf["expires_at"]}})
+
+    # ---------- C3 ----------
+
+    def _filter(self, c: "Call", result: dict) -> list[dict]:
+        hits = []
+        for r in self.rt.policy.rules:
+            if r.kind != "field_filter" or not scope_matches(r.scope, c.ctx):
+                continue
+            mode = mode_of(r, c.ctx)
+            enforced = mode == "block"
+            dropped, hidden = set(), set()
+
+            def one(data, rule=r, d=dropped, h=hidden):
+                inner = data["result"] if isinstance(data, dict) and set(data) == {"result"} else data
+                v, a, b = filter_fields(inner, rule.allowed_fields, rule.mask_fields)
+                d.update(a)
+                h.update(b)
+                return {"result": v} if inner is not data else v
+
+            if isinstance(result.get("structuredContent"), dict):
+                new = one(result["structuredContent"])
+                if enforced:
+                    result["structuredContent"] = new
+            for item in result.get("content") or []:
+                box = item if isinstance(item.get("text"), str) else item.get("resource") if isinstance(item.get("resource"), dict) else None
+                if not box or not isinstance(box.get("text"), str):
+                    continue
+                data = try_json(box["text"])
+                if data is None:
+                    # 配了字段白名单却返回自由文本，无法裁剪；生效时整段移除
+                    dropped.add("（非结构化文本）")
+                    if enforced:
+                        box["text"] = DROPPED_TEXT
+                    continue
+                new = one(data)
+                if enforced:
+                    box["text"] = json.dumps(new, ensure_ascii=False)
+            if dropped or hidden:
+                hits.append({
+                    "rule_id": r.id, "rule_name": r.name, "rule_version": r.version, "mode": mode, "action": "redact", "enforced": enforced,
+                    "severity": r.severity, "count": len(dropped) + len(hidden), "categories": ["field"],
+                    "labels": [f"裁掉 {x}" for x in sorted(dropped)[:5]] + [f"打码 {x}" for x in sorted(hidden)[:5]],
+                })
+        return hits
+
+    async def _check_result(self, c: "Call", msg: dict, quiet: bool = False) -> Response | None:
+        """quiet：初始化、清单类方法只在命中时记录。"""
+        t0 = time.perf_counter()
+        result = msg["result"]
+        if not isinstance(result, dict):
+            return None
+        field_hits = self._filter(c, result) if c.tool_name else []
+        slots = Slots(result, envelope=True)
+        texts = slots.values
+        untrusted = c.server.untrusted_content or c.server.external
+        detectors = ["sensitive", "injection", "indirect"] if untrusted or not c.tool_name else ["sensitive"]
+        joined = self.rt.audit.content_hash("\n".join(texts))
+        try:
+            data = await self.rt.detection.detect(slots.texts, detectors, keywords_of(self.rt.policy.rules, "C3", c.ctx))
+            slots.localize(data["items"])
+        except DetectionUnavailable as e:
+            closed = bool(c.tool and c.tool.on_failure == "closed")
+            eid = self._event(c, "C3", "deny" if closed else "allow", "fail_closed" if closed else "fail_open", field_hits,
+                              detection_status="unavailable", detail=str(e), content_hash=joined)
+            return self.refuse(c, eid, UNAVAILABLE_TEXT) if closed else None
+        res = apply_content(self.rt.policy.rules, "C3", c.ctx, texts, data["items"])
+        hits = field_hits + res.hits
+        if quiet and not hits:
+            return None
+        denied = RANK[res.action] >= RANK["drop"]
+        modified = res.action in ("redact", "strip") or any(h["enforced"] for h in field_hits)
+        focus = next((i for i, d in enumerate(data["items"]) if d["findings"]), None)
+        policy = res.policy_action if res.policy_action != "log" else "redact" if field_hits else "log"
+        eid = self._event(
+            c, "C3", {"log": "allow", "redact": "redact", "strip": "strip"}.get(policy, "deny"),
+            "blocked" if denied else "modified" if modified else "passed", hits, content_hash=joined, detection_status=data["status"],
+            excerpt=masked_excerpt(texts[focus], data["items"][focus]["findings"]) if focus is not None and res.hits else "",
+            languages=sorted({x for i in data["items"] for x in i["languages"]}), latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+            detail="含未检测的图片、音频或二进制内容" if slots.has_binary else "")
+        if denied:
+            return self.refuse(c, eid, DENY_TEXT)
+        slots.write(res.texts)
+        return None
+
+
+def _summarize(args: dict, detected: list | None) -> str:
+    """参数摘要：敏感内容打码；检测不可用时只记字段名和类型，不冒险写原文。"""
+    if detected is None:
+        return json.dumps({k: f"<{type(v).__name__}>" for k, v in args.items()}, ensure_ascii=False)
+    shadow = copy.deepcopy(args)
+    slots = Slots(shadow)
+    slots.write([masked_excerpt(v, item["findings"], 80) for v, item in zip(slots.values, detected, strict=True)])
+    return json.dumps(shadow, ensure_ascii=False)[:600]
+
+
+class Call:
+    """一次请求的上下文。"""
+
+    def __init__(self, gw: MCPGateway, server_id: str, request: Request, body: dict, ident: Identity):
+        self.gw, self.request, self.body, self.ident = gw, request, body, ident
+        policy = gw.rt.policy
+        self.trace = trace_id_from(request.headers)
+        self.out_headers = {"x-aigs-trace-id": self.trace}
+        self.modern = (request.headers.get("mcp-protocol-version") or "") >= MODERN
+        self.server_id = server_id[:64]
+        self.server: Server | None = policy.servers.get(server_id)
+        self.agent: Agent | None = policy.agents_by_client.get(ident.agent_client_id) if ident.agent_client_id else None
+        self.agent_label = self.agent.id if self.agent else ident.agent_client_id
+        # 身份存在但没登记过的 Agent 同样按影子 Agent 处置
+        self.shadow = ident.path == "shadow" or bool(ident.agent_client_id and not self.agent)
+        if self.shadow and ident.agent_client_id:
+            ident.basis += f"；Agent {ident.agent_client_id} 未登记"
+        self.tool: Tool | None = None
+        self.tool_name = ""
+        self.args_summary = ""
+        self.args_hash = ""
+        self.ctx = Ctx(
+            app=self.agent.app_id if self.agent else "", agent=self.agent.id if self.agent else "", server=self.server_id,
+            user_roles=ident.user_roles, claims=ident.user_claims, path=ident.path,
+        )
+
+    def set_tool(self, name: str):
+        self.tool_name = self.ctx.tool = name[:128]
+        self.tool = next((t for t in self.server.tools if t.name == name), None) if self.server else None
+
+    def up_headers(self) -> dict:
+        return self.gw._headers(self.request, self.server, self.ident, self.agent_label, self.trace)
+
+
+def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
+    rt = rt or Runtime("mcp-gateway")
+    gw = MCPGateway(rt, upstream_transport)
+    origins = {x.strip() for x in rt.settings.allowed_origins.split(",") if x.strip()}
+
+    @asynccontextmanager
+    async def lifespan(_):
+        await rt.start()
+        yield
+        await rt.stop()
+        await gw.http.aclose()
+
+    app = FastAPI(title="AIGS MCP 网关", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.gw = gw
+
+    @app.get("/healthz")
+    def healthz():
+        return rt.health()
+
+    @app.post("/mcp/{server_id}")
+    async def mcp(server_id: str, request: Request):
+        origin = request.headers.get("origin")
+        if origin and origin not in origins:
+            return rpc_error(None, -32600, "来源不在允许清单里", 403)
+        return await gw.handle(server_id, request)
+
+    @app.api_route("/mcp/{server_id}", methods=["GET", "DELETE"])
+    async def other(server_id: str, request: Request):
+        # GET 的服务端推送流不经检查点，不开放；规范允许返回 405。DELETE 让上游会话自然过期
+        return Response(status_code=405, headers={"allow": "POST"})
+
+    return app

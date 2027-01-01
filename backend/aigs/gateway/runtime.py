@@ -1,0 +1,160 @@
+"""数据面公共部分：策略缓存、审计上报、检测客户端。控制面停掉时两个网关都能继续工作（架构 §8）。"""
+import asyncio
+import json
+import logging
+import os
+import uuid
+from pathlib import Path
+
+import httpx
+
+from ..common import keyed_hash, now_iso, sha256
+from ..detection.client import DetectionClient
+from ..identity import TokenVerifier
+from ..policy.models import Agent, App, Bundle, Rule, Server
+from ..settings import Settings
+
+log = logging.getLogger("aigs.gateway")
+
+
+class PolicyCache:
+    def __init__(self, settings: Settings, http: httpx.AsyncClient, component: str):
+        self.http, self.component = http, component
+        self.path = Path(settings.data_dir) / f"policy-{component}.json"
+        self.synced = False
+        self.load(Bundle())
+        if self.path.exists():
+            try:
+                self.load(Bundle.model_validate_json(self.path.read_text("utf-8")))
+            except ValueError:
+                log.warning("本地策略缓存损坏，等待控制面下发")
+
+    def load(self, b: Bundle):
+        self.bundle = b
+        self.apps: dict[str, App] = {a.id: a for a in b.apps}
+        self.apps_by_key: dict[str, App] = {a.key_hash: a for a in b.apps if a.key_hash}
+        self.agents_by_client: dict[str, Agent] = {a.client_id: a for a in b.agents}
+        self.servers: dict[str, Server] = {s.id: s for s in b.servers}
+        self.rules: list[Rule] = [r for r in b.rules if r.enabled]
+        self.builtin: dict[str, Rule] = {r.id: r for r in b.rules if r.kind == "builtin"}
+
+    async def refresh(self) -> bool:
+        try:
+            r = await self.http.get("/internal/bundle", params={"revision": self.bundle.revision, "component": self.component})
+            r.raise_for_status()
+        except httpx.HTTPError:
+            self.synced = False
+            return False
+        self.synced = True
+        if r.status_code == 204:
+            return False
+        bundle = Bundle.model_validate(r.json())
+        self.load(bundle)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(bundle.model_dump_json(), "utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+        return True
+
+
+class AuditEmitter:
+    """异步批量上报；控制面不可达时写本地文件排队，恢复后补传。事件自带编号，重复上报不会重复入库。"""
+
+    def __init__(self, settings: Settings, http: httpx.AsyncClient, component: str):
+        self.http, self.component = http, component
+        self.hash_key, self.location = settings.hash_key, settings.location
+        self.spool = Path(settings.data_dir) / f"audit-spool-{component}.jsonl"
+        self.queue: list[dict] = []
+        self.lock = asyncio.Lock()
+
+    def emit(self, **e):
+        e.setdefault("id", uuid.uuid4().hex)
+        e.setdefault("ts", now_iso())
+        e.setdefault("component", self.component)
+        e.setdefault("location", self.location)
+        self.queue.append(e)
+        return e["id"]
+
+    def content_hash(self, text: str) -> str:
+        return keyed_hash(self.hash_key, text) if text else ""
+
+    async def flush(self):
+        async with self.lock:
+            batch, self.queue = self.queue, []
+            pending = []
+            if self.spool.exists():
+                pending = [json.loads(x) for x in self.spool.read_text("utf-8").splitlines() if x.strip()]
+            todo = pending + batch
+            if not todo:
+                return
+            try:
+                for i in range(0, len(todo), 200):
+                    (await self.http.post("/internal/events", json=todo[i:i + 200])).raise_for_status()
+                if pending:
+                    self.spool.unlink(missing_ok=True)
+            except httpx.HTTPError:
+                if batch:
+                    with self.spool.open("a", encoding="utf-8") as f:
+                        os.chmod(self.spool, 0o600)
+                        f.writelines(json.dumps(e, ensure_ascii=False) + "\n" for e in batch)
+
+
+class Runtime:
+    def __init__(self, component: str, settings: Settings | None = None, control_transport=None, detection_transport=None):
+        self.settings = s = settings or Settings()
+        Path(s.data_dir).mkdir(parents=True, exist_ok=True)
+        self.control = httpx.AsyncClient(
+            base_url=s.control_url, headers={"X-AIGS-Service": s.service_token}, timeout=5, transport=control_transport
+        )
+        self.policy = PolicyCache(s, self.control, component)
+        self.audit = AuditEmitter(s, self.control, component)
+        self.detection = DetectionClient(
+            s.detection_url, s.service_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
+        )
+        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim)
+        self._tasks: list[asyncio.Task] = []
+
+    def app_for_key(self, key: str) -> App | None:
+        return self.policy.apps_by_key.get(sha256(key)) if key else None
+
+    async def start(self):
+        await self.policy.refresh()
+        self._tasks = [
+            asyncio.create_task(self._loop(self.policy.refresh, self.settings.policy_poll_seconds)),
+            asyncio.create_task(self._loop(self.audit.flush, 0.5)),
+        ]
+
+    async def _loop(self, fn, interval: float):
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await fn()
+            except Exception:  # 后台任务不能因为一次异常停掉
+                log.exception("后台任务出错")
+
+    async def stop(self):
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.audit.flush()
+        await self.control.aclose()
+        await self.detection.http.aclose()
+
+    def health(self) -> dict:
+        return {
+            "status": "ok", "policy_revision": self.policy.bundle.revision, "control_plane": self.policy.synced,
+            "detection_breaker": self.detection.state,
+        }
+
+
+def summarize_hits(hits: list[dict]) -> dict:
+    """一条审计事件里可能命中多条规则，取处置最强的一条作主规则。"""
+    from ..policy.evaluate import RANK
+    if not hits:
+        return {"rule_id": "", "rule_name": "", "rule_version": 0, "mode": "", "severity": ""}
+    top = max(hits, key=lambda h: (h["enforced"], RANK.get(h["action"], 0), {"observe": 0, "alert": 1, "block": 2}[h["mode"]]))
+    sev = {"low": 0, "medium": 1, "high": 2}
+    return {
+        **{k: top[k] for k in ("rule_id", "rule_name", "rule_version", "mode")},
+        "severity": max((h["severity"] for h in hits), key=sev.__getitem__),
+    }

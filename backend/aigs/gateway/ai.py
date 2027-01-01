@@ -1,0 +1,463 @@
+"""AI 网关（模型接入层）：OpenAI 兼容入口，做 C1 输入检测和 C4 输出管控。
+
+应用只需要把 base_url 改成网关地址、把 key 换成网关发的应用 key。
+"""
+import copy
+import json
+import time
+import uuid
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from ..common import make_traceparent, resolve_credential, trace_id_from
+from ..detection.client import DetectionUnavailable
+from ..identity import Identity, IdentityError, classify
+from ..policy.evaluate import RANK, Ctx, apply_content, keywords_of, masked_excerpt
+from .runtime import Runtime, summarize_hits
+from .slots import keep_json
+
+INDIRECT_ONLY = {"indirect_injection", "hidden_text", "malicious_link"}
+MAX_TOKEN_RUN = 512
+
+
+def err(status: int, message: str, code: str) -> JSONResponse:
+    return JSONResponse({"error": {"message": message, "type": "aigs_error", "code": code}}, status)
+
+
+def _slots(messages: list) -> tuple[list[tuple[dict, str, str]], bool]:
+    """取出所有文本位置：(容器, 键, 角色)。返回是否含有未检测的图片或音频。"""
+    slots, unchecked = [], False
+    for m in messages:
+        role = m.get("role", "")
+        content = m.get("content")
+        if isinstance(content, str):
+            slots.append((m, "content", role))
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    slots.append((part, "text", role))
+                else:
+                    unchecked = True
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                slots.append((fn, "arguments", role))
+    return slots, unchecked
+
+
+def _relevant(finding: dict, role: str) -> bool:
+    """系统提示和模型自己的历史回答不算用户注入；间接注入只看工具结果和检索内容。"""
+    cat = finding["category"]
+    if cat.split(".")[0] in ("pii", "secret", "internal"):
+        return True
+    if role in ("system", "developer", "assistant"):
+        return False
+    return role != "user" or cat not in INDIRECT_ONLY
+
+
+class StreamScanner:
+    """流式输出检测：滑动窗口加扣留。
+
+    扣住窗口末尾的重叠部分，并且不在一串连续的字母数字中间切开，这样证件号、密钥不会先放出前半截。
+    """
+
+    def __init__(self, gw: "AIGateway", ctx: Ctx, on_failure: str):
+        self.gw, self.ctx, self.on_failure = gw, ctx, on_failure
+        s = gw.rt.settings
+        self.window, self.overlap = s.stream_window, min(s.stream_overlap, s.stream_window - 1)
+        self.tail, self.pending, self.full = "", "", ""
+        self.hits: dict[str, dict] = {}
+        self.findings: list[dict] = []
+        self.languages: set[str] = set()
+        self.stopped = False
+        self.failure = ""
+
+    def _merge(self, hits: list[dict]):
+        for h in hits:
+            old = self.hits.get(h["rule_id"])
+            if old:
+                old["count"] += h["count"]
+                old["categories"] = sorted({*old["categories"], *h["categories"]})
+            else:
+                self.hits[h["rule_id"]] = h
+
+    async def push(self, text: str) -> str:
+        if self.stopped:
+            return ""
+        self.pending += text
+        self.full += text
+        return await self._scan(False) if len(self.pending) >= self.window else ""
+
+    async def finish(self) -> str:
+        return "" if self.stopped or not self.pending else await self._scan(True)
+
+    async def _scan(self, final: bool) -> str:
+        segment, base = self.tail + self.pending, len(self.tail)
+        rules = self.gw.rt.policy.rules
+        try:
+            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], keywords_of(rules, "C4", self.ctx))
+            item = data["items"][0]
+        except DetectionUnavailable as e:
+            self.failure = str(e)
+            if self.on_failure == "closed":
+                self.stopped = True
+                return ""
+            out, self.tail, self.pending = self.pending, (self.tail + self.pending)[-self.overlap:], ""
+            return out
+        self.languages |= set(item["languages"])
+        fresh = [f for f in item["findings"] if f["end"] > base]
+        whole = apply_content(rules, "C4", self.ctx, [segment], [{"findings": fresh}])
+        if RANK[whole.action] >= RANK["strip"]:
+            self._merge(whole.hits)
+            self.findings += fresh
+            self.stopped = True
+            return ""
+        cut = len(self.pending)
+        if not final:
+            cut = max(len(self.pending) - self.overlap, 0)
+            run = cut
+            while run > 0 and self.pending[run - 1].isascii() and not self.pending[run - 1].isspace():
+                run -= 1
+            if cut - run <= MAX_TOKEN_RUN:
+                cut = run
+            for f in sorted(fresh, key=lambda f: -f["start"]):
+                if f["start"] - base < cut < f["end"] - base and f["end"] - f["start"] < 2000:
+                    cut = max(f["start"] - base, 0)
+        if cut == 0:
+            return ""
+        clipped = [
+            {**f, "start": max(f["start"] - base, 0), "end": min(f["end"] - base, cut)}
+            for f in fresh if f["start"] - base < cut
+        ]
+        release = self.pending[:cut]
+        res = apply_content(rules, "C4", self.ctx, [release], [{"findings": clipped}])
+        self._merge(res.hits)
+        self.findings += clipped
+        self.tail = (self.tail + release)[-self.overlap:] if self.overlap else ""
+        self.pending = self.pending[cut:]
+        return res.texts[0]
+
+
+class AIGateway:
+    def __init__(self, rt: Runtime, upstream_transport=None):
+        self.rt = rt
+        self.upstream = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=5), transport=upstream_transport)
+
+    def _event(self, app, ident: Identity, trace: str, model: str, checkpoint: str, **kw):
+        hits = kw.pop("hits", [])
+        top = summarize_hits(hits)
+        decision = kw.pop("decision", "allow")
+        if "effect" not in kw:
+            kw["effect"] = "passed"
+        return self.rt.audit.emit(
+            event_type="checkpoint", trace_id=trace, app_id=app.id, agent_id="", user_id=ident.user_id,
+            user_name=ident.user_name, department=ident.department, identity_path=ident.path, identity_basis=ident.basis,
+            delegation=ident.delegation(), model=model, credential_ref=app.credential_ref, checkpoint=checkpoint,
+            destination=app.destination if checkpoint == "C4" else "model", data_level=app.data_level,
+            decision=decision, hits=hits, policy_revision=self.rt.policy.bundle.revision, **top, **kw,
+        )
+
+    async def check_input(self, app, ident, trace, body, ctx) -> tuple[dict, str]:
+        """返回（可转发的请求体, 拦截事件编号）。观察和告警模式只记录，请求体原样返回。"""
+        rules = self.rt.policy.rules
+        out = copy.deepcopy(body)
+        slots, unchecked = _slots(out["messages"])
+        texts = [c[k] for c, k, _ in slots]
+        joined = "\n".join(texts)
+        note = "含未检测的图片或音频" if unchecked else ""
+        t0 = time.perf_counter()
+        try:
+            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(rules, "C1", ctx))
+        except DetectionUnavailable as e:
+            closed = app.on_failure == "closed"
+            eid = self._event(
+                app, ident, trace, body.get("model", ""), "C1", decision="deny" if closed else "allow",
+                effect="fail_closed" if closed else "fail_open", detection_status="unavailable", detail=str(e),
+                content_hash=self.rt.audit.content_hash(joined), latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+            )
+            return body, eid if closed else ""
+        items = data["items"]
+        for item, (_, _, role) in zip(items, slots, strict=True):
+            item["findings"] = [f for f in item["findings"] if _relevant(f, role)]
+        res = apply_content(rules, "C1", ctx, texts, items)
+        denied = RANK[res.action] >= RANK["strip"]
+        for (container, key, _), text in zip(slots, res.texts, strict=True):
+            container[key] = keep_json(container[key], text) if key == "arguments" else text
+        focus = next((i for i, it in enumerate(items) if it["findings"]), len(texts) - 1 if texts else None)
+        eid = self._event(
+            app, ident, trace, body.get("model", ""), "C1", hits=res.hits,
+            decision={"log": "allow", "redact": "redact"}.get(res.policy_action, "deny"),
+            effect="blocked" if denied else "modified" if res.action == "redact" else "passed",
+            detection_status=data["status"], detail=note, content_hash=self.rt.audit.content_hash(joined),
+            excerpt=masked_excerpt(texts[focus], items[focus]["findings"]) if focus is not None and res.hits else "",
+            languages=sorted({x for it in items for x in it["languages"]}),
+            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+        )
+        return out, eid if denied else ""
+
+    def _blocked_body(self, app, model: str) -> dict:
+        return {
+            "id": "chatcmpl-aigs-" + uuid.uuid4().hex[:16], "object": "chat.completion", "created": int(time.time()), "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": app.block_message}, "finish_reason": "content_filter"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
+
+    async def _blocked_stream(self, app, model: str):
+        base = {"id": "chatcmpl-aigs-" + uuid.uuid4().hex[:16], "object": "chat.completion.chunk", "created": int(time.time()), "model": model}
+        yield _sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": app.block_message}, "finish_reason": None}]})
+        yield _sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]})
+        yield b"data: [DONE]\n\n"
+
+    async def check_output(self, app, ident, trace, model, ctx, data: dict) -> tuple[dict, str]:
+        rules = self.rt.policy.rules
+        out = copy.deepcopy(data)
+        slots = []
+        for ch in out.get("choices", []):
+            msg = ch.get("message") or {}
+            slots += [(msg, k) for k in ("content", "reasoning_content", "refusal") if isinstance(msg.get(k), str)]
+            slots += [(c["function"], "arguments") for c in msg.get("tool_calls") or [] if isinstance((c.get("function") or {}).get("arguments"), str)]
+        texts = [c[k] for c, k in slots]
+        t0 = time.perf_counter()
+        try:
+            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(rules, "C4", ctx))
+        except DetectionUnavailable as e:
+            closed = app.on_failure == "closed"
+            self._event(app, ident, trace, model, "C4", decision="deny" if closed else "allow",
+                        effect="fail_closed" if closed else "fail_open", detection_status="unavailable", detail=str(e),
+                        content_hash=self.rt.audit.content_hash("\n".join(texts)))
+            return (self._blocked_body(app, model), "blocked") if closed else (data, "fail_open")
+        res = apply_content(rules, "C4", ctx, texts, det["items"])
+        denied = RANK[res.action] >= RANK["strip"]
+        for (container, key), text in zip(slots, res.texts, strict=True):
+            container[key] = keep_json(container[key], text) if key == "arguments" else text
+        focus = next((i for i, it in enumerate(det["items"]) if it["findings"]), None)
+        effect = "blocked" if denied else "modified" if res.action == "redact" else "passed"
+        self._event(
+            app, ident, trace, model, "C4", hits=res.hits, decision={"log": "allow", "redact": "redact"}.get(res.policy_action, "deny"),
+            effect=effect, detection_status=det["status"], content_hash=self.rt.audit.content_hash("\n".join(texts)),
+            excerpt=masked_excerpt(texts[focus], det["items"][focus]["findings"]) if focus is not None and res.hits else "",
+            languages=sorted({x for it in det["items"] for x in it["languages"]}),
+            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+        )
+        return (self._blocked_body(app, model), effect) if denied else (out, effect)
+
+    async def stream(self, app, ident, trace, model, ctx, resp: httpx.Response):
+        scanners: dict[tuple[int, str], StreamScanner] = {}
+        calls: dict[int, list[dict]] = {}
+        last: dict = {"id": "chatcmpl-aigs", "object": "chat.completion.chunk", "created": int(time.time()), "model": model}
+        stopped = False
+
+        def chunk(index: int, delta: dict, finish=None) -> bytes:
+            return _sse({**last, "choices": [{"index": index, "delta": delta, "finish_reason": finish}]})
+
+        def halted() -> list[bytes]:
+            return [chunk(0, {"content": "\n" + app.block_message}), chunk(0, {}, "content_filter"), b"data: [DONE]\n\n"]
+
+        async def drain(index: int) -> list[bytes]:
+            """一路输出结束：放出扣留的尾巴，再整段检查攒下来的工具调用参数。"""
+            out = []
+            for (i, fld), sc in scanners.items():
+                if i == index and (text := await sc.finish()):
+                    out.append(chunk(index, {fld: text}))
+            held = calls.pop(index, [])
+            if held:
+                args: dict[int, str] = {}
+                for d in held:
+                    for c in d:
+                        args[c.get("index", 0)] = args.get(c.get("index", 0), "") + ((c.get("function") or {}).get("arguments") or "")
+                for n, text in args.items():
+                    sc = scanners.setdefault((index, f"tool_call_{n}"), StreamScanner(self, ctx, app.on_failure))
+                    sc.pending = sc.full = text
+                    released = keep_json(text, await sc.finish())
+                    if sc.stopped:
+                        return out
+                    if released != text:
+                        # 参数被脱敏：把整段参数放进第一片，其余片清空
+                        first = True
+                        for d in held:
+                            for c in d:
+                                if c.get("index", 0) == n and c.get("function") is not None:
+                                    c["function"]["arguments"] = released if first else ""
+                                    first = False
+                out += [chunk(index, {"tool_calls": d}) for d in held]
+            return out
+
+        try:
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    data = json.loads(payload)
+                except ValueError:
+                    continue
+                last = {k: v for k, v in data.items() if k not in ("choices", "usage")} or last
+                if not data.get("choices"):
+                    yield _sse(data)
+                    continue
+                for ch in data["choices"]:
+                    index, delta = ch.get("index", 0), dict(ch.get("delta") or {})
+                    for fld in ("content", "reasoning_content", "refusal"):
+                        if isinstance(delta.get(fld), str) and delta[fld]:
+                            sc = scanners.setdefault((index, fld), StreamScanner(self, ctx, app.on_failure))
+                            delta[fld] = await sc.push(delta[fld])
+                            if not delta[fld]:
+                                del delta[fld]
+                    if delta.get("tool_calls"):
+                        calls.setdefault(index, []).append(delta.pop("tool_calls"))
+                    parts = await drain(index) if ch.get("finish_reason") else []
+                    if any(s.stopped for s in scanners.values()):
+                        stopped = True
+                        break
+                    if delta:
+                        yield chunk(index, delta)
+                    for p in parts:
+                        yield p
+                    if ch.get("finish_reason"):
+                        yield chunk(index, {}, ch["finish_reason"])
+                if stopped:
+                    break
+            if not stopped:
+                for index in {i for i, _ in scanners} | set(calls):
+                    for p in await drain(index):
+                        yield p
+                stopped = any(s.stopped for s in scanners.values())
+            for p in halted() if stopped else [b"data: [DONE]\n\n"]:
+                yield p
+        finally:
+            await resp.aclose()
+            hits = [h for s in scanners.values() for h in s.hits.values()]
+            failure = next((s.failure for s in scanners.values() if s.failure), "")
+            worst = max((h["action"] for h in hits), key=RANK.__getitem__, default="log")
+            first = next((s for s in scanners.values() if s.hits), None)
+            modified = any(h["enforced"] and h["action"] == "redact" for h in hits)
+            self._event(
+                app, ident, trace, model, "C4", hits=hits, decision={"log": "allow", "redact": "redact"}.get(worst, "deny"),
+                effect=("fail_closed" if failure and not hits else "blocked") if stopped else "fail_open" if failure else "modified" if modified else "passed",
+                detection_status="unavailable" if failure else "ok", detail=failure or ("流式输出已截断" if stopped else "流式输出"),
+                content_hash=self.rt.audit.content_hash("\n".join(s.full for s in scanners.values())),
+                excerpt=_stream_excerpt(first), languages=sorted({x for s in scanners.values() for x in s.languages}),
+            )
+
+
+def _stream_excerpt(sc: StreamScanner | None) -> str:
+    """流式片段的偏移是相对窗口的，摘要只写命中类别，不拼原文。"""
+    return "命中：" + "、".join(sorted({f["category"] for f in sc.findings})) if sc else ""
+
+
+def _sse(obj: dict) -> bytes:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
+
+
+def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
+    rt = rt or Runtime("ai-gateway")
+    gw = AIGateway(rt, upstream_transport)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        await rt.start()
+        yield
+        await rt.stop()
+        await gw.upstream.aclose()
+
+    app = FastAPI(title="AIGS AI 网关", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.gw = gw
+
+    @app.get("/healthz")
+    def healthz():
+        return rt.health()
+
+    def auth(authorization: str):
+        key = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        target = rt.app_for_key(key)
+        if not target:
+            return None, err(401, "应用 key 不正确", "invalid_api_key")
+        if target.status == "suspended":
+            return None, err(403, "该应用已被暂停", "app_suspended")
+        return target, None
+
+    def upstream_headers(target, trace) -> dict:
+        h = {"traceparent": make_traceparent(trace)}
+        if cred := resolve_credential(target.credential_ref):
+            h["Authorization"] = f"Bearer {cred}"
+        return h
+
+    @app.get("/v1/models")
+    async def models(request: Request, authorization: str = Header("")):
+        target, bad = auth(authorization)
+        if bad:
+            return bad
+        try:
+            r = await gw.upstream.get(target.upstream_base_url.rstrip("/") + "/models", headers=upstream_headers(target, trace_id_from(request.headers)))
+            return JSONResponse(r.json(), r.status_code)
+        except (httpx.HTTPError, ValueError):
+            return err(502, "模型服务不可用", "upstream_error")
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request, authorization: str = Header(""), x_aigs_user_token: str = Header("")):
+        target, bad = auth(authorization)
+        if bad:
+            return bad
+        try:
+            body = await request.json()
+        except ValueError:
+            return err(400, "请求体不是合法的 JSON", "invalid_request")
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not all(isinstance(m, dict) for m in body["messages"]):
+            return err(400, "缺少 messages", "invalid_request")
+        try:
+            ident = await classify(rt.verifier, f"Bearer {x_aigs_user_token}" if x_aigs_user_token else "", "")
+        except IdentityError as e:
+            return err(401, str(e), "invalid_user_token")
+        if not x_aigs_user_token:
+            ident = Identity(path="nhi", basis="只带应用 key，未提供用户令牌")
+        trace = trace_id_from(request.headers)
+        model = str(body.get("model", ""))
+        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination="model")
+        out_headers = {"x-aigs-trace-id": trace}
+
+        forward, blocked = await gw.check_input(target, ident, trace, body, ctx)
+        if blocked:
+            out_headers["x-aigs-event-id"] = blocked
+            if body.get("stream"):
+                return StreamingResponse(gw._blocked_stream(target, model), media_type="text/event-stream", headers=out_headers)
+            return JSONResponse(gw._blocked_body(target, model), headers=out_headers)
+
+        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination=target.destination)
+        url = target.upstream_base_url.rstrip("/") + "/chat/completions"
+        try:
+            req = gw.upstream.build_request("POST", url, json=forward, headers=upstream_headers(target, trace))
+            resp = await gw.upstream.send(req, stream=True)
+            if resp.status_code >= 400 or not body.get("stream"):
+                await resp.aread()
+        except ValueError as e:
+            return err(500, str(e), "credential_error")
+        except httpx.HTTPError:
+            return err(502, "模型服务不可用", "upstream_error")
+        if resp.status_code >= 400:
+            try:
+                return JSONResponse(resp.json(), resp.status_code, headers=out_headers)
+            except ValueError:
+                return err(502, "模型服务返回错误", "upstream_error")
+        if body.get("stream"):
+            return StreamingResponse(
+                gw.stream(target, ident, trace, model, ctx, resp), media_type="text/event-stream",
+                headers={**out_headers, "x-accel-buffering": "no", "cache-control": "no-cache"},
+            )
+        try:
+            data = resp.json()
+        except ValueError:
+            return err(502, "模型服务返回的不是 JSON", "upstream_error")
+        result, _ = await gw.check_output(target, ident, trace, model, ctx, data)
+        return JSONResponse(result, headers=out_headers)
+
+    @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+    def unsupported(path: str):
+        # 明确拒绝而不是透传，否则换个接口就能绕过检测
+        return err(404, f"网关暂不支持 /v1/{path}", "unsupported_endpoint")
+
+    return app

@@ -1,0 +1,604 @@
+"""控制面 API：策略中心、资产与审计中心、操作确认，并托管控制台页面。"""
+import asyncio
+import csv
+import hmac
+import io
+import json
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import func, select, update
+
+from ..common import now_iso, resolve_credential, sha256
+from ..identity import IdentityError, TokenVerifier, is_agent_token
+from ..policy.fingerprint import fingerprint
+from ..policy.models import Agent, App, Rule, Server, Tool
+from ..settings import Settings
+from . import db, service
+from .service import Problem, admin_event
+from .siem import Forwarder
+
+log = logging.getLogger("aigs.control")
+
+OPERATOR, SYSADMIN, SECADMIN, AUDITOR, SUPER = "operator", "sysadmin", "secadmin", "auditor", "superadmin"
+APPROVER = "approver"  # 流程审批人。正式由 IM 角色认定，IM 接入前先用身份系统里的角色代替
+READERS = (OPERATOR, SYSADMIN, SECADMIN, AUDITOR, APPROVER)
+CONSOLE_ROLES = {*READERS, SUPER}
+
+
+class Reason(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class Decision(BaseModel):
+    approve: bool
+    comment: str = Field("", max_length=500)
+
+
+class RuleIn(Reason):
+    rule: dict
+
+
+class Rollback(Reason):
+    version: int
+
+
+class AlertPatch(BaseModel):
+    status: str = Field(pattern="^(attack|false_positive|closed|open)$")
+    note: str = Field("", max_length=500)
+
+
+class ToolPatch(BaseModel):
+    status: str | None = Field(None, pattern="^(approved|blocked)$")
+    high_risk: bool | None = None
+    outbound: bool | None = None
+    destination: str | None = None
+    on_failure: str | None = Field(None, pattern="^(open|closed)$")
+    # 审核人看到的那个版本的指纹，防止看完之后描述又变了
+    fingerprint: str | None = None
+    reason: str = ""
+
+
+def create_app(settings: Settings | None = None, detection_transport=None) -> FastAPI:
+    settings = settings or Settings()
+    store = db.Store(settings)
+    service.bootstrap(store)
+    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim)
+    forwarder = Forwarder(store, settings.siem_url, settings.siem_token_env) if settings.siem_url else None
+
+    async def sweep():
+        while True:
+            await asyncio.sleep(15)
+            try:
+                await asyncio.to_thread(_sweep)
+            except Exception:
+                log.exception("确认单超时清理出错")
+
+    def _sweep():
+        with store.write() as c:
+            service.expire_confirmations(store, c)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        task = asyncio.create_task(sweep())
+        app.state.detection = httpx.AsyncClient(
+            base_url=settings.detection_url, headers={"X-AIGS-Service": settings.service_token}, timeout=5, transport=detection_transport)
+        if forwarder:
+            forwarder.start()
+        yield
+        task.cancel()
+        if forwarder:
+            forwarder.stop_flag.set()
+        await app.state.detection.aclose()
+
+    app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.store = store
+
+    @app.exception_handler(Problem)
+    async def _problem(_, e: Problem):
+        return JSONResponse({"detail": str(e)}, e.status)
+
+    def _explain(errors) -> str:
+        return "；".join((".".join(str(x) for x in e["loc"] if x not in ("body",)) + "：" if e["loc"] else "") + e["msg"].removeprefix("Value error, ") for e in errors[:5])
+
+    @app.exception_handler(ValidationError)
+    async def _invalid(_, e: ValidationError):
+        return JSONResponse({"detail": _explain(e.errors())}, 422)
+
+    @app.exception_handler(RequestValidationError)
+    async def _bad_request(_, e: RequestValidationError):
+        return JSONResponse({"detail": _explain(e.errors())}, 422)
+
+    # ---------- 身份与权限 ----------
+
+    def internal(x_aigs_service: str = Header("")):
+        if not hmac.compare_digest(x_aigs_service.encode(), settings.service_token.encode()):
+            raise HTTPException(401, "服务令牌不正确")
+
+    async def person(authorization: str = Header("")) -> dict:
+        if not authorization.lower().startswith("bearer "):
+            raise HTTPException(401, "请先登录")
+        try:
+            claims = await verifier.verify(authorization[7:].strip())
+        except IdentityError as e:
+            raise HTTPException(401, str(e)) from e
+        if is_agent_token(claims):
+            raise HTTPException(403, "Agent 身份不能登录控制台")
+        return {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"]), "roles": [r for r in verifier.roles(claims) if r in CONSOLE_ROLES]}
+
+    def need(*roles):
+        async def dep(user: dict = Depends(person)) -> dict:
+            if not set(user["roles"]) & set(roles):
+                raise HTTPException(403, "你的角色没有这项权限")
+            return user
+        return dep
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok", "siem": None if not forwarder else "ok" if forwarder.healthy else "retrying"}
+
+    @app.get("/api/meta")
+    def meta():
+        return {"demo": bool(settings.demo_idp_url), "siem": bool(forwarder)}
+
+    if settings.demo_idp_url:
+        @app.get("/api/demo/users")
+        async def demo_users():
+            async with httpx.AsyncClient(timeout=3) as h:
+                return (await h.get(settings.demo_idp_url + "/users")).json()
+
+        @app.post("/api/demo/login/{user}")
+        async def demo_login(user: str):
+            async with httpx.AsyncClient(timeout=3) as h:
+                r = await h.post(settings.demo_idp_url + "/token", json={"user": user})
+            return JSONResponse(r.json(), r.status_code)
+
+    @app.get("/api/me")
+    def me(user: dict = Depends(person)):
+        return user
+
+    # ---------- 总览 ----------
+
+    @app.get("/api/overview")
+    def get_overview(user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            data = service.overview(c)
+            rules = service.active_rules(c)
+        data["app_modes"] = {a["id"]: _app_mode(rules, a["id"]) for a in data["apps"]}
+        data["revision"] = _revision()
+        data["siem"] = None if not forwarder else forwarder.healthy
+        return data
+
+    def _revision() -> int:
+        with store.read() as c:
+            return int(store.get_kv(c, "revision", "0"))
+
+    def _app_mode(rules: list[Rule], app_id: str) -> dict:
+        from ..policy.evaluate import Ctx, mode_of
+        rank = ["observe", "alert", "block"]
+        out = {"C1": "observe", "C4": "observe"}
+        for r in rules:
+            if r.enabled and r.checkpoint in out and (not r.scope.apps or app_id in r.scope.apps):
+                out[r.checkpoint] = max(out[r.checkpoint], mode_of(r, Ctx(app=app_id)), key=rank.index)
+        return out
+
+    # ---------- 资产 ----------
+
+    @app.get("/api/assets")
+    def assets(user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            hide = {"key_hash"}
+            return {
+                "apps": [{**{k: v for k, v in a.items() if k not in hide}, "has_key": bool(a.get("key_hash"))} for a in db.all_docs(c, db.apps)],
+                "agents": db.all_docs(c, db.agents), "servers": db.all_docs(c, db.servers),
+                "discovered": [dict(r._mapping) for r in c.execute(select(db.discovered).order_by(db.discovered.c.last_ts.desc()))]}
+
+    @app.get("/api/assets.csv")
+    def assets_csv(user: dict = Depends(need(*READERS))):
+        with store.write() as c:
+            rows = [["应用", a["id"], a["name"], a["owner"], a["data_level"], a["model"], "", a["status"]] for a in db.all_docs(c, db.apps)]
+            rows += [["Agent", a["id"], a["name"], a["owner"], "", "", "、".join(a["allowed_servers"]), a["status"]] for a in db.all_docs(c, db.agents)]
+            rows += [["MCP 服务", s["id"], s["name"], s["owner"], s["data_level"], "", "、".join(t["name"] for t in s["tools"]), s["status"]] for s in db.all_docs(c, db.servers)]
+            rows += [["待登记", r.key, r.name, "", "", "", r.detail, r.status] for r in c.execute(select(db.discovered).where(db.discovered.c.status == "new"))]
+            admin_event(store, c, user, "export", "assets", f"导出资产清单 {len(rows)} 行")
+        return _csv(["类型", "编号", "名称", "负责人", "数据级别", "模型", "工具或可用服务", "状态"], rows, "assets.csv")
+
+    def _csv(head, rows, name) -> Response:
+        def safe(v):
+            # 防止单元格内容被表格软件当公式执行
+            v = "" if v is None else str(v)
+            return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(head)
+        w.writerows([safe(x) for x in r] for r in rows)
+        return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"content-disposition": f'attachment; filename="{name}"'})
+
+    @app.put("/api/apps/{app_id}")
+    def put_app(app_id: str, body: dict, user: dict = Depends(need(SYSADMIN))):
+        with store.write() as c:
+            old = db.get_doc(c, db.apps, app_id) or {}
+            doc = App(**{**old, **{k: v for k, v in body.items() if k != "key_hash"}, "id": app_id})
+            _check_ref(doc.credential_ref)
+            db.put_doc(c, db.apps, app_id, doc.model_dump())
+            store.bump(c)
+            admin_event(store, c, user, "app.save", app_id, _diff(old, doc.model_dump()))
+        return {"ok": True}
+
+    @app.post("/api/apps/{app_id}/key")
+    def new_key(app_id: str, user: dict = Depends(need(SYSADMIN))):
+        with store.write() as c:
+            doc = db.get_doc(c, db.apps, app_id)
+            if not doc:
+                raise Problem(404, "没有这个应用")
+            key = "aigs-" + secrets.token_urlsafe(32)
+            db.put_doc(c, db.apps, app_id, {**doc, "key_hash": sha256(key)})
+            store.bump(c)
+            admin_event(store, c, user, "app.key", app_id, "生成新的应用 key，旧 key 失效")
+        return {"key": key}
+
+    def _check_ref(ref: str):
+        if ref and not ref.startswith("env:"):
+            raise Problem(422, "凭据只能写引用（env:变量名），不能直接填密钥")
+
+    def _diff(old: dict, new: dict) -> str:
+        keys = [k for k in new if old.get(k) != new[k] and k not in ("key_hash", "tools")]
+        return ("修改：" if old else "新建：") + "、".join(keys) if keys else "无变化"
+
+    @app.put("/api/agents/{agent_id}")
+    def put_agent(agent_id: str, body: dict, user: dict = Depends(need(SYSADMIN))):
+        with store.write() as c:
+            old = db.get_doc(c, db.agents, agent_id) or {}
+            # 冻结和恢复只能由安全管理员走专门的接口
+            doc = Agent(**{**old, **{k: v for k, v in body.items() if k != "status"}, "id": agent_id})
+            if any(a["client_id"] == doc.client_id and a["id"] != agent_id for a in db.all_docs(c, db.agents)):
+                raise Problem(409, "这个客户端身份已经登记给另一个 Agent；每个 Agent 要有独立身份")
+            db.put_doc(c, db.agents, agent_id, doc.model_dump())
+            _registered(c, "agent", doc.client_id)
+            store.bump(c)
+            admin_event(store, c, user, "agent.save", agent_id, _diff(old, doc.model_dump()))
+        return {"ok": True}
+
+    def _registered(c, kind: str, name: str):
+        c.execute(update(db.discovered).where(db.discovered.c.key == f"{kind}:{name}").values(status="registered"))
+
+    @app.post("/api/agents/{agent_id}/{action}")
+    def agent_action(agent_id: str, action: str, body: Reason, user: dict = Depends(need(SECADMIN))):
+        if action not in ("suspend", "resume"):
+            raise Problem(404, "没有这个操作")
+        with store.write() as c:
+            doc = db.get_doc(c, db.agents, agent_id)
+            if not doc:
+                raise Problem(404, "没有这个 Agent")
+            db.put_doc(c, db.agents, agent_id, {**doc, "status": "suspended" if action == "suspend" else "active"})
+            store.bump(c)
+            admin_event(store, c, user, f"agent.{action}", agent_id, body.reason)
+        return {"ok": True}
+
+    @app.post("/api/discovered/ignore")
+    def ignore(body: dict, user: dict = Depends(need(SYSADMIN))):
+        if not str(body.get("reason", "")).strip():
+            raise Problem(422, "标记误报需要填原因")
+        with store.write() as c:
+            if c.execute(update(db.discovered).where(db.discovered.c.key == str(body.get("key"))).values(status="ignored")).rowcount == 0:
+                raise Problem(404, "没有这条记录")
+            admin_event(store, c, user, "discovered.ignore", str(body["key"]), str(body["reason"]))
+        return {"ok": True}
+
+    # ---------- MCP 准入 ----------
+
+    @app.put("/api/servers/{server_id}")
+    def put_server(server_id: str, body: dict, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+        with store.write() as c:
+            old = db.get_doc(c, db.servers, server_id) or {}
+            # 状态和工具清单只能通过审核接口改
+            doc = Server(**{**old, **{k: v for k, v in body.items() if k not in ("status", "tools")}, "id": server_id})
+            _check_ref(doc.credential_ref)
+            if not doc.upstream_url.startswith(("http://", "https://")):
+                raise Problem(422, "服务地址必须是 http 或 https")
+            data = {**doc.model_dump(), "tools": old.get("tools", [])}
+            if old and old["upstream_url"] != doc.upstream_url:
+                data["status"] = "pending"  # 换了地址等于换了服务
+            db.put_doc(c, db.servers, server_id, data)
+            _registered(c, "mcp_server", server_id)
+            store.bump(c)
+            admin_event(store, c, user, "server.save", server_id, _diff(old, doc.model_dump()))
+        return {"ok": True}
+
+    @app.post("/api/servers/{server_id}/discover")
+    async def discover_tools(server_id: str, user: dict = Depends(need(SYSADMIN, SECADMIN))):
+        """连上游取工具清单，并检查描述里有没有藏指令（FR-32）。"""
+        with store.read() as c:
+            doc = db.get_doc(c, db.servers, server_id)
+        if not doc:
+            raise Problem(404, "没有这个服务")
+        try:
+            tools = await _fetch_tools(doc)
+        except ValueError as e:
+            raise Problem(400, str(e)) from e
+        except Exception as e:
+            log.warning("读取 %s 工具清单失败：%s", server_id, type(e).__name__)
+            raise Problem(502, "连不上这个 MCP 服务，或它没有返回工具清单") from e
+        try:
+            r = await app.state.detection.post("/v1/detect", json={"detectors": ["injection", "indirect", "tool"], "items": [
+                {"id": t["name"], "text": (t.get("description") or "") + "\n" + json.dumps(t.get("inputSchema") or {}, ensure_ascii=False)} for t in tools]})
+            found = {i["id"]: sorted({f["label"] for f in i["findings"] if f["score"] >= 0.7}) for i in r.raise_for_status().json()["items"]}
+        except httpx.HTTPError as e:
+            raise Problem(503, "检测引擎不可用，无法检查工具描述，请稍后再试") from e
+        with store.write() as c:
+            doc = db.get_doc(c, db.servers, server_id)
+            names = {t["name"]: s["id"] for s in db.all_docs(c, db.servers) if s["id"] != server_id for t in s["tools"]}
+            old = {t["name"]: t for t in doc["tools"]}
+            out = []
+            for t in tools:
+                fp = fingerprint(t)
+                base = old.pop(t["name"], None)
+                new = {"description": t.get("description") or "", "input_schema": t.get("inputSchema") or {}, "fingerprint": fp}
+                if base and base["fingerprint"] == fp:
+                    entry = {**base, "candidate": None}
+                elif base:
+                    entry = {**base, "candidate": {**new, "seen_at": now_iso()}, "status": "blocked" if base["status"] == "blocked" else "pending"}
+                else:
+                    entry = {**Tool(name=t["name"], **new).model_dump(), "candidate": None}
+                entry["findings"] = found.get(t["name"], [])
+                entry["duplicate_of"] = names.get(t["name"])
+                out.append(entry)
+            doc["tools"] = out
+            db.put_doc(c, db.servers, server_id, doc)
+            store.bump(c)
+            admin_event(store, c, user, "server.discover", server_id, f"读取到 {len(out)} 个工具，{sum(bool(t['findings']) for t in out)} 个描述可疑" + (f"，{len(old)} 个已不存在" if old else ""))
+        return doc
+
+    async def _fetch_tools(doc: dict) -> list[dict]:
+        import httpx2
+        from mcp import Client
+        from mcp.client.streamable_http import streamable_http_client
+        cred = resolve_credential(doc["credential_ref"])
+        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {cred}"} if cred else {}, timeout=10) as h:
+            async with Client(streamable_http_client(doc["upstream_url"], http_client=h), read_timeout_seconds=10) as client:
+                out, cursor = [], None
+                while True:
+                    page = await client.list_tools(cursor=cursor)
+                    out += [t.model_dump(by_alias=True, exclude_none=True, mode="json") for t in page.tools]
+                    cursor = page.next_cursor
+                    if not cursor or len(out) > 2000:
+                        return out
+
+    @app.post("/api/servers/{server_id}/{action}")
+    def server_action(server_id: str, action: str, body: Reason, user: dict = Depends(need(SECADMIN))):
+        if action not in ("approve", "block", "reopen"):
+            raise Problem(404, "没有这个操作")
+        with store.write() as c:
+            doc = db.get_doc(c, db.servers, server_id)
+            if not doc:
+                raise Problem(404, "没有这个服务")
+            if action == "approve" and not doc["tools"]:
+                raise Problem(409, "先读取工具清单，再审核服务")
+            doc["status"] = {"approve": "approved", "block": "blocked", "reopen": "pending"}[action]
+            db.put_doc(c, db.servers, server_id, doc)
+            store.bump(c)
+            admin_event(store, c, user, f"server.{action}", server_id, body.reason)
+        return {"ok": True}
+
+    @app.patch("/api/servers/{server_id}/tools/{name:path}")
+    def patch_tool(server_id: str, name: str, body: ToolPatch, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            doc = db.get_doc(c, db.servers, server_id)
+            tool = next((t for t in (doc or {}).get("tools", []) if t["name"] == name), None)
+            if not tool:
+                raise Problem(404, "没有这个工具")
+            changes = body.model_dump(exclude_none=True, exclude={"reason", "fingerprint"})
+            cand = tool.get("candidate")
+            if body.status == "approved":
+                seen = (cand or tool)["fingerprint"]
+                if body.fingerprint != seen:
+                    raise Problem(409, "工具描述在你查看之后又变了，请刷新后重新审核")
+                if cand:
+                    tool.update({k: cand[k] for k in ("description", "input_schema", "fingerprint")}, candidate=None)
+            if body.status and len(body.reason.strip()) < 2:
+                raise Problem(422, "审核或封禁需要填原因")
+            tool.update(changes)
+            Tool(**{k: v for k, v in tool.items() if k in Tool.model_fields})
+            db.put_doc(c, db.servers, server_id, doc)
+            store.bump(c)
+            admin_event(store, c, user, "tool.update", f"{server_id}/{name}", f"{changes} {body.reason}".strip())
+        return {"ok": True}
+
+    # ---------- 规则 ----------
+
+    @app.get("/api/rules")
+    def list_rules(user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            hits: dict[str, dict] = {}
+            since = service.datetime.now(service.UTC) - service.timedelta(days=7)
+            for r in c.execute(select(db.rule_hits.c.rule_id, db.rule_hits.c.enforced, func.count().label("n")).where(db.rule_hits.c.ts >= since.isoformat()).group_by(db.rule_hits.c.rule_id, db.rule_hits.c.enforced)):
+                h = hits.setdefault(r.rule_id, {"hits": 0, "enforced": 0})
+                h["hits"] += r.n
+                h["enforced"] += r.n if r.enforced else 0
+            fp = dict(c.execute(select(db.alerts.c.rule_id, func.sum(db.alerts.c.count)).where(db.alerts.c.status == "false_positive").group_by(db.alerts.c.rule_id)).all())
+            pend = {r.rule_id: r.id for r in c.execute(select(db.changes).where(db.changes.c.status == "pending"))}
+            out = []
+            for row in c.execute(select(db.rules).order_by(db.rules.c.id)).all():
+                v = service.get_version(c, row.id, row.active_version or row.latest_version)
+                out.append({**v.doc, "version": v.version, "active": row.active_version is not None, "latest_version": row.latest_version, "source": v.source,
+                            "pending_change": pend.get(row.id), "false_positives": fp.get(row.id) or 0, **hits.get(row.id, {"hits": 0, "enforced": 0})})
+            return out
+
+    @app.get("/api/rules/{rule_id}/versions")
+    def versions(rule_id: str, user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            active = c.execute(select(db.rules.c.active_version).where(db.rules.c.id == rule_id)).scalar()
+            return [{**dict(r._mapping), "active": r.version == active} for r in c.execute(
+                select(db.rule_versions).where(db.rule_versions.c.rule_id == rule_id).order_by(db.rule_versions.c.version.desc()))]
+
+    @app.post("/api/rules")
+    def propose(body: RuleIn, user: dict = Depends(need(SECADMIN))):
+        rule = Rule(**body.rule)
+        with store.write() as c:
+            return service.propose(store, c, rule, user, body.reason)
+
+    @app.post("/api/rules/observe-all")
+    def observe_all(body: Reason, user: dict = Depends(need(SECADMIN, SYSADMIN))):
+        with store.write() as c:
+            ids = [r.id for r in service.active_rules(c)]
+            return {"changed": sum(service.to_observe(store, c, i, user, body.reason) for i in ids)}
+
+    @app.post("/api/rules/{rule_id}/observe")
+    def observe(rule_id: str, body: Reason, user: dict = Depends(need(SECADMIN, SYSADMIN))):
+        with store.write() as c:
+            return {"changed": service.to_observe(store, c, rule_id, user, body.reason)}
+
+    @app.post("/api/rules/{rule_id}/rollback")
+    def rollback(rule_id: str, body: Rollback, user: dict = Depends(need(SECADMIN))):
+        with store.write() as c:
+            service.rollback(store, c, rule_id, body.version, user, body.reason)
+        return {"ok": True}
+
+    @app.get("/api/changes")
+    def changes(user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            out = []
+            for ch in c.execute(select(db.changes).order_by(db.changes.c.created_at.desc()).limit(200)).all():
+                new = service.get_version(c, ch.rule_id, ch.version)
+                old = service.get_version(c, ch.rule_id, new.previous)
+                out.append({**dict(ch._mapping), "rule_name": new.doc["name"], "new": new.doc, "old": old.doc if old else None})
+            return out
+
+    @app.post("/api/changes/{change_id}/decision")
+    def decide(change_id: str, body: Decision, user: dict = Depends(need(APPROVER))):
+        with store.write() as c:
+            service.decide(store, c, change_id, body.approve, user, body.comment)
+        return {"ok": True}
+
+    # ---------- 告警 ----------
+
+    @app.get("/api/alerts")
+    def list_alerts(status: str = "", user: dict = Depends(need(*READERS))):
+        q = select(db.alerts).order_by(db.alerts.c.last_ts.desc()).limit(500)
+        if status:
+            q = q.where(db.alerts.c.status == status)
+        with store.read() as c:
+            return [dict(r._mapping) for r in c.execute(q)]
+
+    @app.patch("/api/alerts/{alert_id}")
+    def patch_alert(alert_id: str, body: AlertPatch, user: dict = Depends(need(OPERATOR, SECADMIN))):
+        with store.write() as c:
+            if c.execute(update(db.alerts).where(db.alerts.c.id == alert_id).values(status=body.status, note=body.note, handled_by=user["name"])).rowcount == 0:
+                raise Problem(404, "没有这条告警")
+            admin_event(store, c, user, "alert.handle", alert_id, f"{body.status} {body.note}".strip())
+        return {"ok": True}
+
+    # ---------- 审计 ----------
+
+    def _filters(start: str, end: str, **eq):
+        e = db.events
+        cond = [e.c[k] == v for k, v in eq.items() if v]
+        if start:
+            cond.append(e.c.ts >= start)
+        if end:
+            cond.append(e.c.ts < end)
+        return cond
+
+    @app.get("/api/events")
+    def list_events(
+        event_type: str = "", trace_id: str = "", app_id: str = "", agent_id: str = "", user_id: str = "", server: str = "", tool: str = "",
+        checkpoint: str = "", decision: str = "", effect: str = "", rule_id: str = "", start: str = "", end: str = "",
+        before: int = 0, limit: int = Query(50, ge=1, le=200), user: dict = Depends(need(*READERS))):
+        cond = _filters(start, end, event_type=event_type, trace_id=trace_id, app_id=app_id, agent_id=agent_id, user_id=user_id, server=server, tool=tool,
+                        checkpoint=checkpoint, decision=decision, effect=effect, rule_id=rule_id)
+        if event_type == "admin" and AUDITOR not in user["roles"]:
+            raise HTTPException(403, "只有审计管理员能查看管理员操作记录")
+        if AUDITOR not in user["roles"]:
+            cond.append(db.events.c.event_type != "admin")
+        with store.read() as c:
+            total = c.execute(select(func.count()).select_from(db.events).where(*cond)).scalar()
+            if before:
+                cond.append(db.events.c.seq < before)
+            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(db.events.c.seq.desc()).limit(limit)).all()
+        return {"total": total, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
+
+    @app.get("/api/events.csv")
+    def events_csv(
+        trace_id: str = "", app_id: str = "", agent_id: str = "", user_id: str = "", server: str = "", tool: str = "", checkpoint: str = "",
+        decision: str = "", effect: str = "", start: str = "", end: str = "", user: dict = Depends(need(AUDITOR, SECADMIN))):
+        cond = _filters(start, end, trace_id=trace_id, app_id=app_id, agent_id=agent_id, user_id=user_id, server=server, tool=tool, checkpoint=checkpoint, decision=decision, effect=effect)
+        cols = ["ts", "trace_id", "checkpoint", "app_id", "agent_id", "user_name", "department", "identity_path", "server", "tool", "decision", "effect", "mode",
+                "rule_name", "args_summary", "excerpt", "content_hash", "detail"]
+        with store.write() as c:
+            rows = [json.loads(x) for x in c.execute(select(db.events.c.payload).where(db.events.c.event_type != "admin", *cond).order_by(db.events.c.seq.desc()).limit(50_000)).scalars()]
+            admin_event(store, c, user, "export", "events", f"导出审计记录 {len(rows)} 行（已脱敏）")
+        return _csv(["时间(UTC)", "链路编号", "检查点", "应用", "Agent", "用户", "部门", "身份路径", "MCP 服务", "工具", "判定", "实际结果", "模式", "规则", "参数摘要", "片段", "原文哈希", "说明"],
+                    [[r.get(k) for k in cols] for r in rows], "audit.csv")
+
+    @app.get("/api/traces/{trace_id}")
+    def trace(trace_id: str, user: dict = Depends(need(*READERS))):
+        with store.read() as c:
+            return [{"seq": r.seq, **json.loads(r.payload)} for r in c.execute(
+                select(db.events.c.seq, db.events.c.payload).where(db.events.c.trace_id == trace_id).order_by(db.events.c.ts, db.events.c.seq).limit(500))]
+
+    @app.get("/api/audit/verify")
+    def verify(user: dict = Depends(need(AUDITOR, SECADMIN))):
+        with store.read() as c:
+            return store.verify_chain(c)
+
+    # ---------- 操作确认：任何登录用户都能处理自己的 ----------
+
+    @app.get("/api/confirmations/mine")
+    def mine(user: dict = Depends(person)):
+        with store.write() as c:
+            service.expire_confirmations(store, c)
+            cols = [x for x in db.confirmations.c if x.name not in ("token_hash", "args_hash")]
+            return [dict(r._mapping) for r in c.execute(select(*cols).where(db.confirmations.c.user_id == user["id"]).order_by(db.confirmations.c.created_at.desc()).limit(50))]
+
+    @app.post("/api/confirmations/{cid}/decision")
+    def decide_confirmation(cid: str, body: Decision, user: dict = Depends(person)):
+        with store.write() as c:
+            return service.decide_confirmation(store, c, cid, body.approve, user["id"])
+
+    # ---------- 数据面接口 ----------
+
+    @app.get("/internal/bundle", dependencies=[Depends(internal)])
+    def get_bundle(revision: int = -1, component: str = ""):
+        with store.write() as c:
+            if component and c.execute(update(db.heartbeats).where(db.heartbeats.c.component == component[:32]).values(ts=now_iso(), revision=revision)).rowcount == 0:
+                c.execute(db.heartbeats.insert().values(component=component[:32], ts=now_iso(), revision=revision))
+            if int(store.get_kv(c, "revision", "0")) == revision:
+                return Response(status_code=204)
+            return service.bundle(store, c)
+
+    @app.post("/internal/events", dependencies=[Depends(internal)])
+    def post_events(batch: list[dict]):
+        return {"accepted": service.ingest(store, batch)}
+
+    @app.post("/internal/confirmations", dependencies=[Depends(internal)])
+    def post_confirmation(req: dict):
+        with store.write() as c:
+            return service.create_confirmation(store, c, req)
+
+    @app.post("/internal/confirmations/{cid}/redeem", dependencies=[Depends(internal)])
+    def redeem(cid: str, req: dict):
+        with store.write() as c:
+            ok = service.redeem(store, c, cid, req)
+        return JSONResponse({"ok": ok}, 200 if ok else 403)
+
+    # ---------- 控制台 ----------
+
+    root = Path(settings.console_dir).resolve() if settings.console_dir else None
+    if root and (root / "index.html").exists():
+        @app.get("/{path:path}")
+        def console(path: str, request: Request):
+            if path.startswith(("api/", "internal/")):
+                raise HTTPException(404, "没有这个接口")
+            f = (root / path).resolve()
+            headers = {"x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+                       "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"}
+            return FileResponse(f if f.is_file() and f.is_relative_to(root) else root / "index.html", headers=headers)
+
+    return app
