@@ -7,6 +7,7 @@
 生产环境把迁移作为单独一步，用有建表权限的账号执行；控制面平时用的账号只要读写权限。
 """
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -55,6 +56,11 @@ def upgrade(store) -> tuple[str, str]:
             db.md.create_all(c, tables=[t for t in db.md.sorted_tables if t.name in known], checkfirst=True)
             command.stamp(cfg, baseline)
         command.upgrade(cfg, "head")
+        if store.pg and (role := os.environ.get("AIGS_DB_APP_ROLE", "")):
+            # 控制面平时用的账号：只能读写这个租户的表，不能建表、改表
+            q, where = c.dialect.identifier_preparer.quote, store.schema or "public"
+            for sql in ("usage on schema {s}", "select, insert, update, delete on all tables in schema {s}", "usage, select on all sequences in schema {s}"):
+                c.execute(text(f"grant {sql.format(s=q(where))} to {q(role)}"))
         return before, current(c, store.schema)
 
 

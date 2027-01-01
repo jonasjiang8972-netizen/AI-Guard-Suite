@@ -3,6 +3,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 // 令牌只放内存和 sessionStorage，关掉标签页即失效
 const KEY = 'aigs-token'
 let token = ''
+// 其他租户的控制台在 /t/<编号>/ 下，接口也在同一个前缀下
+export const TENANT = location.pathname.match(/^\/t\/([^/]+)/)?.[1] ?? 'main'
+const BASE = TENANT === 'main' ? '' : `/t/${TENANT}`
 try { token = sessionStorage.getItem(KEY) ?? '' } catch { /* 隐私模式下不可用 */ }
 
 export const hasToken = () => token !== ''
@@ -14,7 +17,7 @@ export function setToken(t: string) {
 export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
   let r: Response
   try {
-    r = await fetch(path, {
+    r = await fetch(BASE + path, {
       method,
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
@@ -30,14 +33,14 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
 
 /** 上传文本文件（盘点清单）。 */
 export async function upload<T = any>(path: string, text: string): Promise<T> {
-  const r = await fetch(path, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
+  const r = await fetch(BASE + path, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
   const data = await r.json().catch(() => null)
   if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `导入失败（${r.status}）`)
   return data
 }
 
 export async function download(path: string, name: string) {
-  const r = await fetch(path, { headers: { Authorization: `Bearer ${token}` } })
+  const r = await fetch(BASE + path, { headers: { Authorization: `Bearer ${token}` } })
   if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail ?? '导出失败')
   const a = document.createElement('a')
   a.href = URL.createObjectURL(await r.blob())

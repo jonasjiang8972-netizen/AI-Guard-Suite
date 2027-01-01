@@ -1,0 +1,95 @@
+# 高可用部署示例：控制面、检测引擎和两个网关各两份，前面一层 Nginx。
+#   docker compose -f deploy/docker-compose.ha.yml run --rm migrate   # 首次安装、升级、新建租户之后
+#   docker compose -f deploy/docker-compose.ha.yml up -d --build
+# 一台机器上跑两份只能防进程故障。生产环境要把两份分到不同机器或可用区，PostgreSQL 用客户自己的主备集群。
+x-service: &service
+  build: { context: .., dockerfile: deploy/Dockerfile }
+  image: aigs:0.2.0
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: { driver: json-file, options: { max-size: 50m, max-file: "5" } }
+
+x-control: &control
+  <<: *service
+  command: uvicorn --factory aigs.control.app:create_app --host 0.0.0.0 --port 8080 --no-access-log
+  env_file: .env
+  environment: { AIGS_DETECTION_URL: "http://detection:8083", AIGS_DB_URL: "${AIGS_DB_URL:?请在 .env 里填写}" }
+  depends_on: { detection: { condition: service_healthy } }
+  healthcheck: &control-check { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
+  deploy: { resources: { limits: { cpus: "2", memory: 4g, pids: 512 } } }
+
+x-gateway-env: &gwenv { AIGS_CONTROL_URL: "http://control:8080", AIGS_DETECTION_URL: "http://detection:8083" }
+
+x-ai: &ai
+  <<: *service
+  command: uvicorn --factory aigs.gateway.ai:create_app --host 0.0.0.0 --port 8081 --no-access-log
+  env_file: .env
+  # 网关用不到数据库，不把连接串给它
+  environment: { <<: *gwenv, AIGS_DB_URL: "", AIGS_SCIM_TOKEN: "", AIGS_SMTP_PASSWORD_REF: "" }
+  healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
+  deploy: { resources: { limits: { cpus: "2", memory: 2g, pids: 512 } } }
+
+x-mcp: &mcp
+  <<: *service
+  command: uvicorn --factory aigs.gateway.mcp:create_app --host 0.0.0.0 --port 8082 --no-access-log
+  env_file: .env
+  environment: { <<: *gwenv, AIGS_DB_URL: "", AIGS_SCIM_TOKEN: "", AIGS_SMTP_PASSWORD_REF: "" }
+  healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8082/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
+  deploy: { resources: { limits: { cpus: "2", memory: 2g, pids: 512 } } }
+
+services:
+  # 单独一步，用有建表权限的账号。控制面平时的账号只有读写权限
+  migrate:
+    <<: *service
+    profiles: [tools]
+    restart: "no"
+    command: python -m aigs.control.migrate
+    env_file: .env
+    environment: { AIGS_DB_URL: "${AIGS_DB_OWNER_URL:-${AIGS_DB_URL:-}}", AIGS_DB_PASSWORD_FILE: "${AIGS_DB_OWNER_PASSWORD_FILE:-}" }
+
+  # 每天由客户的定时任务执行：docker compose run --rm archive
+  archive:
+    <<: *service
+    profiles: [tools]
+    restart: "no"
+    command: python -m aigs.control.archive --out /archive
+    env_file: .env
+    volumes: ["${AIGS_ARCHIVE_DIR:-./archive}:/archive"]
+
+  # 两个实例在内部网络里共用 control 这个名字，网关访问时自动分摊
+  control-1: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-1:/data"] }
+  control-2: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-2:/data"] }
+
+  detection:
+    <<: *service
+    command: uvicorn --factory aigs.detection.service:create_app --host 0.0.0.0 --port 8083 --no-access-log --workers 2
+    # 检测引擎处理的全是外来内容，不给它 .env 里的其他密钥
+    env_file: []
+    environment: { AIGS_DETECTION_TOKEN: "${AIGS_DETECTION_TOKEN:?请在 .env 里填写}", AIGS_GUARD_TIERS: "${AIGS_GUARD_TIERS:-}" }
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8083/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
+    deploy: { replicas: 2, resources: { limits: { cpus: "4", memory: 4g, pids: 512 } } }
+
+  # 每个网关各用一个卷：策略缓存和排队的审计都在里面，不能共用
+  ai-gateway-1: { <<: *ai, volumes: ["ai-1:/data"] }
+  ai-gateway-2: { <<: *ai, volumes: ["ai-2:/data"] }
+  mcp-gateway-1: { <<: *mcp, volumes: ["mcp-1:/data"] }
+  mcp-gateway-2: { <<: *mcp, volumes: ["mcp-2:/data"] }
+
+  ingress:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro", "${AIGS_TLS_DIR:-./tls}:/etc/nginx/tls:ro"]
+    depends_on: [control-1, control-2, ai-gateway-1, ai-gateway-2, mcp-gateway-1, mcp-gateway-2]
+
+  # 只给试用环境：docker compose --profile trial up。生产用客户的 PostgreSQL 主备集群
+  postgres:
+    image: postgres:16-alpine
+    profiles: [trial]
+    environment: { POSTGRES_USER: aigs, POSTGRES_DB: aigs, POSTGRES_PASSWORD: "${AIGS_TRIAL_DB_PASSWORD:-}" }
+    volumes: ["pg:/var/lib/postgresql/data"]
+
+volumes: { control-1: {}, control-2: {}, ai-1: {}, ai-2: {}, mcp-1: {}, mcp-2: {}, pg: {} }

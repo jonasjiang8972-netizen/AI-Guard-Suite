@@ -55,7 +55,7 @@ class DemoIdp:
 
         @app.get("/users")
         def users():
-            return [{"id": k, "name": v["name"], "title": v["title"]} for k, v in USERS.items() if k not in ("cust-1001", "liu.emp")]
+            return [{"id": k, "name": v["name"], "title": v["title"], "tenant": v.get("aigs_tenant", "")} for k, v in USERS.items() if k not in ("cust-1001", "liu.emp")]
 
         @app.post("/token")
         def token(body: dict):

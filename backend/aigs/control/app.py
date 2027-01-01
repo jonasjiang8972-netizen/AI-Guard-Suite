@@ -390,6 +390,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             data["tiers"] = nhi.app_tiers(c)
             data["identity_todo"] = nhi.todo(c) if user["access"].summary().get("identity") else 0
             data["unmask_pending"] = unmask.pending(c) if access.AUDITOR in user["roles"] else 0
+            data["access_pending"] = access.waiting(c, user["id"]) if access.AUDITOR in user["roles"] else 0
             data["super_changes"] = access.unread_super_changes(store, c, user["id"]) if user["access"].scope("adminlog", "view") is None else 0
         data["app_modes"] = {a["id"]: _app_mode(rules, a["id"]) for a in data["apps"]}
         data["revision"] = _revision()
