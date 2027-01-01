@@ -37,7 +37,7 @@ from ..policy.evaluate import (
 from ..policy.fingerprint import fingerprint, same_tool
 from ..policy.models import Agent, Server, Tool
 from ..sts import scope_of
-from .runtime import Runtime, summarize_hits
+from .runtime import GatewayTenants, Runtime, summarize_hits
 from .shadow import observing
 from .slots import Slots
 
@@ -742,8 +742,11 @@ class Call:
         self.tool = next((t for t in self.server.tools if t.name == name), None) if self.server else None
 
 
-def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
-    rt = rt or Runtime("mcp-gateway")
+def create_app(rt: Runtime | None = None, upstream_transport=None) -> GatewayTenants:
+    return GatewayTenants("mcp-gateway", rt or Runtime("mcp-gateway"), lambda r: tenant_app(r, upstream_transport))
+
+
+def tenant_app(rt: Runtime, upstream_transport=None) -> FastAPI:
     gw = MCPGateway(rt, upstream_transport)
     origins = {x.strip() for x in rt.settings.allowed_origins.split(",") if x.strip()}
 
@@ -761,6 +764,10 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
     @app.get("/healthz")
     def healthz():
         return rt.health()
+
+    @app.get("/readyz")
+    def readyz():
+        return JSONResponse(*rt.ready())
 
     @app.get("/sts/jwks")
     def jwks():

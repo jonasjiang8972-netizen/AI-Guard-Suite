@@ -24,6 +24,7 @@ from sqlalchemy import (
     create_engine,
     delete,
     event,
+    func,
     insert,
     select,
     text,
@@ -33,6 +34,7 @@ from sqlalchemy.engine import Connection, make_url
 
 from ..common import keyed_hash, now_iso
 from ..settings import Settings
+from ..tenancy import MAIN
 
 md = MetaData()
 
@@ -113,13 +115,24 @@ changes = Table(
 )
 events = Table(
     "events", md, Column("seq", Serial, primary_key=True, autoincrement=True), Column("id", String(64), unique=True, nullable=False),
-    Column("ts", String(32), index=True), Column("event_type", String(32), index=True), Column("trace_id", String(64), index=True),
+    Column("ts", String(32), index=True), Column("event_type", String(32)), Column("trace_id", String(64), index=True),
     Column("checkpoint", String(4)), Column("app_id", String(64)), Column("agent_id", String(128)), Column("user_id", String(128)),
     Column("server", String(64)), Column("tool", String(128)), Column("decision", String(16)), Column("effect", String(16)),
     Column("mode", String(8)), Column("rule_id", String(64)), Column("severity", String(8)), Column("latency_ms", Float),
     Column("payload", Text, nullable=False), Column("prev_hash", String(64)), Column("hash", String(64)),
 )
-Index("ix_events_filter", events.c.app_id, events.c.agent_id, events.c.ts)
+# 审计页的每个筛选项都要有索引，否则查一个很少出现的值要扫完整张表：500 万条时超过 10 秒
+for _col in ("event_type", "app_id", "agent_id", "user_id", "server", "tool", "rule_id"):
+    Index(f"ix_events_{_col}_seq", events.c[_col], events.c.seq)
+# 总览和“员工与 Agent”页用的每日汇总，写审计时一起更新，不用每次打开页面都去数原始记录
+event_daily = Table(
+    "event_daily", md, *(Column(k, String(n), primary_key=True) for k, n in (("day", 10), ("checkpoint", 4), ("decision", 16), ("effect", 16), ("app_id", 64), ("agent_id", 128), ("server", 64))),
+    Column("calls", Integer), Column("last_ts", String(32)),
+)
+user_daily = Table(
+    "user_daily", md, Column("day", String(10), primary_key=True), Column("user_id", String(128), primary_key=True), Column("agent_id", String(128), primary_key=True),
+    Column("user_name", String(128)), Column("calls", Integer), Column("last_ts", String(32)),
+)
 rule_hits = Table(
     "rule_hits", md, Column("n", Serial, primary_key=True, autoincrement=True), Column("event_id", String(64)),
     Column("rule_id", String(64), index=True), Column("ts", String(32), index=True), Column("mode", String(8)), Column("enforced", Boolean),
@@ -229,6 +242,14 @@ originals = Table(
     "originals", md, Column("event_id", String(64), primary_key=True), Column("app_id", String(64), index=True), Column("trace_id", String(64)), Column("ts", String(32)),
     Column("expires_at", String(32), index=True), Column("kid", String(16)), Column("nonce", String(24)), Column("data", Text), Column("cut", Boolean),
 )
+# 分配角色、调整权限要另一个人确认后才生效
+access_requests = Table(
+    "access_requests", md, Column("id", String(32), primary_key=True), Column("kind", String(12)), Column("payload", JSON, nullable=False), Column("summary", Text), Column("reason", Text),
+    Column("status", String(12), index=True), Column("target", String(128)), Column("requested_by", String(128)), Column("requested_name", String(128)), Column("created_at", String(32)),
+    Column("decided_by", String(128)), Column("decided_name", String(128)), Column("decided_at", String(32)), Column("comment", Text),
+)
+# 租户清单，只在主租户里用
+tenants = _doc("tenants")
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))
 kv = Table("kv", md, Column("k", String(64), primary_key=True), Column("v", Text))
 
@@ -237,12 +258,12 @@ leases = Table("leases", md, Column("name", String(40), primary_key=True), Colum
 INDEXED = [c.name for c in events.c if c.name not in ("seq", "payload", "prev_hash", "hash")]
 
 
-def _engine(settings: Settings, tenant: str):
+def _engine(settings: Settings, tenant: str, limits: bool = True):
     """每个租户可以用单独的库（AIGS_DB_URL_<租户编号大写>），满足数据驻留要求；没有单独设的，用同一个库里的不同模式。"""
     own = os.environ.get(f"AIGS_DB_URL_{tenant.upper().replace('-', '_')}", "")
     raw = own or settings.db_url
     if not raw:
-        folder = Path(settings.data_dir) if tenant == MAIN else Path(settings.data_dir) / "tenants" / tenant
+        folder = Path(settings.data_dir)
         folder.mkdir(parents=True, exist_ok=True)
         raw = f"sqlite:///{folder.resolve() / 'control.db'}"
     url = make_url(raw)
@@ -252,14 +273,20 @@ def _engine(settings: Settings, tenant: str):
         @event.listens_for(engine, "connect")
         def _pragma(conn, _):
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.isolation_level = None  # 事务由下面开
+
+        @event.listens_for(engine, "begin")
+        def _begin(conn):
+            # 写事务一开始就拿写锁。先读后写的话，另一个进程（归档、迁移）可能在中间插进来，审计链就断了
+            conn.exec_driver_sql("BEGIN IMMEDIATE" if conn.get_execution_options().get("aigs_write") else "BEGIN")
         return engine, None
     if url.get_backend_name() != "postgresql":
         raise RuntimeError("数据库只支持 PostgreSQL 和 SQLite")
     url = url.set(drivername="postgresql+pg8000")
     if path := os.environ.get("AIGS_DB_PASSWORD_FILE", ""):
         url = url.set(password=Path(path).read_text("utf-8").strip())
-    args: dict = {"timeout": 10}
+    args: dict = {}
     mode = os.environ.get("AIGS_DB_TLS", "off")
     if mode not in ("off", "verify"):
         raise RuntimeError("AIGS_DB_TLS 只能是 off 或 verify")
@@ -269,10 +296,16 @@ def _engine(settings: Settings, tenant: str):
     # pool_pre_ping：主备切换之后，旧连接已经断开，用之前先试一下
     engine = create_engine(url, connect_args=args, pool_size=size, max_overflow=size, pool_pre_ping=True, pool_recycle=1800, pool_timeout=10)
     schema = None if own else "aigs_" + tenant.replace("-", "_")
+    if limits:
+        # 单条查询有上限：一个没走索引的查询不能一直占着连接
+        @event.listens_for(engine, "connect")
+        def _limits(conn, _):
+            cur = conn.cursor()
+            cur.execute(f"set statement_timeout = '{int(os.environ.get('AIGS_DB_STATEMENT_SECONDS', '30'))}s'")
+            cur.execute("set idle_in_transaction_session_timeout = '60s'")
+            cur.close()
+            conn.commit()
     return engine.execution_options(schema_translate_map={None: schema}) if schema else engine, schema
-
-
-MAIN = "main"
 
 
 class Store:
@@ -283,13 +316,16 @@ class Store:
 
     def __init__(self, settings: Settings, tenant: str = MAIN, check: bool = True):
         from . import migrate
+        settings = settings.for_tenant(tenant) if tenant != MAIN else settings
+        tenant = settings.tenant
         self.settings, self.hash_key, self.tenant = settings, settings.hash_key, tenant
-        self.engine, self.schema = _engine(settings, tenant)
+        self.engine, self.schema = _engine(settings, tenant, check)
         self.pg = self.engine.dialect.name == "postgresql"
         self.lock_key = int.from_bytes(hashlib.sha256(f"aigs|{self.schema}".encode()).digest()[:8], "big", signed=True)
         # 审计链要求顺序写入，所以写事务串行：进程内用锁，多个控制面实例之间用数据库的事务级咨询锁
         self.lock = threading.RLock()
         self.node = uuid.uuid4().hex[:12]
+        self._held: dict[str, tuple[float, bool]] = {}
         self.usual: dict = {}  # 每个 Agent、应用平时的用量，见 nhi._usual
         if check:
             auto = os.environ.get("AIGS_AUTO_MIGRATE", "" if self.pg else "true").lower() == "true"
@@ -304,17 +340,22 @@ class Store:
     def lease(self, name: str, seconds: float = 30) -> bool:
         """后台任务的租约：多个控制面实例里同一时间只有一个在做。拿着租约的实例挂掉，到期后别的实例接手。"""
         now, t = time.time(), leases
+        at, mine = self._held.get(name, (0.0, False))
+        if now - at < (seconds / 3 if mine else 3):
+            return mine  # 刚续过，或刚看过不是自己的，不用每次都写库
         with self.write() as c:
             row = c.execute(select(t).where(t.c.name == name)).first()
-            if row and row.node != self.node and row.until > now:
-                return False
-            v = {"node": self.node, "until": now + seconds}
-            if c.execute(t.update().where(t.c.name == name).values(**v)).rowcount == 0:
-                c.execute(insert(t).values(name=name, **v))
-            return True
+            mine = not row or row.node == self.node or row.until <= now
+            if mine:
+                v = {"node": self.node, "until": now + seconds}
+                if c.execute(t.update().where(t.c.name == name).values(**v)).rowcount == 0:
+                    c.execute(insert(t).values(name=name, **v))
+        self._held[name] = (now, mine)
+        return mine
 
     def release(self):
         """正常停机时交出租约，别的实例不用等到期。"""
+        self._held.clear()
         with self.write() as c:
             c.execute(delete(leases).where(leases.c.node == self.node))
 
@@ -353,6 +394,7 @@ class Store:
         for e in fresh:
             for k in INDEXED:
                 # 拆出来建索引的列不能太长，也不能有 NUL；先改原始记录，两边保持一致
+                e.setdefault("tenant", self.tenant)
                 if isinstance(e.get(k), str) and (len(e[k]) > 300 or "\0" in e[k]):
                     e[k] = e[k].replace("\0", "")[:300]
             payload = json.dumps(e, ensure_ascii=False, sort_keys=True)
@@ -365,16 +407,54 @@ class Store:
         return fresh
 
     def verify_chain(self, c: Connection) -> dict:
-        # 旧记录归档之后，从归档时记下的哈希接着算
-        prev, n = self.get_kv(c, "chain_anchor"), 0
-        for row in c.execute(select(events).order_by(events.c.seq)):
+        """一次校验到底，给测试、搬迁和记录不多时用。"""
+        state = {"checked": 0, "seq": 0, "hash": self.get_kv(c, "chain_anchor"), "broken_at": None}
+        while self._verify_part(c, state):
+            pass
+        return self._verdict(c, state)
+
+    def _verify_part(self, c: Connection, state: dict, size: int = 5000) -> bool:
+        """接着上次的位置再校验一段。返回还有没有下一段。"""
+        rows = c.execute(select(events).where(events.c.seq > state["seq"]).order_by(events.c.seq).limit(size)).all()
+        for row in rows:
             # 查询和导出筛选用的是拆出来的列，也要和原始记录对得上，否则改了列就能把记录藏起来
-            if row.prev_hash != prev or keyed_hash(self.hash_key, prev + row.payload) != row.hash or any(json.loads(row.payload).get(k) != row._mapping[k] for k in INDEXED):
-                return {"ok": False, "checked": n, "broken_at": row.seq}
-            prev = row.hash
-            n += 1
-        expect = int(self.get_kv(c, "chain_count", "0"))
-        return {"ok": n == expect, "checked": n, "broken_at": None if n == expect else n + 1}
+            doc = json.loads(row.payload) if row.prev_hash == state["hash"] and keyed_hash(self.hash_key, state["hash"] + row.payload) == row.hash else None
+            if doc is None or any(doc.get(k) != row._mapping[k] for k in INDEXED):
+                state["broken_at"] = row.seq
+                return False
+            state |= {"hash": row.hash, "seq": row.seq, "checked": state["checked"] + 1}
+        return len(rows) == size
+
+    def _verdict(self, c: Connection, state: dict) -> dict:
+        if state["broken_at"] is None:
+            # 校验期间还在写新记录，只和校验到的位置比
+            expect = int(self.get_kv(c, "chain_count", "0")) - (c.execute(select(func.count()).select_from(events).where(events.c.seq > state["seq"])).scalar() or 0)
+            if expect != state["checked"]:
+                state["broken_at"] = state["seq"] + 1
+        return {"ok": state["broken_at"] is None, "checked": state["checked"], "broken_at": state["broken_at"]}
+
+    def verify_in_parts(self) -> dict:
+        """记录多时在后台分段校验，每段一个短事务。结果存起来给页面和监控看。"""
+        with self.read() as c:
+            state = {"checked": 0, "seq": 0, "hash": self.get_kv(c, "chain_anchor"), "broken_at": None}
+        began, more = now_iso(), True
+        while more and self.lease("chain", 60):
+            with self.read() as c:
+                more = self._verify_part(c, state)
+            self._save_verify({"running": True, "checked": state["checked"], "started_at": began})
+        if more:
+            return {}  # 正在归档，或别的实例在校验
+        with self.read() as c:
+            out = self._verdict(c, state) | {"running": False, "started_at": began, "finished_at": now_iso()}
+        self._save_verify(out)
+        return out
+
+    def _save_verify(self, v: dict):
+        with self.write() as c:
+            self.set_kv(c, "verify", json.dumps(v))
+
+    def last_verify(self, c: Connection) -> dict:
+        return json.loads(self.get_kv(c, "verify", "{}"))
 
 
 class _Tx:
@@ -384,7 +464,7 @@ class _Tx:
     def __enter__(self) -> Connection:
         self.store.lock.acquire()
         try:
-            self.ctx = self.store.engine.begin()
+            self.ctx = self.store.engine.execution_options(aigs_write=True).begin()
             c = self.ctx.__enter__()
             if self.store.pg:
                 try:

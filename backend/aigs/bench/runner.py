@@ -21,6 +21,7 @@ SYNTHETIC_TOOL = {"name": "sandbox.tool", "description": "沙箱用的模拟工�
 
 class FakeVerifier:
     """沙箱里没有身份系统，令牌直接查表。"""
+    tenant_claim = "aigs_tenant"
 
     def __init__(self):
         self.claims: dict[str, dict] = {}
@@ -32,6 +33,12 @@ class FakeVerifier:
 
     async def verify(self, token: str) -> dict:
         return self.claims[token]
+
+    def configure(self, tenant):
+        pass
+
+    def belongs(self, claims: dict) -> bool:
+        return True
 
     @staticmethod
     def roles(claims: dict) -> list[str]:
@@ -59,8 +66,8 @@ class Sandbox:
         control = httpx.MockTransport(lambda r: httpx.Response(200, json={"id": "sandbox", "expires_at": ""}))
         self.ai_rt, self.mcp_rt = (Runtime(n, self.settings, control, detection) for n in ("sandbox-ai", "sandbox-mcp"))
         self.ai_rt.verifier = self.mcp_rt.verifier = self.verifier
-        self.ai_app = ai.create_app(self.ai_rt, httpx.MockTransport(self._llm))
-        self.mcp_app = mcp.create_app(self.mcp_rt, httpx.MockTransport(self._mcp))
+        self.ai_app = ai.tenant_app(self.ai_rt, httpx.MockTransport(self._llm))
+        self.mcp_app = mcp.tenant_app(self.mcp_rt, httpx.MockTransport(self._mcp))
         self._plan()
 
     # ---------- 模拟上游 ----------

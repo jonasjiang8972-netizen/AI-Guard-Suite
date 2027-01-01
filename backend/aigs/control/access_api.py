@@ -1,12 +1,13 @@
 """角色与授权的接口（前端 PRD P-11、P-12、P-14）：角色分配、权限分派、商用设置、资源域、脱敏项、双人授权和查看原文。"""
 from datetime import datetime
 
-from fastapi import Depends, Response
+from fastapi import Depends, Header, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 
 from ..common import now_iso
 from ..originals import unseal
+from ..tenancy import MAIN
 from . import access, db, unmask
 from .service import Problem, admin_event
 
@@ -65,6 +66,14 @@ class CommercialIn(Reason):
     modules: dict[str, bool] = {}
 
 
+class TenantIn(Reason):
+    id: str
+    name: str = Field(min_length=1, max_length=80)
+    issuers: list[str] = Field([], max_length=5)
+    superadmin: str = Field("", max_length=128)
+    auditor: str = Field("", max_length=128)
+
+
 class DomainIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     kind: str = Field("other", pattern="^(idc|cloud|endpoint|other)$")
@@ -87,7 +96,7 @@ class Decision(BaseModel):
     comment: str = Field("", max_length=500)
 
 
-def register(app, store, settings, need, person, within, credentials):
+def register(app, store, settings, need, person, within, credentials, registry):
     # ---------- 角色分配：受限超级管理员 ----------
 
     @app.get("/api/access")
@@ -104,12 +113,37 @@ def register(app, store, settings, need, person, within, credentials):
                                 for r in c.execute(select(t).order_by(t.c.created_at.desc()).limit(500))],
                 "functions": [{"id": k, "label": f.label, "locked": f.locked, "scoped": f.scoped, "note": f.note, "module": f.module, "has_view": f.view is not None,
                                "has_edit": f.edit is not None and k != "commercial", "edit_choices": f.edit_choices,
-                               "view_choices": (*access.VIEW_CHOICES, access.SUPER) if k == "commercial" else access.VIEW_CHOICES, "default": access._default(f), **access.table(c)[k]} for k, f in access.FUNCTIONS.items()]}
+                               "view_choices": (*access.VIEW_CHOICES, access.SUPER) if k == "commercial" else access.VIEW_CHOICES, "default": access._default(f), **access.table(c)[k]} for k, f in access.FUNCTIONS.items() if store.tenant == MAIN or not f.group]}
 
     @app.post("/api/access/assignments")
     def assign(body: AssignIn, user: dict = Depends(need("access"))):
+        v = {**body.model_dump(), "expires_at": body.expires_at or None}
         with store.write() as c:
-            return {"id": access.assign(store, c, user, {**body.model_dump(), "expires_at": body.expires_at or None})}
+            return {"id": access.ask(store, c, user, "role", v, access.assign(store, c, user, v, dry=True), v["user_id"].strip(), body.reason), "pending": True}
+
+    @app.get("/api/access/requests")
+    def requests(user: dict = Depends(need("access", "view"))):
+        t = db.access_requests
+        with store.read() as c:
+            return [{k: v for k, v in r._mapping.items() if k != "payload"} for r in c.execute(select(t).order_by(t.c.created_at.desc()).limit(200))]
+
+    @app.post("/api/access/requests/{rid}/decision")
+    def settle(rid: str, body: Decision, user: dict = Depends(need("access", "view"))):
+        if not {access.SUPER, access.AUDITOR} & set(user["roles"]):
+            raise Problem(403, "只有受限超级管理员和审计管理员能确认")
+
+        def apply(row, asker, by):
+            p = row.payload
+            if row.kind == "role":
+                return {"id": access.assign(store, c, asker, p, by=by)}
+            if row.kind == "perms":
+                access.save_perms(store, c, asker, p["fn"], p["cells"], row.reason, by=by)
+            elif row.kind == "reset":
+                access.reset_perms(store, c, asker, row.reason, by)
+            elif row.kind == "tenant":
+                registry.save(c, p, asker, f"{row.reason}。确认人：{by}")
+        with store.write() as c:
+            return access.settle(store, c, rid, body.approve, user, body.comment, apply)
 
     @app.post("/api/access/assignments/{aid}/revoke")
     def unassign(aid: str, body: Reason, user: dict = Depends(need("access"))):
@@ -121,15 +155,41 @@ def register(app, store, settings, need, person, within, credentials):
 
     @app.put("/api/access/perms/{fn}")
     def put_perms(fn: str, body: PermIn, user: dict = Depends(need("access"))):
+        cells = body.model_dump(exclude={"reason"}, exclude_none=True)
         with store.write() as c:
-            access.save_perms(store, c, user, fn, body.model_dump(exclude={"reason"}, exclude_none=True), body.reason)
-        return {"ok": True}
+            return {"id": access.ask(store, c, user, "perms", {"fn": fn, "cells": cells}, access.save_perms(store, c, user, fn, cells, body.reason, dry=True), "", body.reason), "pending": True}
 
     @app.post("/api/access/perms/reset")
     def reset_perms(body: Reason, user: dict = Depends(need("access"))):
         with store.write() as c:
-            access.reset_perms(store, c, user, body.reason)
+            return {"id": access.ask(store, c, user, "reset", {}, "把权限分派全部恢复成出厂配置", "", body.reason), "pending": True}
+
+    # ---------- 集团：租户 ----------
+
+    @app.get("/api/group")
+    def group(user: dict = Depends(need("group", "view"))):
+        return {"tenants": registry.group(), "issuers": [x.strip() for x in settings.idp_issuers.split(",") if x.strip()][1:]}
+
+    @app.post("/api/group/tenants")
+    def add_tenant(body: TenantIn, user: dict = Depends(need("group"))):
+        v = body.model_dump()
+        with store.write() as c:
+            t = registry.check(c, v)
+            old = db.get_doc(c, db.tenants, t.id)
+            return {"id": access.ask(store, c, user, "tenant", v, f"{'修改' if old else '新建'}租户 {t.name}（{t.id}）", "", body.reason), "pending": True}
+
+    @app.post("/api/group/tenants/{tid}/{action}")
+    def tenant_action(tid: str, action: str, body: Reason, user: dict = Depends(need("group"))):
+        if action not in ("suspend", "resume"):
+            raise Problem(404, "没有这个操作")
+        from .tenants import set_status
+        set_status(registry, tid, "suspended" if action == "suspend" else "active", user, body.reason)
         return {"ok": True}
+
+    @app.get("/api/tenants/mine")
+    async def my_tenants(authorization: str = Header(""), user: dict = Depends(person)):
+        """页面顶部的租户切换：这个人能进哪些租户。"""
+        return {"now": store.tenant, "items": await registry.mine(authorization)}
 
     # ---------- 商用设置 ----------
 

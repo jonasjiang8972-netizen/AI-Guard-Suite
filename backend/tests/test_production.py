@@ -1,0 +1,419 @@
+"""生产化：租户隔离、权限变更二次确认、多实例、数据库迁移、归档和监控。"""
+import asyncio
+import gzip
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from dataclasses import replace
+
+import httpx
+import pytest
+from sqlalchemy import func, select, update
+
+from aigs.common import now_iso
+from aigs.control import archive, db, migrate, nhi, service, tenants
+from aigs.credentials import CredentialError, Credentials
+from aigs.demo.clients import chat
+from aigs.settings import Settings, tenant_key
+from tests.pg import PG, new_db, table
+from tests.test_access import AUD, AUD2, BOSS, OP, SEC, SYS, WHY, assign, confirmed, drop, perms
+from tests.test_control import call
+from tests.test_gateways import raw
+
+LIN, TANG, MA, KE, FAN = "lin.super", "tang.audit", "ma.sec", "ke.sys", "fan.emp"
+
+
+def east(st, user, method, path, **kw):
+    return call(st, user, method, "/t/east" + path, **kw)
+
+
+# ---------- 租户 ----------
+
+def test_people_stay_in_their_tenant(demo):
+    st, _ = demo
+    assert east(st, MA, "GET", "/api/me").json()["roles"] == ["secadmin"] and "superadmin" in east(st, LIN, "GET", "/api/me").json()["roles"]
+    # 子公司的人进不了集团，集团的管理员也进不了子公司，哪怕令牌里的角色名一样
+    for who in (MA, LIN, FAN):
+        assert call(st, who, "GET", "/api/me").status_code == 403, who
+    for who in (SEC, SYS, BOSS, AUD, "wang.emp"):
+        assert east(st, who, "GET", "/api/me").status_code == 403, who
+    assert call(st, MA, "GET", "/api/confirmations/mine").status_code == 403
+    assert east(st, TANG, "GET", "/api/tenants/mine").json() == {"now": "east", "items": [{"id": "east", "name": "华东制造子公司"}]}
+
+
+def test_tenants_share_nothing(demo):
+    st, keys = demo
+    assert east(st, KE, "GET", "/api/assets").json()["apps"] == [] and call(st, SYS, "GET", "/api/assets").json()["apps"]
+    assert east(st, KE, "PUT", "/api/apps/E1", json={"name": "产线助手", "upstream_base_url": st.url("llm") + "/v1", "owner": "柯敏"}).status_code == 200
+    key = east(st, KE, "POST", "/api/apps/E1/key").json()["key"]
+    gw = lambda k, prefix="": httpx.post(f"{st.url('ai')}{prefix}/v1/chat/completions", json={"model": "m", "messages": [{"role": "user", "content": "你好"}]}, headers={"authorization": f"Bearer {k}"}, timeout=20)  # noqa: E731
+    deadline = time.time() + 15
+    while gw(key, "/t/east").status_code != 200:
+        assert time.time() < deadline
+        time.sleep(0.2)
+    # 应用 key 只在自己的租户里有效
+    assert gw(key).status_code == 401 and gw(keys["A1"], "/t/east").status_code == 401
+    # 审计各记各的，链也各是各的
+    while not (rows := east(st, TANG, "GET", "/api/events?app_id=E1").json()["items"]):
+        assert time.time() < deadline
+        time.sleep(0.2)
+    assert rows[0]["tenant"] == "east" and call(st, AUD, "GET", "/api/events?app_id=E1").json()["total"] == 0
+    assert east(st, TANG, "GET", "/api/audit/verify").json()["ok"] and call(st, AUD, "GET", "/api/audit/verify").json()["ok"]
+    # 子公司停掉一条规则，集团不受影响
+    assert east(st, MA, "POST", "/api/rules/c1.injection/observe", json=WHY).status_code in (200, 409)
+    assert next(r for r in call(st, SEC, "GET", "/api/rules").json() if r["id"] == "c1.injection")["overrides"]
+
+
+def test_tokens_from_another_tenant_are_rejected_at_the_gateway(demo):
+    """子公司的“工单员”和集团的角色名一样，也用不了集团的授权。"""
+    st, _ = demo
+    r = raw(st, token=st.idp.user(FAN, "ticket-agent"))
+    assert r.status_code == 401 and "不属于这个租户" in r.json()["error"]["message"]
+    assert raw(st, token=st.idp.user("wang.emp", "ticket-agent")).status_code == 200
+    r = httpx.post(f"{st.url('mcp')}/t/east/mcp/db-mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers={"authorization": f"Bearer {st.idp.user('wang.emp', 'ticket-agent')}"})
+    assert r.status_code == 401
+
+
+def test_unknown_and_disguised_tenant_paths(demo):
+    st, _ = demo
+    for path in ("/t/nope/api/me", "/t/main/api/me", "/t/..%2f/api/me", "/t/EAST/api/me"):
+        assert httpx.get(st.url("control") + path).status_code == 404, path
+    assert httpx.get(st.url("control") + "/t/east/internal/bundle").status_code == 401
+    assert httpx.get(st.url("control") + "/t/east/internal/tenants", headers={"x-aigs-service": st.settings.service_token}).status_code == 404
+    assert httpx.get(st.url("control") + "/t/east", follow_redirects=False).headers["location"] == "/t/east/"
+
+
+def test_a_tenant_cannot_reach_other_secrets(monkeypatch):
+    monkeypatch.setenv("MAIL_KEY", "集团的")
+    monkeypatch.setenv("T_EAST_KEY", "华东的")
+    get = lambda t, ref: asyncio.run(Credentials(tenant=t).get(ref))  # noqa: E731
+    assert get("main", "env:MAIL_KEY") == "集团的" and get("east", "env:T_EAST_KEY") == "华东的"
+    for t, ref in (("east", "env:MAIL_KEY"), ("main", "env:T_EAST_KEY"), ("east-2", "env:T_EAST_KEY")):
+        with pytest.raises(CredentialError):
+            get(t, ref)
+
+
+def test_tenant_secrets_are_checked_when_saved(demo):
+    st, _ = demo
+    assert east(st, KE, "PUT", "/api/servers/x", json={"name": "x", "upstream_url": "http://127.0.0.1:1/mcp", "credential_ref": "env:MAIL_KEY"}).status_code == 422
+    # 连接器也不能借用集团登录凭据产品的身份
+    r = east(st, MA, "PUT", "/api/connectors/v", json={"name": "v", "address": "https://vault.example"})
+    assert r.status_code == 422 and "AIGS_VAULT_EAST_" in r.json()["detail"]
+
+
+def test_tenant_settings_do_not_inherit_secrets(monkeypatch):
+    monkeypatch.setenv("AIGS_SCIM_TOKEN_EAST", "only-east")
+    main = replace(Settings(), scim_token="main-token", original_key_ref="env:X", data_dir="/d", control_url="http://c", console_url="https://aigs.example")
+    t = main.for_tenant("east")
+    assert (t.scim_token, t.original_key_ref, t.control_url, t.console_url, t.data_dir) == ("only-east", "", "http://c/t/east", "https://aigs.example/t/east", "/d/tenants/east")
+    assert t.hash_key != main.hash_key and t.sts_issuer.endswith("/t/east") and main.for_tenant("west").scim_token == ""
+
+
+def test_group_sees_numbers_only(demo):
+    st, _ = demo
+    raw(st, token=st.idp.user("wang.emp", "ticket-agent"))
+    time.sleep(1)
+    rows = {t["id"]: t for t in call(st, AUD, "GET", "/api/group").json()["tenants"]}
+    assert set(rows) == {"main", "east"} and rows["main"]["calls"] > 0 and rows["east"]["ready"]
+    assert not {"items", "events", "rules", "credential_ref"} & set(rows["east"])
+    assert call(st, OP, "GET", "/api/group").status_code == 403
+    # 子公司没有这一页，也不能建租户
+    assert east(st, TANG, "GET", "/api/group").status_code == 403 and "group" not in perms_of(st, LIN)
+
+
+def perms_of(st, who):
+    return east(st, who, "GET", "/api/me").json()["perms"]
+
+
+def test_creating_a_tenant_needs_two_people(demo):
+    st, _ = demo
+    new = lambda who=BOSS, **kw: call(st, who, "POST", "/api/group/tenants", json={"id": "west", "name": "西部", "superadmin": "a.super", "auditor": "b.audit", **WHY, **kw})  # noqa: E731
+    assert new(SYS).status_code == 403 and new(id="main").status_code == 422 and new(id="Bad_Id").status_code == 422
+    assert new(auditor="a.super").status_code == 422 and new(superadmin="").status_code == 422 and new(issuers=["https://x"]).status_code == 422
+    rid = new().json()["id"]
+    assert call(st, BOSS, "POST", f"/api/access/requests/{rid}/decision", json={"approve": True}).status_code == 403
+    assert httpx.get(st.url("control") + "/t/west/healthz").status_code == 404
+    assert call(st, AUD, "POST", f"/api/access/requests/{rid}/decision", json={"approve": True}).status_code == 200
+    assert httpx.get(st.url("control") + "/t/west/healthz").status_code == 200
+    with st.services["control"].app.apps["west"].state.store.read() as c:
+        assert {(r.user_id, r.role) for r in c.execute(select(db.role_assignments))} == {("a.super", "superadmin"), ("b.audit", "auditor")}
+
+
+def test_suspended_tenant_is_refused_by_gateways(demo):
+    st, _ = demo
+    ping = lambda: httpx.get(st.url("ai") + "/t/east/healthz").status_code  # noqa: E731
+    assert call(st, AUD, "POST", "/api/group/tenants/east/suspend", json=WHY).status_code == 403
+    for action, want in (("suspend", 403), ("resume", 200)):
+        assert call(st, BOSS, "POST", f"/api/group/tenants/east/{action}", json=WHY).status_code == 200
+        deadline = time.time() + 15
+        while ping() != want:
+            assert time.time() < deadline
+            time.sleep(0.2)
+    assert east(st, TANG, "GET", "/api/me").status_code == 200
+
+
+# ---------- 给人加权限要两个人 ----------
+
+def test_permission_changes_need_a_second_person(demo):
+    st, _ = demo
+    ask = lambda: call(st, BOSS, "POST", "/api/access/assignments", json={"user_id": "chen.emp", "role": "operator", **WHY})  # noqa: E731
+    decide = lambda rid, who, ok=True: call(st, who, "POST", f"/api/access/requests/{rid}/decision", json={"approve": ok})  # noqa: E731
+    rid = ask().json()["id"]
+    assert call(st, "chen.emp", "GET", "/api/alerts").status_code == 403  # 还没生效
+    assert decide(rid, BOSS).status_code == 403 and decide(rid, SEC).status_code == 403
+    assert decide(rid, AUD, False).status_code == 200 and decide(rid, AUD).status_code == 409
+    row = next(r for r in call(st, AUD, "GET", "/api/access/requests").json() if r["id"] == rid)
+    assert row["status"] == "rejected" and "操作员" in row["summary"] and "payload" not in row
+    # 发起人自己可以撤回，但不能确认
+    assert decide(ask().json()["id"], BOSS, False).status_code == 200
+    # 过期作废
+    rid = ask().json()["id"]
+    store = st.services["control"].app.state.store
+    with store.write() as c:
+        c.execute(update(db.access_requests).where(db.access_requests.c.id == rid).values(created_at="2020-01-01"))
+    st.services["control"].app.state.sweep()
+    assert decide(rid, AUD).status_code == 409
+    # 调整权限分派也一样；没有变化的不用提
+    r = call(st, BOSS, "PUT", "/api/access/perms/alerts", json={"edit": {"roles": ["secadmin"]}, **WHY})
+    assert r.json()["pending"] and perms(st, OP)["alerts"] == "edit" and decide(r.json()["id"], AUD, False).status_code == 200
+    assert call(st, BOSS, "PUT", "/api/access/perms/alerts", json={"edit": {"roles": ["operator", "secadmin"]}, **WHY}).status_code == 409
+
+
+def test_nobody_confirms_his_own_role(demo):
+    st, _ = demo
+    aid = assign(st, "chen.emp", "superadmin").json()["id"]
+    try:
+        rid = call(st, BOSS, "POST", "/api/access/assignments", json={"user_id": "new.one", "role": "auditor", **WHY}).json()["id"]
+        store = st.services["control"].app.state.store
+        with store.write() as c:
+            c.execute(update(db.access_requests).where(db.access_requests.c.id == rid).values(target="chen.emp"))
+        assert call(st, "chen.emp", "POST", f"/api/access/requests/{rid}/decision", json={"approve": True}).status_code == 403
+        assert confirmed(st, httpx.Response(200, json={"id": rid}), AUD2).status_code == 200
+    finally:
+        drop(st, aid)
+        with st.services["control"].app.state.store.write() as c:
+            c.execute(db.role_assignments.delete().where(db.role_assignments.c.user_id == "new.one"))
+
+
+# ---------- 多个控制面实例 ----------
+
+@pytest.fixture
+def twins(tmp_path):
+    """两个控制面实例连同一个库。"""
+    s = replace(Settings(), data_dir=str(tmp_path), db_url=new_db())
+    a, b = db.Store(s), db.Store(s)
+    service.bootstrap(a)
+    return a, b
+
+
+def event(**kw):
+    return {"id": uuid.uuid4().hex, "ts": now_iso(), "event_type": "checkpoint", "component": "mcp-gateway", "checkpoint": "C2", "agent_id": "bot", "user_id": "u1", "user_name": "甲", "app_id": "A", "server": "s", "tool": "t",
+            "decision": "allow", "effect": "passed", "mode": "observe", "trace_id": uuid.uuid4().hex, "latency_ms": 1.5, **kw}
+
+
+def test_two_instances_write_one_chain(twins):
+    errors = []
+
+    def work(store):
+        try:
+            for _ in range(15):
+                service.ingest(store, [event() for _ in range(7)])
+        except Exception as e:
+            errors.append(e)
+    ts = [threading.Thread(target=work, args=(s,)) for s in twins for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors
+    with twins[0].read() as c:
+        assert twins[0].verify_chain(c) == {"ok": True, "checked": 420, "broken_at": None}
+        assert c.execute(select(func.sum(db.event_daily.c.calls))).scalar() == 420 and c.execute(select(db.activity.c.calls)).scalar() == 420
+
+
+def test_background_work_runs_on_one_instance(twins):
+    a, b = twins
+    assert a.lease("sweep", 0.6) and not b.lease("sweep", 0.6) and a.lease("sweep", 0.6)
+    a.release()
+    b._held.clear()
+    assert b.lease("sweep", 0.6)
+    # 拿着租约的实例挂掉：到期后别的实例接手
+    time.sleep(0.7)
+    a._held.clear()
+    assert a.lease("sweep", 30)
+
+
+def test_same_batch_counts_once_and_odd_values_are_safe(twins):
+    a, _ = twins
+    e = event(tool="长" * 900 + "\0", agent_id="bot\0x")
+    assert service.ingest(a, [dict(e), dict(e), event()]) == 2 and service.ingest(a, [dict(e)]) == 0
+    with a.read() as c:
+        row = c.execute(select(db.events).where(db.events.c.id == e["id"])).first()
+        assert len(row.tool) == 300 and row.agent_id == "botx" and a.verify_chain(c)["ok"]
+
+
+def test_batches_still_notice_sudden_use(twins):
+    a, _ = twins
+    with a.write() as c:
+        for d in range(1, 9):
+            for h in range(24):
+                c.execute(db.usage_hours.insert().values(kind="agent", id="bot", hour=f"2027-01-{d:02d}T{h:02d}", calls=10))
+    batch = lambda n: [event(ts="2027-01-20T10:00:00.000+00:00") for _ in range(n)]  # noqa: E731
+    titles = lambda: sum("频率异常" in json.dumps(r.payload, ensure_ascii=False) or "频率异常" in r.payload for r in a.read().execute(select(db.events.c.payload).where(db.events.c.event_type == "identity")))  # noqa: E731
+    service.ingest(a, batch(50))
+    assert titles() == 0
+    service.ingest(a, batch(50))
+    service.ingest(a, batch(50))
+    assert titles() == 1
+
+
+def test_long_chain_is_verified_in_the_background(twins):
+    a, b = twins
+    service.ingest(a, [event() for _ in range(30)])
+    assert a.verify_in_parts()["ok"]
+    with a.write() as c:
+        seq = c.execute(select(func.max(db.events.c.seq))).scalar() - 3
+        c.execute(update(db.events).where(db.events.c.seq == seq).values(decision="deny"))
+    a.release()
+    assert b.verify_in_parts()["broken_at"] == seq
+    with a.read() as c:
+        assert a.last_verify(c)["ok"] is False
+
+
+# ---------- 数据库迁移和归档 ----------
+
+def test_refuses_to_start_on_an_old_schema(tmp_path, monkeypatch):
+    s = replace(Settings(), data_dir=str(tmp_path), db_url=new_db())
+    monkeypatch.setenv("AIGS_AUTO_MIGRATE", "false")
+    with pytest.raises(migrate.SchemaBehind):
+        db.Store(s)
+    store = db.Store(s, check=False)
+    assert migrate.upgrade(store) == ("", migrate.head()) and migrate.upgrade(store) == (migrate.head(), migrate.head())
+    db.Store(s)
+
+
+def test_old_sqlite_data_is_upgraded_in_place(tmp_path):
+    """第六批及以前没有版本记录，也没有每日汇总。"""
+    s = replace(Settings(), data_dir=str(tmp_path), db_url="")
+    a = db.Store(s)
+    service.bootstrap(a)
+    service.ingest(a, [event(), event(checkpoint="C3"), event(user_id="", agent_id="solo")])
+    a.engine.dispose()
+    with sqlite3.connect(tmp_path / "control.db") as c:
+        for t in ("schema_version", "event_daily", "user_daily", "leases", "tenants", "access_requests"):
+            c.execute(f"drop table {t}")
+        for (name,) in c.execute("select name from sqlite_master where name like 'ix_events_%_seq'").fetchall():
+            c.execute(f"drop index {name}")
+        c.execute("create index ix_events_filter on events(app_id, agent_id, ts)")
+        c.execute("create index ix_events_event_type on events(event_type)")
+    b = db.Store(s)
+    with b.read() as c:
+        assert b.verify_chain(c)["ok"] and migrate.current(c) == migrate.head()
+        assert c.execute(select(func.sum(db.event_daily.c.calls))).scalar() == 3
+        assert [(r.user_id, r.agent_id, r.calls) for r in c.execute(select(db.user_daily))] == [("u1", "bot", 1)]
+
+
+@pytest.mark.skipif(not PG, reason="要有 PostgreSQL")
+def test_move_from_sqlite_to_postgresql(tmp_path):
+    a = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=""))
+    service.bootstrap(a)
+    service.ingest(a, [event() for _ in range(1200)])
+    b = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
+    url = f"sqlite:///{tmp_path}/control.db"
+    assert migrate.copy(url, b) > 1200
+    with pytest.raises(SystemExit):
+        migrate.copy(url, b)  # 有数据了就不再搬
+    service.ingest(b, [event()])  # 序号接着往下走
+    with b.read() as c:
+        assert b.verify_chain(c) == {"ok": True, "checked": 1201 + c.execute(select(func.count()).select_from(db.events).where(db.events.c.event_type != "checkpoint")).scalar(), "broken_at": None}
+
+
+def test_archive_keeps_the_chain_whole(twins, tmp_path):
+    a, _ = twins
+    service.ingest(a, [event(ts="2026-01-01T00:00:00.000+00:00") for _ in range(25)] + [event() for _ in range(5)])
+    made = archive.run(a, 180, tmp_path / "out", part=10)
+    assert [h["count"] for h in made] == [10, 10, 5]
+    with a.read() as c:
+        assert a.verify_chain(c)["ok"] and c.execute(select(func.count()).select_from(db.events).where(db.events.c.event_type == "checkpoint")).scalar() == 5
+    service.ingest(a, [event()])
+    path = tmp_path / "out" / made[1]["file"]
+    assert archive.check(path, a.hash_key)["count"] == 10 and made[1]["prev_hash"] == made[0]["last_hash"]
+    # 改一个字就对不上
+    rows = gzip.open(path, "rt", encoding="utf-8").read().replace('\\"allow\\"', '\\"deny\\"', 1)
+    path.chmod(0o600)
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        f.write(rows)
+    with pytest.raises(ValueError):
+        archive.check(path, a.hash_key)
+    assert archive.run(a, 180, tmp_path / "out") == []
+
+
+def test_archive_waits_for_siem(tmp_path):
+    a = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db(), siem_url="https://siem.example"))
+    service.ingest(a, [event(ts="2026-01-01T00:00:00.000+00:00")])
+    assert archive.run(a, 180, tmp_path / "out") == []  # 还没转发
+    with a.write() as c:
+        a.set_kv(c, "siem_cursor", "1")
+    assert len(archive.run(a, 180, tmp_path / "out")) == 1
+
+
+def test_each_tenant_has_its_own_key(tmp_path):
+    s = replace(Settings(), data_dir=str(tmp_path), db_url=new_db())
+    a, b = db.Store(s), db.Store(s, "east")
+    assert b.hash_key == tenant_key(a.hash_key, "east") != a.hash_key
+    service.ingest(b, [event()])
+    with a.read() as x, b.read() as y:
+        assert x.execute(select(func.count()).select_from(db.events)).scalar() == 0 and y.execute(select(func.count()).select_from(db.events)).scalar() == 1
+    assert tenants.ids(a) == [] and table(b, "events") != table(a, "events") or not b.pg
+
+
+# ---------- 监控 ----------
+
+def test_metrics_need_a_token_and_hold_no_content(demo):
+    st, keys = demo
+    chat(st, keys["A1"], "我的手机 13912345678")
+    get = lambda n, **h: httpx.get(st.url(n) + "/metrics", headers=h)  # noqa: E731
+    assert all(get(n).status_code == 404 for n in ("control", "ai", "mcp", "detection"))  # 没配置令牌就不开放
+    from aigs.control.app import gauges
+    from aigs.metrics import REGISTRY, generate_latest
+    gauges(st.services["control"].app.state.store)
+    for n in ("ai", "mcp"):
+        st.services[n].app.state.gw.rt.gauges()
+    text = generate_latest(REGISTRY).decode()
+    for name in ("aigs_checkpoint_events_total", "aigs_detection_seconds_bucket", "aigs_open_alerts", "aigs_audit_queue_events", "aigs_policy_age_seconds", "aigs_audit_ingested_total"):
+        assert name in text, name
+    assert "13912345678" not in text and "王可" not in text and "wang.emp" not in text
+
+
+def test_metrics_token(monkeypatch):
+    from aigs.detection.service import create_app
+    monkeypatch.setenv("AIGS_METRICS_TOKEN", "mt")
+    app = create_app()
+
+    async def get(**h):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://d") as c:
+            return (await c.get("/metrics", headers=h)).status_code
+    assert asyncio.run(get()) == 401 and asyncio.run(get(authorization="Bearer mt")) == 200
+
+
+def test_ready_only_when_it_can_work(demo, tmp_path):
+    st, _ = demo
+    assert all(httpx.get(st.url(n) + "/readyz").status_code == 200 for n in ("control", "ai", "mcp", "detection"))
+    from aigs.gateway.runtime import Runtime
+    rt = Runtime("ai-gateway", replace(st.settings, data_dir=str(tmp_path)))
+    assert rt.ready()[1] == 503  # 一次策略都没拿到过
+    store = st.services["control"].app.state.store
+    good, store.ping = store.ping, lambda: 1 / 0
+    try:
+        assert httpx.get(st.url("control") + "/readyz").status_code == 503 and httpx.get(st.url("control") + "/healthz").status_code == 200
+    finally:
+        store.ping = good
+
+
+def test_daily_numbers_match_the_records(demo):
+    st, _ = demo
+    time.sleep(1)
+    with st.services["control"].app.state.store.read() as c:
+        e, d = db.events, db.event_daily
+        assert c.execute(select(func.sum(d.c.calls))).scalar() == c.execute(select(func.count()).select_from(e).where(e.c.event_type == "checkpoint")).scalar()
+        assert all(u["name"] == "王可" for u in nhi.delegations(c) if u["user_id"] == "wang.emp")

@@ -14,7 +14,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Connection
 
 from ..common import keyed_hash, now_iso
-from ..credentials import CredentialError, parse_ref
+from ..credentials import CredentialError, check_env, parse_ref
 from . import db, notify, risk
 from .service import SYSTEM, Problem, _confirm_event, admin_event
 
@@ -333,11 +333,13 @@ def _own_credentials(c: Connection, agent_id: str) -> list[dict]:
     return [dict(r._mapping) for r in c.execute(select(db.credentials)) if r.ref in used and all(u["kind"] == "agent" and u["id"] == agent_id for u in used[r.ref])]
 
 
-def check_ref(c: Connection, ref: str):
+def check_ref(store, c: Connection, ref: str):
     if not ref:
         return
     try:
         kind, *rest = parse_ref(ref)
+        if kind == "env":
+            check_env(rest[0], store.tenant)
     except CredentialError as e:
         raise Problem(422, str(e)) from e
     if kind == "vault" and not db.get_doc(c, db.connectors, rest[0]):
@@ -376,7 +378,7 @@ def save_credential(store, c: Connection, cid: str | None, body: dict, actor: di
     ref = str(body.get("ref") or "")
     if not ref:
         raise Problem(422, "请填写凭据引用")
-    check_ref(c, ref)
+    check_ref(store, c, ref)
     if c.execute(select(t.c.id).where(t.c.ref == ref)).first():
         raise Problem(409, "这个引用已经登记过")
     cid = uuid.uuid4().hex[:12]
@@ -652,19 +654,18 @@ def agents_view(c: Connection, orphan_days: int) -> list[dict]:
 
 def delegations(c: Connection) -> list[dict]:
     """近 7 天员工通过哪些 Agent 做过事，加上目录里的在职状态。"""
-    e = db.events
-    rows = c.execute(select(e.c.user_id, func.max(e.c.seq).label("seq"), e.c.agent_id, func.count(func.distinct(e.c.trace_id)).label("tasks"), func.max(e.c.ts).label("last_ts")).where(
-        e.c.event_type == "checkpoint", e.c.user_id != "", e.c.agent_id != "", e.c.ts >= _ago(days=7)).group_by(e.c.user_id, e.c.agent_id)).all()
-    names = {r.seq: json.loads(r.payload).get("user_name") for r in c.execute(select(e.c.seq, e.c.payload).where(e.c.seq.in_([r.seq for r in rows])))}
+    d = db.user_daily
+    rows = c.execute(select(d.c.user_id, d.c.agent_id, func.max(d.c.user_name).label("name"), func.sum(d.c.calls).label("calls"), func.max(d.c.last_ts).label("last_ts")).where(
+        d.c.day >= _ago(days=6)[:10]).group_by(d.c.user_id, d.c.agent_id)).all()
     revs = {r.id: r.ts for r in c.execute(select(db.revocations).where(db.revocations.c.kind == "user"))}
     users = {k: u for u in c.execute(select(db.users)).all() for k in _ids(u)}
     out: dict[str, dict] = {}
     for r in rows:
         u = users.get(r.user_id.lower())
-        x = out.setdefault(r.user_id, {"user_id": r.user_id, "name": names.get(r.seq) or r.user_id, "agents": [], "tasks": 0, "last_ts": "", "revoked_at": revs.get(r.user_id.lower()),
+        x = out.setdefault(r.user_id, {"user_id": r.user_id, "name": r.name or r.user_id, "agents": [], "calls": 0, "last_ts": "", "revoked_at": revs.get(r.user_id.lower()),
                                        "directory": "" if not u else "active" if u.active else "disabled"})
         x["agents"].append(r.agent_id)
-        x["tasks"] += r.tasks
+        x["calls"] += int(r.calls)
         x["last_ts"] = max(x["last_ts"], r.last_ts)
     return sorted(out.values(), key=lambda x: x["last_ts"], reverse=True)
 

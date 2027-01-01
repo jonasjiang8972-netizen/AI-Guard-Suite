@@ -112,8 +112,8 @@ class Stack:
         for s in reversed(list(self.services.values())):
             s.stop()
 
-    def api(self, user: str) -> httpx.Client:
-        return httpx.Client(base_url=self.url("control"), headers={"Authorization": f"Bearer {self.idp.user(user)}"}, timeout=20, event_hooks={"response": [_raise]})
+    def api(self, user: str, tenant: str = "") -> httpx.Client:
+        return httpx.Client(base_url=self.url("control") + (f"/t/{tenant}" if tenant else ""), headers={"Authorization": f"Bearer {self.idp.user(user)}"}, timeout=20, event_hooks={"response": [_raise]})
 
     def sync(self, timeout: float = 15):
         """等两个网关都拿到最新策略。"""

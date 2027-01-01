@@ -2,7 +2,7 @@
 import hashlib
 import hmac
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 def _need(name: str) -> str:
@@ -69,9 +69,32 @@ class Settings:
     # 仅演示用：控制台显示演示账号登录入口。生产环境不要设置
     demo_idp_url: str = field(default_factory=lambda: os.environ.get("AIGS_DEMO_IDP_URL", ""))
 
+    # 哪个租户。主租户是集团自己
+    tenant: str = "main"
+    # 令牌里写着员工属于哪个租户的字段，可以是一个或多个
+    tenant_claim: str = field(default_factory=lambda: os.environ.get("AIGS_TENANT_CLAIM", "aigs_tenant"))
+    # Prometheus 抓取 /metrics 时用的令牌，不配置就不开放
+    metrics_token: str = field(default_factory=lambda: os.environ.get("AIGS_METRICS_TOKEN", ""))
+
+    def for_tenant(self, tenant: str) -> "Settings":
+        """另一个租户的配置。密钥按租户推算；只属于某个租户的配置要单独设，不会沿用主租户的。"""
+        if tenant == self.tenant:
+            return self
+        name = tenant.upper().replace("-", "_")
+        own = lambda key: os.environ.get(f"{key}_{name}", "")  # noqa: E731
+        return replace(
+            self, tenant=tenant, hash_key=tenant_key(self.hash_key, tenant), data_dir=os.path.join(self.data_dir, "tenants", tenant), control_url=f"{self.control_url.rstrip('/')}/t/{tenant}",
+            sts_issuer=f"{self.sts_issuer.rstrip('/')}/t/{tenant}", console_url=f"{self.console_url}/t/{tenant}" if self.console_url else "", scim_token=own("AIGS_SCIM_TOKEN"),
+            original_key_ref=own("AIGS_ORIGINAL_KEY_REF"), siem_url=own("AIGS_SIEM_URL") or self.siem_url, siem_token_env=f"AIGS_SIEM_TOKEN_{name}" if own("AIGS_SIEM_URL") else self.siem_token_env)
+
     def __post_init__(self):
         if not self.detection_token:
             object.__setattr__(self, "detection_token", detection_token(self.service_token))
+
+
+def tenant_key(hash_key: str, tenant: str) -> str:
+    """每个租户的哈希和审计链密钥都不同，拿到一个推不出另一个。"""
+    return hash_key if tenant == "main" else hmac.new(hash_key.encode(), f"tenant|{tenant}".encode(), hashlib.sha256).hexdigest()
 
 
 def detection_token(service_token: str) -> str:

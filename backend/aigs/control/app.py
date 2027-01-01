@@ -6,8 +6,10 @@ import io
 import json
 import logging
 import secrets
+import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -17,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select, update
 
-from .. import netcheck
+from .. import metrics, netcheck
 from ..bench.sandbox import Pool, SandboxError
 from ..common import BodyLimit, now_iso, sha256
 from ..credentials import Credentials, auth_headers
@@ -26,12 +28,14 @@ from ..policy.fingerprint import FP_VERSION, fingerprint, same_tool
 from ..policy.models import Agent, App, Connector, Rule, Server, Tool
 from ..settings import Settings
 from ..sts import TokenService
-from . import access, access_api, approval_api, approvals, db, identity_api, nhi, service, unmask
+from ..tenancy import MAIN
+from . import access, access_api, approval_api, approvals, db, identity_api, nhi, service, tenants, unmask
 from .service import Problem, admin_event
 from .siem import Forwarder
 
 log = logging.getLogger("aigs.control")
 
+MAX_COUNT, VERIFY_NOW = 10_000, 100_000
 SECADMIN, CONSOLE_ROLES = access.SECADMIN, set(access.ROLES)
 
 
@@ -102,14 +106,41 @@ class ToolPatch(BaseModel):
     reason: str = ""
 
 
-def create_app(settings: Settings | None = None, detection_transport=None, im_transport=None) -> FastAPI:
-    settings = settings or Settings()
+def gauges(store):
+    """抓取指标时现算的几项，都是有索引的小查询。"""
+    t, m, count = store.tenant, metrics, func.count()
+    with store.read() as c:
+        risk = dict(c.execute(select(db.alerts.c.risk, count).where(db.alerts.c.status == "open").group_by(db.alerts.c.risk)).all())
+        sent = dict(c.execute(select(db.deliveries.c.status, count).where(db.deliveries.c.status.in_(["queued", "failed"])).group_by(db.deliveries.c.status)).all())
+        for r in ("low", "medium", "high"):
+            m.ALERTS.labels(t, r).set(risk.get(r, 0))
+        for s in ("queued", "failed"):
+            m.DELIVERIES.labels(t, s).set(sent.get(s, 0))
+        for kind, table in (("changes", db.changes), ("permissions", db.access_requests), ("unmask", db.unmask_grants)):
+            m.PENDING.labels(t, kind).set(c.execute(select(count).select_from(table).where(table.c.status == "pending")).scalar() or 0)
+        last = store.last_verify(c)
+        if last.get("finished_at"):
+            m.CHAIN_OK.labels(t).set(int(last["ok"]))
+            m.CHAIN_AT.labels(t).set(datetime.fromisoformat(last["finished_at"]).timestamp())
+        if store.settings.siem_url:
+            m.SIEM_LAG.labels(t).set((c.execute(select(func.max(db.events.c.seq))).scalar() or 0) - int(store.get_kv(c, "siem_cursor", "0")))
+    for task, (_, mine) in store._held.items():
+        m.LEADER.labels(t, task).set(int(mine))
+
+
+def create_app(settings: Settings | None = None, detection_transport=None, im_transport=None) -> tenants.Registry:
+    """全部租户。不带前缀的地址是主租户（集团）。"""
+    return tenants.Registry(settings or Settings(), lambda s, registry: tenant_app(s, registry, detection_transport, im_transport))
+
+
+def tenant_app(settings: Settings, registry, detection_transport=None, im_transport=None) -> FastAPI:
+    """一个租户完整的控制面。"""
     store = db.Store(settings)
     service.bootstrap(store)
-    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers)
+    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers, settings.tenant_claim)
     pool = Pool()
     sts = TokenService(settings.sts_issuer, settings.sts_ttl_seconds)
-    credentials = Credentials()
+    credentials = Credentials(tenant=settings.tenant)
     gate = {"revision": -1}  # 吊销和禁用名单，策略版本变了才重新算
 
     def reload_connectors():
@@ -138,6 +169,9 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         due = time.monotonic() + 60
         while True:
             try:
+                if not await asyncio.to_thread(store.lease, "deliver"):
+                    await asyncio.sleep(3)  # 别的控制面实例在发
+                    continue
                 busy = await hub.step()
                 if time.monotonic() > due:
                     due = time.monotonic() + 300
@@ -151,6 +185,13 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         while True:
             await asyncio.sleep(15)
             try:
+                with store.read() as c:
+                    now = int(store.get_kv(c, "revision", "0"))
+                if now != loaded[0]:
+                    loaded[0] = now
+                    reload_connectors()  # 可能是在别的控制面实例上改的
+                if not await asyncio.to_thread(store.lease, "sweep", 60):
+                    continue
                 await asyncio.to_thread(_sweep)
                 if time.monotonic() > checked[0]:
                     checked[0] = time.monotonic() + 3600
@@ -158,7 +199,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             except Exception:
                 log.exception("定时检查出错")
 
-    checked = [0.0]
+    checked, loaded = [0.0], [-1]
 
     async def hourly():
         publish_key(sts.jwk)
@@ -168,6 +209,12 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             await check_credential(cid)
         with store.write() as c:
             nhi.sweep(store, c, settings.orphan_days)
+            last = store.last_verify(c)
+        if last.get("finished_at", "") < (datetime.now(UTC) - timedelta(days=1)).isoformat():
+            out = await asyncio.to_thread(store.verify_in_parts)
+            if out and not out["ok"]:
+                with store.write() as c:
+                    nhi.notice(store, c, "审计记录被改动", "audit-chain", f"每日校验发现第 {out['broken_at']} 条附近的记录被改动或删除过，请立即保全数据库并排查", "high")
 
     async def check_credential(cid: str):
         """去凭据产品核对一次：取得到吗、换过没有。值只在内存里算个指纹。"""
@@ -190,6 +237,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             approvals.expire(store, c)
             unmask.expire(store, c)
             unmask.purge(c)
+            access.lapse(c)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -209,10 +257,12 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         await hub.aclose()
         await credentials.aclose()
         await app.state.detection.aclose()
+        await asyncio.to_thread(store.release)
 
     app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(BodyLimit)
     app.state.store, app.state.hub, app.state.sweep = store, hub, _sweep
+    app.state.person = lambda authorization: person(authorization)
 
     @app.exception_handler(Problem)
     async def _problem(_, e: Problem):
@@ -248,6 +298,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         if gate["revision"] != rev:
             with store.read() as c:
                 gate["since"], gate["disabled"] = nhi.revocation_state(c)
+                verifier.configure(tenants.info(c))
             gate["revision"] = rev
             met.clear()  # 有人被吊销后重新登录，要马上记下新的登录时间
         if why := revoked(Identity(path="delegated", user_id=str(claims["sub"]), user_claims=claims, user_iat=_iat(claims)), gate["since"], gate["disabled"]):
@@ -255,7 +306,9 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
         user = {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"])}
         with store.read() as c:
-            acc = access.resolve(c, user["id"], idp)
+            acc = access.resolve(c, user["id"], idp, settings.tenant == MAIN)
+        if not acc.roles and not verifier.belongs(claims):
+            raise HTTPException(403, "你的账号不属于这个租户")
         if idp or acc.roles:
             mark = (user["name"], tuple(sorted(idp)))
             at, old = met.get(user["id"], (0.0, None))
@@ -288,6 +341,19 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
     @app.get("/healthz")
     def healthz():
         return {"status": "ok", "siem": None if not forwarder else "ok" if forwarder.healthy else "retrying"}
+
+    @app.get("/readyz")
+    def readyz():
+        """能不能接请求：数据库连得上，而且不是只读的备库。"""
+        try:
+            store.ping()
+        except Exception as e:
+            log.warning("数据库不可用：%s", type(e).__name__)
+            return JSONResponse({"status": "unready", "database": "down"}, 503)
+        return {"status": "ready", "database": "ok"}
+
+    if settings.tenant == MAIN:
+        metrics.expose(app, "control", settings.metrics_token, lambda: [gauges(a.state.store) for a in registry.apps.values()])
 
     @app.get("/api/meta")
     def meta():
@@ -411,7 +477,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             # 存不存原文由安全管理员在脱敏项里定
             doc = App(**{**old, **{k: v for k, v in body.items() if k not in ("key_hash", "keep_original_days")}, "id": app_id})
             placed(c, user, "apps", old, doc)
-            nhi.check_ref(c, doc.credential_ref)
+            nhi.check_ref(store, c, doc.credential_ref)
             db.put_doc(c, db.apps, app_id, doc.model_dump())
             nhi.adopt(store, c, doc.credential_ref, doc.owner, f"{doc.name} 访问模型")
             store.bump(c)
@@ -447,7 +513,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             for sid, ref in doc.credentials.items():
                 if not db.get_doc(c, db.servers, sid):
                     raise Problem(422, f"专用凭据里的服务 {sid} 没有登记")
-                nhi.check_ref(c, ref)
+                nhi.check_ref(store, c, ref)
                 nhi.adopt(store, c, ref, doc.owner, f"{doc.name} 访问 {sid}")
             db.put_doc(c, db.agents, agent_id, doc.model_dump())
             _registered(c, "agent", doc.client_id)
@@ -488,7 +554,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
 
     identity_api.register(app, store, settings, need, credentials, reload_connectors, check_credential, _csv)
     approval_api.register(app, store, settings, need, hub)
-    access_api.register(app, store, settings, need, person, within, credentials)
+    access_api.register(app, store, settings, need, person, within, credentials, registry)
 
     # ---------- MCP 准入 ----------
 
@@ -499,7 +565,7 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
             # 状态和工具清单只能通过审核接口改
             doc = Server(**{**old, **{k: v for k, v in body.items() if k not in ("status", "tools")}, "id": server_id})
             placed(c, user, "servers", old, doc)
-            nhi.check_ref(c, doc.credential_ref)
+            nhi.check_ref(store, c, doc.credential_ref)
             data = {**doc.model_dump(), "tools": old.get("tools", [])}
             if old and old["upstream_url"] != doc.upstream_url:
                 data["status"] = "pending"  # 换了地址等于换了服务
@@ -945,11 +1011,12 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
         cond.append(db.events.c.event_type.not_in(hide))
         with store.read() as c:
             cond += within(c, user).cond(db.events)
-            total = c.execute(select(func.count()).select_from(db.events).where(*cond)).scalar()
+            # 只数到一万条：几百万条里数个总数要好几秒，翻页也翻不到那么后面
+            total = c.execute(select(func.count()).select_from(select(db.events.c.seq).where(*cond).limit(MAX_COUNT + 1).subquery())).scalar()
             if before:
                 cond.append(db.events.c.seq < before)
             rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(db.events.c.seq.desc()).offset(offset).limit(limit)).all()
-        return {"total": total, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
+        return {"total": min(total, MAX_COUNT), "more": total > MAX_COUNT, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
 
     @app.get("/api/events.csv")
     def events_csv(
@@ -974,8 +1041,15 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
 
     @app.get("/api/audit/verify")
     def verify(user: dict = Depends(need("export"))):
+        """记录不多时当场校验完；多的时候在后台分段做，页面隔几秒来看一次进度。"""
         with store.read() as c:
-            return store.verify_chain(c)
+            if int(store.get_kv(c, "chain_count", "0")) <= VERIFY_NOW:
+                return store.verify_chain(c)
+            last = store.last_verify(c)
+        if not last.get("running") or last["started_at"] < (datetime.now(UTC) - timedelta(hours=6)).isoformat():
+            threading.Thread(target=store.verify_in_parts, daemon=True, name="verify").start()
+            return {"running": True, "checked": 0}
+        return last
 
     # ---------- 操作确认：任何登录用户都能处理自己的 ----------
 
@@ -1015,9 +1089,18 @@ def create_app(settings: Settings | None = None, detection_transport=None, im_tr
                 return Response(status_code=204)
             return service.bundle(store, c)
 
+    if settings.tenant == MAIN:
+        @app.get("/internal/tenants", dependencies=[Depends(internal)])
+        def list_tenants():
+            with store.read() as c:
+                return [{k: d.get(k) for k in ("id", "name", "status", "issuers")} for d in db.all_docs(c, db.tenants)]
+
     @app.post("/internal/events", dependencies=[Depends(internal)])
     def post_events(batch: list[dict]):
-        return {"accepted": service.ingest(store, batch)}
+        with metrics.INGEST_SECONDS.time():
+            n = service.ingest(store, batch)
+        metrics.INGESTED.labels(settings.tenant).inc(n)
+        return {"accepted": n}
 
     @app.post("/internal/sts-keys", dependencies=[Depends(internal)])
     def sts_key(jwk: dict):

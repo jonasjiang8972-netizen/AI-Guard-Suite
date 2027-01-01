@@ -31,7 +31,7 @@ def to_cef(e: dict) -> str:
         "rt": int(datetime.fromisoformat(e["ts"]).timestamp() * 1000), "externalId": e["id"], "suser": e.get("user_id"), "act": e.get("effect"),
         "outcome": e.get("decision"), "app": e.get("app_id"), "cs1Label": "traceId", "cs1": e.get("trace_id"), "cs2Label": "agent", "cs2": e.get("agent_id"),
         "cs3Label": "tool", "cs3": "/".join(x for x in (e.get("server"), e.get("tool")) if x), "cs4Label": "checkpoint", "cs4": e.get("checkpoint"),
-        "cs5Label": "mode", "cs5": e.get("mode"), "cs6Label": "contentHash", "cs6": e.get("content_hash"), "msg": e.get("detail"),
+        "cs5Label": "mode", "cs5": e.get("mode"), "cs6Label": "contentHash", "cs6": e.get("content_hash"), "aigsTenant": e.get("tenant"), "msg": e.get("detail"),
     }
     body = " ".join(f"{k}={_ext(v)}" for k, v in ext.items() if v not in (None, ""))
     return f"CEF:0|AIGS|AI Guard Suite|0.1.0|{_head(sig)}|{_head(name)}|{SEVERITY.get(e.get('severity'), 1)}|{body}"
@@ -76,6 +76,9 @@ class Forwarder(threading.Thread):
     def run(self):
         while not self.stop_flag.is_set():
             try:
+                if not self.store.lease("siem"):
+                    self.stop_flag.wait(3)  # 别的控制面实例在转发
+                    continue
                 n = self.step()
                 self.healthy = True
             except Exception as e:  # SIEM 不可达时保留进度，稍后重试

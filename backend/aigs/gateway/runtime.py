@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 
+from .. import metrics
 from ..common import keyed_hash, now_iso, sha256
 from ..credentials import Credentials
 from ..detection.client import DetectionClient
@@ -17,6 +18,7 @@ from ..originals import seal
 from ..policy.models import Agent, App, Bundle, Rule, Server
 from ..settings import Settings
 from ..sts import TokenService
+from ..tenancy import Dispatcher, Tenant
 from .shadow import Shadow
 
 log = logging.getLogger("aigs.gateway")
@@ -26,8 +28,9 @@ class PolicyCache:
     def __init__(self, settings: Settings, http: httpx.AsyncClient, component: str):
         self.http, self.component = http, component
         self.path = Path(settings.data_dir) / f"policy-{component}.json"
-        self.synced = False
-        self.credentials = Credentials()
+        self.synced, self.synced_at = False, 0.0
+        self.on_load = lambda _: None
+        self.credentials = Credentials(tenant=settings.tenant)
         self.load(Bundle())
         if self.path.exists():
             try:
@@ -48,6 +51,7 @@ class PolicyCache:
         self.revocations: dict[tuple[str, str], int] = {(r.kind, r.id.lower() if r.kind == "user" else r.id): r.since for r in b.revocations}
         self.disabled: set[str] = set(b.disabled_users)
         self.credentials.load(b.connectors, b.blocked_refs)
+        self.on_load(b)
 
     async def refresh(self) -> bool:
         try:
@@ -56,7 +60,7 @@ class PolicyCache:
         except httpx.HTTPError:
             self.synced = False
             return False
-        self.synced = True
+        self.synced, self.synced_at = True, time.time()
         if r.status_code == 204:
             return False
         bundle = Bundle.model_validate(r.json())
@@ -78,6 +82,7 @@ class AuditEmitter:
         self.hash_key, self.location = settings.hash_key, settings.location
         self.spool = Path(settings.data_dir) / f"audit-spool-{component}.jsonl"
         self.queue: list[dict] = []
+        self.tenant, self.spooled = settings.tenant, 0
         self.lock = asyncio.Lock()
         self.retry_at, self.wait = 0.0, 0.0
 
@@ -86,6 +91,10 @@ class AuditEmitter:
         e.setdefault("ts", now_iso())
         e.setdefault("component", self.component)
         e.setdefault("location", self.location)
+        if e.get("event_type") == "checkpoint":
+            metrics.CHECKS.labels(self.tenant, e.get("checkpoint") or "", e.get("decision") or "", e.get("effect") or "").inc()
+            if isinstance(e.get("latency_ms"), int | float):
+                metrics.CHECK_SECONDS.labels(e.get("checkpoint") or "").observe(e["latency_ms"] / 1000)
         self.queue.append(e)
         return e["id"]
 
@@ -129,7 +138,7 @@ class AuditEmitter:
                 for i in range(0, len(todo), 200):
                     (await self.http.post("/internal/events", json=todo[i:i + 200])).raise_for_status()
                 self.spool.unlink(missing_ok=True)
-                self.wait = 0.0
+                self.wait, self.spooled = 0.0, 0
             except httpx.HTTPError:
                 self.wait = min(self.wait * 2 or 1.0, 30.0)
                 self.retry_at = time.monotonic() + self.wait
@@ -138,6 +147,7 @@ class AuditEmitter:
     def _save(self, batch: list[dict]):
         if not batch:
             return
+        self.spooled += len(batch)
         with self.spool.open("a", encoding="utf-8") as f:
             os.chmod(self.spool, 0o600)
             f.writelines(json.dumps(e) + "\n" for e in batch)
@@ -167,7 +177,9 @@ class Runtime:
         self.credentials = self.policy.credentials
         self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
         self.sts_registered = float("-inf")
-        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers)
+        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers, s.tenant_claim)
+        self.policy.on_load = lambda b: self.verifier.configure(b.tenant)
+        self.policy.on_load(self.policy.bundle)
         self._tasks: list[asyncio.Task] = []
 
     def app_for_key(self, key: str) -> App | None:
@@ -223,11 +235,49 @@ class Runtime:
         await self.credentials.aclose()
         await self.detection.http.aclose()
 
+    def gauges(self):
+        name, t = self.policy.component, self.settings.tenant
+        metrics.BREAKER.labels(t, name).set(int(self.detection.state == "open"))
+        metrics.QUEUED.labels(t, name).set(len(self.audit.queue) + self.audit.spooled)
+        metrics.POLICY_AGE.labels(t, name).set(time.time() - self.policy.synced_at if self.policy.synced_at else -1)
+
+    def ready(self) -> tuple[dict, int]:
+        """有策略就能工作，控制面或检测引擎暂时不通不算没就绪；一次策略都没拿到过才不能接请求。"""
+        ok = self.policy.bundle.revision > 0
+        return {**self.health(), "status": "ready" if ok else "unready"}, 200 if ok else 503
+
     def health(self) -> dict:
         return {
             "status": "ok", "policy_revision": self.policy.bundle.revision, "control_plane": self.policy.synced,
             "detection_breaker": self.detection.state,
         }
+
+
+class GatewayTenants(Dispatcher):
+    """网关的全部租户。清单从控制面取，存一份在本地，控制面停掉时重启也能恢复。"""
+
+    def __init__(self, component: str, rt: Runtime, build):
+        self.component, self.settings, self.build, self.rt = component, rt.settings, build, rt
+        self.path = Path(rt.settings.data_dir) / f"tenants-{component}.json"
+        super().__init__(build(rt))
+        metrics.expose(self.apps["main"], component, rt.settings.metrics_token, lambda: [a.state.gw.rt.gauges() for a in self.apps.values()])
+
+    async def listed(self) -> list[Tenant]:
+        try:
+            got = (await self.rt.control.get("/internal/tenants")).raise_for_status().json()
+            self.path.write_text(json.dumps(got, ensure_ascii=False), "utf-8")
+        except httpx.HTTPError:
+            try:
+                got = json.loads(self.path.read_text("utf-8"))
+            except (OSError, ValueError):
+                got = []
+        return [Tenant(**x) for x in got]
+
+    def make(self, t: Tenant):
+        return self.build(Runtime(self.component, self.settings.for_tenant(t.id)))
+
+    def refuse(self, tid: str) -> str:
+        return "这个租户已停用" if tid in self.blocked else ""
 
 
 def summarize_hits(hits: list[dict]) -> dict:

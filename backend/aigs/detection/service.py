@@ -4,6 +4,7 @@ import os
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from .. import metrics
 from ..settings import Settings
 from . import guard
 from .client import MAX_ITEMS
@@ -34,6 +35,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/healthz")
     def healthz():
         return {"status": "ok", "tiers": ["rules", *[g.name for g in engine.guards]]}
+
+    @app.get("/readyz")
+    def readyz():
+        return {"status": "ready"}
+
+    metrics.expose(app, "detection", os.environ.get("AIGS_METRICS_TOKEN", ""))
 
     @app.post("/v1/detect", dependencies=[Depends(service)])
     async def detect(req: DetectRequest):

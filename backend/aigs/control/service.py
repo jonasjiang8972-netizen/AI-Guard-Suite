@@ -5,7 +5,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, func, insert, select, text, update
+from sqlalchemy import and_, func, insert, select, update
 from sqlalchemy.engine import Connection
 
 from ..common import now_iso, sha256
@@ -377,7 +377,9 @@ def shadow_stats(c: Connection, rule_id: str, version: int) -> dict:
 
 def bundle(store, c: Connection) -> Bundle:
     from . import nhi
+    from .tenants import info
     return Bundle(
+        tenant=info(c),
         revision=int(store.get_kv(c, "revision", "0")), generated_at=now_iso(), apps=[App(**x) for x in db.all_docs(c, db.apps)],
         agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c),
         connectors=[Connector(**x) for x in db.all_docs(c, db.connectors)],
@@ -426,6 +428,7 @@ def ingest(store, batch: list[dict]) -> int:
             "event_id": e["id"], "app_id": e["app_id"], "trace_id": e.get("trace_id"), "ts": e["ts"], "expires_at": (datetime.fromisoformat(e["ts"]) + timedelta(days=keep[e["id"]])).isoformat(),
             **{k: boxes[e["id"]][k] for k in ("kid", "nonce", "data", "cut")}} for e in fresh if e["id"] in keep])
         db.insert_many(c, db.rule_hits, [{"event_id": e["id"], "rule_id": h["rule_id"], "ts": e["ts"], "mode": h["mode"], "enforced": h["enforced"]} for e in fresh for h in e.get("hits") or []])
+        _daily(c, fresh)
         _discover(c, fresh)
         nhi.track(store, c, fresh)
         _alert(c, fresh, apps, servers)
@@ -433,6 +436,24 @@ def ingest(store, batch: list[dict]) -> int:
             if e["id"] in snaps:
                 _tool_changed(store, c, snaps[e["id"]])
     return len(fresh)
+
+
+def _daily(c: Connection, batch: list[dict]):
+    keys, calls, users = ("day", "checkpoint", "decision", "effect", "app_id", "agent_id", "server"), {}, {}
+    for e in batch:
+        if e.get("event_type") != "checkpoint":
+            continue
+        k = (e["ts"][:10], *(e.get(x) or "" for x in keys[1:]))
+        old = calls.get(k)
+        calls[k] = {**dict(zip(keys, k, strict=True)), "calls": (old["calls"] if old else 0) + 1, "last_ts": max(e["ts"], old["last_ts"] if old else "")}
+        if e.get("user_id") and e.get("agent_id"):
+            k = (e["ts"][:10], e["user_id"], e["agent_id"])
+            old = users.get(k)
+            # 一次工具调用有好几条记录，只在授权那一条上计次数
+            users[k] = {"day": k[0], "user_id": k[1], "agent_id": k[2], "user_name": e.get("user_name") or "", "calls": (old["calls"] if old else 0) + int(e.get("checkpoint") == "C2"),
+                        "last_ts": max(e["ts"], old["last_ts"] if old else "")}
+    db.add_many(c, db.event_daily, keys, [calls[k] for k in sorted(calls)])
+    db.add_many(c, db.user_daily, ("day", "user_id", "agent_id"), [users[k] for k in sorted(users)], latest=("last_ts", "user_name"))
 
 
 def _discover(c: Connection, batch: list[dict]):
@@ -650,15 +671,15 @@ def _channels_down(c: Connection) -> list[str]:
 
 
 def overview(c: Connection, scope) -> dict:
-    e, since = db.events, (datetime.now(UTC) - timedelta(days=7)).isoformat()
+    e, d, since = db.events, db.event_daily, (datetime.now(UTC) - timedelta(days=6)).isoformat()[:10]
+    mine = scope.cond(d)
+    rows = c.execute(select(d.c.day.label("d"), d.c.checkpoint, d.c.decision, d.c.effect, func.sum(d.c.calls).label("n")).where(d.c.day >= since, *mine)
+                     .group_by(d.c.day, d.c.checkpoint, d.c.decision, d.c.effect)).all()
     cp = and_(e.c.event_type == "checkpoint", *scope.cond(e))
-    day = func.substr(e.c.ts, 1, 10)
-    rows = c.execute(select(day.label("d"), e.c.checkpoint, e.c.decision, e.c.effect, func.count().label("n")).where(cp, e.c.ts >= since)
-                     .group_by(text("d"), e.c.checkpoint, e.c.decision, e.c.effect)).all()
     lat = sorted(c.execute(select(e.c.latency_ms).where(cp, e.c.latency_ms.is_not(None), e.c.ts >= since).order_by(e.c.seq.desc()).limit(5000)).scalars())
     count = lambda q: c.execute(q).scalar() or 0  # noqa: E731
     return {
-        "series": [dict(r._mapping) for r in rows],
+        "series": [{**dict(r._mapping), "n": int(r.n)} for r in rows],
         "latency_p95": round(lat[int(len(lat) * 0.95)], 1) if lat else None,
         "open_alerts": count(select(func.count()).select_from(db.alerts).where(db.alerts.c.status == "open", *scope.cond(db.alerts))),
         "pending_changes": count(select(func.count()).select_from(db.changes).where(db.changes.c.status == "pending")),
@@ -666,6 +687,6 @@ def overview(c: Connection, scope) -> dict:
         "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")) if scope.all else 0,
         "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) if scope.has("servers", s["id"]) for t in s["tools"]),
         "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps) if scope.has("apps", a["id"])],
-        "last_by_app": {r[0]: r[1] for r in c.execute(select(e.c.app_id, func.max(e.c.ts)).where(cp).group_by(e.c.app_id)) if r[0]},
+        "last_by_app": {r[0]: r[1] for r in c.execute(select(d.c.app_id, func.max(d.c.last_ts)).where(*mine).group_by(d.c.app_id)) if r[0]},
         "components": [dict(r._mapping) for r in c.execute(select(db.heartbeats))],
     }

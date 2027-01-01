@@ -18,7 +18,7 @@ from ..credentials import CredentialError
 from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
 from ..policy.evaluate import RANK, Ctx, apply_content, blocking, keywords_of, masked_excerpt, mode_of, scope_matches
-from .runtime import Runtime, summarize_hits
+from .runtime import GatewayTenants, Runtime, summarize_hits
 from .slots import keep_json
 
 INDIRECT_ONLY = {"indirect_injection", "hidden_text", "malicious_link"}
@@ -410,8 +410,11 @@ def _sse(obj: dict) -> bytes:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
 
 
-def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
-    rt = rt or Runtime("ai-gateway")
+def create_app(rt: Runtime | None = None, upstream_transport=None) -> GatewayTenants:
+    return GatewayTenants("ai-gateway", rt or Runtime("ai-gateway"), lambda r: tenant_app(r, upstream_transport))
+
+
+def tenant_app(rt: Runtime, upstream_transport=None) -> FastAPI:
     gw = AIGateway(rt, upstream_transport)
 
     @asynccontextmanager
@@ -428,6 +431,10 @@ def create_app(rt: Runtime | None = None, upstream_transport=None) -> FastAPI:
     @app.get("/healthz")
     def healthz():
         return rt.health()
+
+    @app.get("/readyz")
+    def readyz():
+        return JSONResponse(*rt.ready())
 
     def auth(authorization: str):
         key = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""

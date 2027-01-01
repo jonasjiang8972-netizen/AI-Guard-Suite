@@ -19,6 +19,11 @@ USERS = {
     "wang.emp": {"name": "王可", "title": "工单系统员工", "roles": ["ticket_staff"], "department": "采购部"},
     "liu.emp": {"name": "刘洋", "title": "工单系统员工（演示离职）", "roles": ["ticket_staff"], "department": "采购部"},
     "chen.emp": {"name": "陈默", "title": "普通员工", "roles": ["staff"], "department": "行政部"},
+    "lin.super": {"name": "林远", "title": "华东子公司 受限超级管理员", "roles": [], "department": "华东子公司", "aigs_tenant": "east"},
+    "tang.audit": {"name": "唐宁", "title": "华东子公司 审计管理员", "roles": [], "department": "华东子公司", "aigs_tenant": "east"},
+    "ma.sec": {"name": "马骁", "title": "华东子公司 安全管理员", "roles": ["secadmin"], "department": "华东子公司", "aigs_tenant": "east"},
+    "ke.sys": {"name": "柯敏", "title": "华东子公司 系统管理员", "roles": ["sysadmin"], "department": "华东子公司", "aigs_tenant": "east"},
+    "fan.emp": {"name": "范悦", "title": "华东子公司 工单员工", "roles": ["ticket_staff"], "department": "华东子公司", "aigs_tenant": "east"},
     "cust-1001": {"name": "测试客户 1001", "title": "外部客户", "roles": ["customer"], "customer_id": "C1001"},
 }
 AGENTS = {"cs-bot", "ticket-agent", "crm-connector", "lowcode-agent", "night-batch", "unknown-bot"}
