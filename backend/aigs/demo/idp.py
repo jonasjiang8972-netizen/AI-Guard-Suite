@@ -1,9 +1,15 @@
 """演示用身份系统：签发测试账号的令牌。只用于演示和测试，不做任何认证，不能部署到真实环境。"""
+import base64
+import hashlib
+import secrets
 import time
+from html import escape
+from urllib.parse import parse_qs, quote, urlencode
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 ISSUER = "https://idp.demo.invalid"
 USERS = {
@@ -33,6 +39,7 @@ class DemoIdp:
     def __init__(self):
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         jwk = jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key(), as_dict=True)
+        self.codes: dict[str, dict] = {}
         self.jwks = {"keys": [{**jwk, "kid": "demo", "use": "sig", "alg": "RS256"}]}
 
     def _sign(self, claims: dict, ttl: int) -> str:
@@ -56,6 +63,39 @@ class DemoIdp:
         @app.get("/users")
         def users():
             return [{"id": k, "name": v["name"], "title": v["title"], "tenant": v.get("aigs_tenant", "")} for k, v in USERS.items() if k not in ("cust-1001", "liu.emp")]
+
+        # 授权码流程，行为和真实的身份系统一致，只是不问密码
+        @app.get("/.well-known/openid-configuration")
+        def discovery(request: Request):
+            base = str(request.base_url).rstrip("/")
+            return {"issuer": ISSUER, "authorization_endpoint": f"{base}/authorize", "token_endpoint": f"{base}/oidc/token", "jwks_uri": f"{base}/jwks", "end_session_endpoint": f"{base}/logout",
+                    "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+
+        @app.get("/authorize")
+        def authorize(request: Request, client_id: str, redirect_uri: str, state: str, nonce: str, code_challenge: str, code_challenge_method: str, response_type: str, login_hint: str = ""):
+            if response_type != "code" or code_challenge_method != "S256" or not redirect_uri.endswith("/api/auth/callback"):
+                raise HTTPException(400, "登录请求不正确")
+            if login_hint not in USERS:
+                q = {k: v for k, v in request.query_params.items() if k != "login_hint"}
+                links = "".join(f'<li><a href="?{escape(urlencode(q))}&login_hint={quote(u)}">{escape(v["name"])}（{escape(v["title"])}）</a></li>' for u, v in USERS.items() if u != "cust-1001")
+                return HTMLResponse(f"<!doctype html><meta charset=utf-8><title>演示身份系统</title><h1>选一个演示账号</h1><ul>{links}</ul>")
+            code = secrets.token_urlsafe(24)
+            self.codes[code] = {"user": login_hint, "client": client_id, "redirect": redirect_uri, "nonce": nonce, "challenge": code_challenge, "until": time.time() + 60}
+            return RedirectResponse(f"{redirect_uri}?{urlencode({'code': code, 'state': state})}", 302)
+
+        @app.post("/oidc/token")
+        async def exchange(request: Request):
+            form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+            a = self.codes.pop(form.get("code", ""), None)  # 只能用一次
+            got = base64.urlsafe_b64encode(hashlib.sha256(form.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
+            if not a or a["until"] < time.time() or (a["client"], a["redirect"], a["challenge"]) != (form.get("client_id"), form.get("redirect_uri"), got):
+                raise HTTPException(400, "授权码不正确")
+            u = {k: v for k, v in USERS[a["user"]].items() if k != "title"}
+            return {"id_token": self._sign({"sub": a["user"], **u, "aud": a["client"], "azp": a["client"], "nonce": a["nonce"]}, 300), "access_token": self.user(a["user"], a["client"], 300), "token_type": "Bearer", "expires_in": 300}
+
+        @app.get("/logout")
+        def logout(post_logout_redirect_uri: str = ""):
+            return RedirectResponse(post_logout_redirect_uri, 302) if post_logout_redirect_uri.startswith("http://127.0.0.1:") else {"ok": True}
 
         @app.post("/token")
         def token(body: dict):

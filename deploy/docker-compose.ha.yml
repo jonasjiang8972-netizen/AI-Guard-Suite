@@ -5,7 +5,7 @@
 # 一台机器上跑两份只能防进程故障。生产环境要把两份分到不同机器或可用区，PostgreSQL 用客户自己的主备集群。
 x-service: &service
   build: { context: .., dockerfile: deploy/Dockerfile }
-  image: aigs:0.2.0
+  image: aigs:0.3.0
   restart: unless-stopped
   read_only: true
   tmpfs: [/tmp]
@@ -17,7 +17,7 @@ x-control: &control
   <<: *service
   command: uvicorn --factory aigs.control.app:create_app --host 0.0.0.0 --port 8080 --no-access-log
   env_file: .env
-  environment: { AIGS_DETECTION_URL: "http://detection:8083", AIGS_DB_URL: "${AIGS_DB_URL:?请在 .env 里填写}" }
+  environment: { AIGS_DETECTION_URL: "http://detection:8083", AIGS_SANDBOX_URL: "http://sandbox:8084", AIGS_DB_URL: "${AIGS_DB_URL:?请在 .env 里填写}" }
   depends_on: { detection: { condition: service_healthy } }
   healthcheck: &control-check { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
   deploy: { resources: { limits: { cpus: "2", memory: 4g, pids: 512 } } }
@@ -28,8 +28,8 @@ x-ai: &ai
   <<: *service
   command: uvicorn --factory aigs.gateway.ai:create_app --host 0.0.0.0 --port 8081 --no-access-log
   env_file: .env
-  # 网关用不到数据库，不把连接串给它
-  environment: { <<: *gwenv, AIGS_DB_URL: "", AIGS_SCIM_TOKEN: "", AIGS_SMTP_PASSWORD_REF: "" }
+  # 网关用不到数据库、登录和沙箱，不把这些密钥给它
+  environment: { <<: *gwenv, AIGS_DB_URL: "", AIGS_SCIM_TOKEN: "", AIGS_SMTP_PASSWORD_REF: "", AIGS_OIDC_CLIENT_SECRET: "", AIGS_SANDBOX_TOKEN: "" }
   healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
   deploy: { resources: { limits: { cpus: "2", memory: 2g, pids: 512 } } }
 
@@ -37,7 +37,7 @@ x-mcp: &mcp
   <<: *service
   command: uvicorn --factory aigs.gateway.mcp:create_app --host 0.0.0.0 --port 8082 --no-access-log
   env_file: .env
-  environment: { <<: *gwenv, AIGS_DB_URL: "", AIGS_SCIM_TOKEN: "", AIGS_SMTP_PASSWORD_REF: "" }
+  environment: { <<: *gwenv, AIGS_DB_URL: "", AIGS_SCIM_TOKEN: "", AIGS_SMTP_PASSWORD_REF: "", AIGS_OIDC_CLIENT_SECRET: "", AIGS_SANDBOX_TOKEN: "" }
   healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8082/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
   deploy: { resources: { limits: { cpus: "2", memory: 2g, pids: 512 } } }
 
@@ -62,8 +62,8 @@ services:
     volumes: ["${AIGS_ARCHIVE_DIR:-./archive}:/archive", "./secrets/app:/run/secrets:ro"]
 
   # 两个实例在内部网络里共用 control 这个名字，网关访问时自动分摊
-  control-1: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-1:/data", "./secrets/app:/run/secrets:ro"] }
-  control-2: { <<: *control, networks: { default: { aliases: [control] } }, volumes: ["control-2:/data", "./secrets/app:/run/secrets:ro"] }
+  control-1: { <<: *control, networks: { default: { aliases: [control] }, sandbox: {} }, volumes: ["control-1:/data", "./secrets/app:/run/secrets:ro"] }
+  control-2: { <<: *control, networks: { default: { aliases: [control] }, sandbox: {} }, volumes: ["control-2:/data", "./secrets/app:/run/secrets:ro"] }
 
   detection:
     <<: *service
@@ -73,6 +73,16 @@ services:
     environment: { AIGS_DETECTION_TOKEN: "${AIGS_DETECTION_TOKEN:?请在 .env 里填写}", AIGS_GUARD_TIERS: "${AIGS_GUARD_TIERS:-}" }
     healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8083/readyz', timeout=3)"], interval: 10s, timeout: 5s, retries: 3, start_period: 40s }
     deploy: { replicas: 2, resources: { limits: { cpus: "4", memory: 4g, pids: 512 } } }
+
+  # 跑新规则的沙箱：只和控制面在一个没有外网的内部网络里，不给 .env，也不挂卷
+  sandbox:
+    <<: *service
+    command: uvicorn --factory aigs.bench.service:create_app --host 0.0.0.0 --port 8084 --no-access-log
+    env_file: []
+    environment: { AIGS_SANDBOX_TOKEN: "${AIGS_SANDBOX_TOKEN:?请在 .env 里填写}" }
+    networks: [sandbox]
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8084/healthz', timeout=3)"], interval: 15s, timeout: 5s, retries: 4, start_period: 30s }
+    deploy: { resources: { limits: { cpus: "2", memory: 3g, pids: 256 } } }
 
   # 每个网关各用一个卷：策略缓存和排队的审计都在里面，不能共用
   ai-gateway-1: { <<: *ai, volumes: ["ai-1:/data"] }
@@ -94,4 +104,5 @@ services:
     environment: { POSTGRES_USER: aigs, POSTGRES_DB: aigs, POSTGRES_PASSWORD: "${AIGS_TRIAL_DB_PASSWORD:-}" }
     volumes: ["pg:/var/lib/postgresql/data"]
 
+networks: { default: {}, sandbox: { internal: true } }
 volumes: { control-1: {}, control-2: {}, ai-1: {}, ai-2: {}, mcp-1: {}, mcp-2: {}, pg: {} }

@@ -85,6 +85,13 @@ def _relevant(finding: dict, role: str) -> bool:
     return role != "user" or cat not in INDIRECT_ONLY
 
 
+def _question(body: dict) -> str:
+    """最后一条用户消息里的文字，已经打过码。检查输出时给检测模型作参考。"""
+    m = next((m for m in reversed(body["messages"]) if m.get("role") == "user"), {})
+    c = m.get("content")
+    return c if isinstance(c, str) else "\n".join(p["text"] for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)) if isinstance(c, list) else ""
+
+
 class StreamScanner:
     """流式输出检测：滑动窗口加扣留。
 
@@ -146,7 +153,7 @@ class StreamScanner:
         words = keywords_of(self.gw.rt.policy.all_rules, "C4", self.ctx)
         self.overlap = max(self.overlap, *(len(w) for w in words), 0)  # 关键词比重叠还长时，会先放出前半截
         try:
-            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], words, strict=self.on_failure == "closed")
+            data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], words, strict=self.on_failure == "closed", prompt=self.ctx.prompt)
             item = data["items"][0]
         except DetectionUnavailable as e:
             self.failure = str(e)
@@ -274,7 +281,7 @@ class AIGateway:
         texts = [c[k] for c, k in slots]
         t0 = time.perf_counter()
         try:
-            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", ctx), strict=app.on_failure == "closed")
+            det = await self.rt.detection.detect(texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", ctx), strict=app.on_failure == "closed", prompt=ctx.prompt)
         except DetectionUnavailable as e:
             closed = app.on_failure == "closed" or isinstance(e, DetectionOversize) and blocking(rules, "C4", ctx)
             self._event(app, ident, trace, model, "C4", decision="deny" if closed else "allow",
@@ -507,7 +514,7 @@ def tenant_app(rt: Runtime, upstream_transport=None) -> FastAPI:
                 return StreamingResponse(gw._blocked_stream(target, model), media_type="text/event-stream", headers=out_headers)
             return JSONResponse(gw._blocked_body(target, model), headers=out_headers)
 
-        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination=target.destination)
+        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination=target.destination, prompt=_question(forward))
         url = target.upstream_base_url.rstrip("/") + "/chat/completions"
         try:
             headers, cred = await upstream_headers(target, trace)

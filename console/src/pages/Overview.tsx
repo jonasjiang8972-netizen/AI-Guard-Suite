@@ -1,6 +1,6 @@
 import { Alert, Card, Divider, Grid, Skeleton, Table, Typography } from '@arco-design/web-react'
 import { IconExclamationCircle, IconSafe, IconStamp, IconStorage } from '@arco-design/web-react/icon'
-import { type User, useData } from '../api'
+import { type User, useData, may } from '../api'
 import { Trend } from '../Trend'
 import { CHECKPOINTS, Failed, Mode, TIER, Time, Title } from '../ui'
 
@@ -11,7 +11,7 @@ export function Overview({ user }: { user: User }) {
   const { data: d, error, at, reload } = useData('/api/overview', 15000)
   if (!d) return <><Failed error={error} retry={reload} />{!error && <Card><Skeleton animation text={{ rows: 6 }} /></Card>}</>
   const sum = (c: string, f: (r: any) => boolean) => d.series.filter((r: any) => r.checkpoint === c && f(r)).reduce((n: number, r: any) => n + r.n, 0)
-  const todo: [string, number, string, any][] = [['未处理的告警', d.open_alerts, '#/alerts', <IconExclamationCircle />], ['待审批的策略变更', d.pending_changes, '#/rules/changes', <IconStamp />], ['待登记的资产', d.new_assets, '#/assets/discovered', <IconStorage />], ['待复审的 MCP 工具', d.pending_tools, '#/assets/servers', <IconSafe />]]
+  const todo: [string, number, string, any][] = [['未处理的告警', d.open_alerts, '#/alerts', <IconExclamationCircle />], ['待审批的策略变更', d.pending_changes, '#/rules/changes', <IconStamp />], ['待登记的资产', d.new_assets, '#/assets/discovered', <IconStorage />], ...(d.pending_apps && may(user, 'admission') ? [['待确认的应用改动', d.pending_apps, '#/assets/apps', <IconSafe />]] as any : []), ['待复审的 MCP 工具', d.pending_tools, '#/assets/servers', <IconSafe />]]
   const stale = d.components.filter((c: any) => Date.now() - +new Date(c.ts) > 60_000)
   const points = CHECKPOINTS.map(([c, l]) => ({ key: c, name: `${c} ${l}`, total: sum(c, () => true), stop: sum(c, r => r.effect === 'blocked' || r.effect === 'fail_closed'), edit: sum(c, r => r.effect === 'modified'), watch: sum(c, r => r.effect === 'passed' && r.decision !== 'allow'), open: sum(c, r => r.effect === 'fail_open') }))
   return <><Failed error={error && `刷新失败，下面是旧数据：${error}`} retry={reload} />

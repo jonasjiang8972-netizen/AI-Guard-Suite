@@ -70,7 +70,7 @@ class Stack:
         os.environ.setdefault("AIGS_SERVICE_TOKEN", secrets.token_urlsafe(32))
         os.environ.setdefault("AIGS_HASH_KEY", secrets.token_urlsafe(32))
         self.settings = replace(
-            Settings(), control_url=url("control"), detection_url=url("detection"), data_dir=data_dir, idp_issuers=ISSUER, idp_jwks_urls=url("idp") + "/jwks",
+            Settings(), control_url=url("control"), detection_url=url("detection"), data_dir=data_dir, idp_issuers=ISSUER, idp_jwks_urls=url("idp") + "/jwks", oidc_client_id="aigs-console", oidc_discovery_url=url("idp") + "/.well-known/openid-configuration",
             policy_poll_seconds=poll, demo_idp_url=url("idp"), console_dir=console_dir, location="演示环境", console_url=url("control"), original_key_ref="vault:corp-vault/original-key#key",
             smtp_host="127.0.0.1", smtp_port=self.ports["smtp"], smtp_security="none", smtp_from="aigs@hengyuan.example", **{"scim_token": secrets.token_urlsafe(24), **overrides})
         Path(data_dir).mkdir(parents=True, exist_ok=True)

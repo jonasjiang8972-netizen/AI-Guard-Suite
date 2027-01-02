@@ -25,11 +25,13 @@ class Guard:
     timeout_ms: int
     api_key_env: str = ""
 
-    async def judge(self, client: httpx.AsyncClient, text: str) -> tuple[str, list[str]]:
+    async def judge(self, client: httpx.AsyncClient, text: str, prompt: str = "") -> tuple[str, list[str]]:
+        """prompt 不为空时，text 是模型对它的回答。Qwen3Guard 看得到提问，判断回答才准，例如只回一句“好的，步骤如下”。"""
+        messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": text}] if prompt else [{"role": "user", "content": text}]
         headers = {"Authorization": f"Bearer {os.environ.get(self.api_key_env, '')}"} if self.api_key_env else {}
         resp = await client.post(
             self.endpoint.rstrip("/") + "/chat/completions",
-            json={"model": self.model, "messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": 64},
+            json={"model": self.model, "messages": messages, "temperature": 0, "max_tokens": 64},
             headers=headers, timeout=self.timeout_ms / 1000,
         )
         content = resp.raise_for_status().json()["choices"][0]["message"]["content"] or ""

@@ -10,7 +10,7 @@ from .. import netcheck
 from ..credentials import parse_ref
 from ..policy.models import Connector
 from ..tenancy import MAIN, env_prefix
-from . import db, nhi
+from . import db, nhi, signing
 from .service import Problem, admin_event
 
 MAX_IMPORT = 8 * 1024 * 1024
@@ -65,7 +65,7 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
     def identity(user: dict = Depends(need("identity", "view"))):
         with store.read() as c:
             return {"agents": nhi.agents_view(c, settings.orphan_days), "credentials": nhi.credential_list(c), "secrets": nhi.secret_list(c), "users": nhi.delegations(c),
-                    "connectors": db.all_docs(c, db.connectors), "orphan_days": settings.orphan_days, "scim": bool(settings.scim_token),
+                    "connectors": db.all_docs(c, db.connectors), "orphan_days": settings.orphan_days, "signing": [{k: x[k] for k in ("kid", "active_at")} for x in signing.shared(c)], "rotate_days": settings.sts_rotate_days, "scim": bool(settings.scim_token),
                     "directory": c.execute(select(func.count()).select_from(db.users).where(db.users.c.deleted.is_(False))).scalar()}
 
     @app.get("/api/identity/impact")
@@ -155,6 +155,13 @@ def register(app, store, settings, need, credentials, reload_connectors, check_c
         recycling(user)
         with store.write() as c:
             nhi.confirm_recycled(store, c, cid, user, body.reuse, body.note)
+        return {"ok": True}
+
+    @app.post("/api/identity/signing-key")
+    def replace_signing_key(body: Reason, user: dict = Depends(need("revoke"))):
+        """怀疑子令牌的签名私钥泄露时用。平时按期自动轮换。"""
+        with store.write() as c:
+            signing.replace_now(store, c, user, body.reason)
         return {"ok": True}
 
     # ---------- 凭据产品 ----------

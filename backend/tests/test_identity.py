@@ -63,7 +63,7 @@ def test_gateway_renews_its_public_key(tmp_path):
         return httpx.Response(200, json={})
 
     async def go():
-        rt = Runtime("mcp", Settings(data_dir=str(tmp_path)), control_transport=httpx.MockTransport(handler))
+        rt = Runtime("mcp-gateway", Settings(data_dir=str(tmp_path)), control_transport=httpx.MockTransport(handler))
         await rt.register_key()
         rt.policy.bundle.sts_keys = [rt.sts.jwk]
         await rt.register_key()
@@ -103,7 +103,7 @@ def test_control_plane_key_is_published_by_gateway(demo):
     """控制面自己签的令牌（读工具清单用），后端要能从网关取到公钥来校验。"""
     st, _ = demo
     assert call(st, "qian.sys", "POST", "/api/servers/erp-mcp/discover").status_code == 200
-    assert len(httpx.get(st.url("mcp") + "/sts/jwks", trust_env=False).json()["keys"]) >= 2
+    assert len(httpx.get(st.url("mcp") + "/sts/jwks", trust_env=False).json()["keys"]) == 1  # 网关和控制面共用一把
 
 
 def test_exchange_and_vault_keep_working_without_control_plane(demo):
@@ -131,8 +131,12 @@ def test_revoke_user_kills_old_tokens_everywhere_but_not_new_login(demo):
     old = st.idp.user("chen.emp", "ticket-agent")
     weather = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "weather.get", "arguments": {"city": "东京"}}}
     assert raw(st, "weather-mcp", weather, old).status_code == 200
-    preview = call(st, "sun.sec", "GET", "/api/identity/impact?kind=user&id=chen.emp").json()
-    assert preview["tasks"] >= 1
+    for _ in range(40):  # 审计记录每隔一小会儿才送到控制面
+        if call(st, "sun.sec", "GET", "/api/identity/impact?kind=user&id=chen.emp").json()["tasks"]:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("吊销前没有列出正在用的任务")
     assert call(st, "sun.sec", "POST", "/api/identity/revoke", json={"kind": "user", "id": "chen.emp", "reason": "令牌可能泄露"}).status_code == 200
     st.sync()
     r = raw(st, "weather-mcp", weather, old)

@@ -397,7 +397,7 @@ def bundle(store, c: Connection) -> Bundle:
         connectors=[Connector(**x) for x in db.all_docs(c, db.connectors)],
         blocked_refs=list(c.execute(select(db.credentials.c.ref).where(db.credentials.c.status != "active")).scalars()),
         revocations=[Revocation(kind=r.kind, id=r.id, since=r.since) for r in c.execute(select(db.revocations))],
-        disabled_users=nhi.disabled_users(c), sts_keys=list(c.execute(select(db.sts_keys.c.jwk)).scalars()),
+        disabled_users=nhi.disabled_users(c), sts_keys=[*c.execute(select(db.signing_keys.c.jwk)).scalars(), *c.execute(select(db.sts_keys.c.jwk)).scalars()],
         shadow=[Rule(**{**v.doc, "version": v.version}) for v in c.execute(select(db.rule_versions).where(db.rule_versions.c.stage.in_(["shadow", "submitted"])).order_by(db.rule_versions.c.rule_id))])
 
 
@@ -559,7 +559,7 @@ def draft_from_alert(store, c: Connection, alert_id: str, handling: str, actor: 
         raise Problem(404, "没有这条告警")
     if handling == "review":
         raise Problem(409, "“人工研判”不是明确的处理结论，先决定放行还是拦截，再存为规则")
-    ev = c.execute(select(db.events.c.payload).where(db.events.c.id == al.event_id)).scalar()
+    ev = c.execute(select(db.events.c.payload).where(db.events.c.trace_id == al.trace_id, db.events.c.id == al.event_id)).scalar()
     ev = json.loads(ev) if ev else {}
     allow = handling == "allow_log"
     reason = f"来自告警 {alert_id}：{al.title}"
@@ -697,6 +697,7 @@ def overview(c: Connection, scope) -> dict:
         "pending_changes": count(select(func.count()).select_from(db.changes).where(db.changes.c.status == "pending")),
         "channels_down": _channels_down(c),
         "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")) if scope.all else 0,
+        "pending_apps": sum(scope.has("apps", a) for a in c.execute(select(db.app_changes.c.app_id)).scalars()),
         "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) if scope.has("servers", s["id"]) for t in s["tools"]),
         "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps) if scope.has("apps", a["id"])],
         "last_by_app": {r[0]: r[1] for r in c.execute(select(d.c.app_id, func.max(d.c.last_ts)).where(*mine).group_by(d.c.app_id)) if r[0]},

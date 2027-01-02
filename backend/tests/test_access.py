@@ -67,7 +67,8 @@ def test_auditor_is_read_only(demo):
 def test_every_endpoint_has_a_function_and_rejects_strangers(demo):
     """新加接口忘了写权限，这里会报出来。"""
     st, _ = demo
-    free = {"/api/meta", "/api/me", "/api/demo/users", "/api/demo/login/{user}", "/api/confirmations/mine", "/api/confirmations/{cid}/decision", "/api/tenants/mine"}
+    free = {"/api/meta", "/api/me", "/api/demo/users", "/api/demo/login/{user}", "/api/confirmations/mine", "/api/confirmations/{cid}/decision", "/api/tenants/mine",
+            "/api/auth/login", "/api/auth/callback", "/api/auth/token", "/api/auth/logout"}
     n = 0
     for r in st.services["control"].app.apps["main"].routes:
         path = getattr(r, "path", "")

@@ -17,10 +17,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from .. import metrics, netcheck
 from ..bench.sandbox import Pool, SandboxError
+from ..bench.service import RemotePool
 from ..common import BodyLimit, now_iso, sha256
 from ..credentials import Credentials, auth_headers
 from ..identity import Identity, IdentityError, TokenVerifier, _iat, is_agent_token, revoked
@@ -29,13 +30,28 @@ from ..policy.models import Agent, App, Connector, Rule, Server, Tool
 from ..settings import Settings
 from ..sts import TokenService
 from ..tenancy import MAIN
-from . import access, access_api, approval_api, approvals, db, identity_api, nhi, service, tenants, unmask
+from . import (
+    access,
+    access_api,
+    approval_api,
+    approvals,
+    db,
+    identity_api,
+    login,
+    nhi,
+    notify,
+    service,
+    signing,
+    tenants,
+    unmask,
+)
 from .service import Problem, admin_event
 from .siem import Forwarder
 
 log = logging.getLogger("aigs.control")
 
 MAX_COUNT, VERIFY_NOW = 10_000, 100_000
+APP_REVIEW = {"upstream_base_url": "模型地址", "on_failure": "检测出故障时", "require_user_token": "员工令牌", "allowed_sources": "来源网段"}
 SECADMIN, CONSOLE_ROLES = access.SECADMIN, set(access.ROLES)
 
 
@@ -122,6 +138,8 @@ def gauges(store):
         if last.get("finished_at"):
             m.CHAIN_OK.labels(t).set(int(last["ok"]))
             m.CHAIN_AT.labels(t).set(datetime.fromisoformat(last["finished_at"]).timestamp())
+        if (room := store.room(c)) is not None:
+            m.ROOM.labels(t).set(room)
         if store.settings.siem_url:
             m.SIEM_LAG.labels(t).set((c.execute(select(func.max(db.events.c.seq))).scalar() or 0) - int(store.get_kv(c, "siem_cursor", "0")))
     for task, (_, mine) in store._held.items():
@@ -137,8 +155,9 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     """一个租户完整的控制面。"""
     store = db.Store(settings)
     service.bootstrap(store)
-    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers, settings.tenant_claim)
-    pool = Pool()
+    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers, settings.tenant_claim,
+                             settings.idp_kinds, settings.idp_user_claims, settings.role_map)
+    pool = RemotePool(settings.sandbox_url, settings.sandbox_token) if settings.sandbox_url else Pool()
     sts = TokenService(settings.sts_issuer, settings.sts_ttl_seconds)
     credentials = Credentials(tenant=settings.tenant)
     gate = {"revision": -1}  # 吊销和禁用名单，策略版本变了才重新算
@@ -153,8 +172,18 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 c.execute(db.sts_keys.insert().values(kid=jwk["kid"], jwk=jwk, seen_at=now_iso()))
                 store.bump(c)
 
+    def reload_keys():
+        with store.write() as c:
+            signing.rotate(store, c, settings.sts_rotate_days)
+        load_keys()
+
+    def load_keys():
+        with store.read() as c:
+            sts.load(signing.shared(c), settings.hash_key)
+
     reload_connectors()
-    publish_key(sts.jwk)
+    reload_keys()
+    store.extend()
     forwarder = Forwarder(store, settings.siem_url, settings.siem_token_env) if settings.siem_url else None
 
     async def find_sensitive(texts: list[str]) -> list[list[dict]]:
@@ -190,6 +219,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 if now != loaded[0]:
                     loaded[0] = now
                     reload_connectors()  # 可能是在别的控制面实例上改的
+                    load_keys()
                 if not await asyncio.to_thread(store.lease, "sweep", 60):
                     continue
                 await asyncio.to_thread(_sweep)
@@ -202,7 +232,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     checked, loaded = [0.0], [-1]
 
     async def hourly():
-        publish_key(sts.jwk)
+        reload_keys()
+        await asyncio.to_thread(store.extend)
         with store.read() as c:
             ids = list(c.execute(select(db.credentials.c.id).where(db.credentials.c.status != "recycled")).scalars())
         for cid in ids:
@@ -210,11 +241,21 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         with store.write() as c:
             nhi.sweep(store, c, settings.orphan_days)
             last = store.last_verify(c)
-        if last.get("finished_at", "") < (datetime.now(UTC) - timedelta(days=1)).isoformat():
-            out = await asyncio.to_thread(store.verify_in_parts)
+        if last.get("finished_at", "") < (datetime.now(UTC) - timedelta(days=1)).isoformat() and not (daily and daily[0].is_alive()):
+            # 量大时要十几分钟，单独跑，不能让审批升级、到期回收跟着等。停机时不等它，下次接着做
+            daily[:] = [threading.Thread(target=verify_daily, daemon=True, name="verify")]
+            daily[0].start()
+
+    daily: list[threading.Thread] = []
+
+    def verify_daily():
+        try:
+            out = store.verify_in_parts()
             if out and not out["ok"]:
                 with store.write() as c:
                     nhi.notice(store, c, "审计记录被改动", "audit-chain", f"每日校验发现第 {out['broken_at']} 条附近的记录被改动或删除过，请立即保全数据库并排查", "high")
+        except Exception:
+            log.exception("审计校验出错")
 
     async def check_credential(cid: str):
         """去凭据产品核对一次：取得到吗、换过没有。值只在内存里算个指纹。"""
@@ -238,10 +279,12 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             unmask.expire(store, c)
             unmask.purge(c)
             access.lapse(c)
+            sso.purge(c)
 
     @asynccontextmanager
     async def lifespan(_):
         reload_connectors()
+        app.state.hourly, app.state.loop = hourly, asyncio.get_running_loop()
         task = asyncio.create_task(sweep())
         app.state.detection = httpx.AsyncClient(
             base_url=settings.detection_url, headers={"X-AIGS-Service": settings.detection_token}, timeout=5, transport=detection_transport)
@@ -262,7 +305,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(BodyLimit)
     app.state.store, app.state.hub, app.state.sweep = store, hub, _sweep
-    app.state.person = lambda authorization: person(authorization)
+    app.state.person, app.state.admits = lambda request: person(request), lambda claims: admits(claims)
 
     @app.exception_handler(Problem)
     async def _problem(_, e: Problem):
@@ -285,15 +328,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         if not hmac.compare_digest(x_aigs_service.encode(), settings.service_token.encode()):
             raise HTTPException(401, "服务令牌不正确")
 
-    async def person(authorization: str = Header("")) -> dict:
-        if not authorization.lower().startswith("bearer "):
-            raise HTTPException(401, "请先登录")
-        try:
-            claims = await verifier.verify(authorization[7:].strip())
-        except IdentityError as e:
-            raise HTTPException(401, str(e)) from e
-        if is_agent_token(claims):
-            raise HTTPException(403, "Agent 身份不能登录控制台")
+    def refresh_gate():
+        """吊销名单和租户的签发方变了，重新读一次。"""
         rev = _revision()
         if gate["revision"] != rev:
             with store.read() as c:
@@ -301,8 +337,26 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 verifier.configure(tenants.info(c))
             gate["revision"] = rev
             met.clear()  # 有人被吊销后重新登录，要马上记下新的登录时间
-        if why := revoked(Identity(path="delegated", user_id=str(claims["sub"]), user_claims=claims, user_iat=_iat(claims)), gate["since"], gate["disabled"]):
+
+    def barred(claims: dict) -> str:
+        return revoked(Identity(path="delegated", user_id=str(claims["sub"]), user_claims=claims, user_iat=_iat(claims)), gate["since"], gate["disabled"])
+
+    async def person(request: Request) -> dict:
+        """页面用会话 Cookie；脚本和对接系统直接带身份系统的令牌。"""
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            try:
+                claims = await verifier.verify(authorization[7:].strip())
+            except IdentityError as e:
+                raise HTTPException(401, str(e)) from e
+            if is_agent_token(claims):
+                raise HTTPException(403, "Agent 身份不能登录控制台")
+        elif not (claims := sso.find(request)):
+            raise HTTPException(401, "请先登录")
+        refresh_gate()
+        if why := barred(claims):
             raise HTTPException(401, why)
+        request.state.claims = claims
         idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
         user = {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"])}
         with store.read() as c:
@@ -318,8 +372,26 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 met[user["id"]] = (time.monotonic(), mark)
         return {**user, "roles": list(acc.roles), "access": acc}
 
+    def admits(claims: dict) -> bool:
+        """集团的租户切换用：同一个人按本租户的编号能不能进来。"""
+        refresh_gate()
+        iss = claims.get("iss", "")
+        return iss in verifier.jwks_by_issuer and not admit(verifier.locate(claims, iss))[0]
+
+    def admit(claims: dict) -> tuple[str, str]:
+        """登录时先看能不能进来，不能进的不建会话。返回（代码, 原因）。"""
+        if why := barred(claims):
+            return "barred", why
+        idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
+        with store.read() as c:
+            acc = access.resolve(c, str(claims["sub"]), idp, settings.tenant == MAIN)
+        return ("", "") if acc.roles or verifier.belongs(claims) else ("tenant", "你的账号不属于这个租户")
+
     met: dict[str, tuple] = {}
     app.state.met = met
+    sso = login.Login(store, settings, verifier)
+    app.state.sso = sso
+    login.register(app, sso, admit, refresh_gate)
 
     def need(fn: str, act: str = "edit", scoped: bool = False):
         """按功能清单判断权限。scoped：这个接口会按 user["scope"] 过滤；没有标的接口，只有全部范围的人能用。"""
@@ -356,8 +428,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         metrics.expose(app, "control", settings.metrics_token, lambda: [gauges(a.state.store) for a in registry.apps.values()])
 
     @app.get("/api/meta")
-    def meta():
-        return {"demo": bool(settings.demo_idp_url), "siem": bool(forwarder)}
+    def meta(request: Request):
+        refresh_gate()
+        return {"demo": bool(settings.demo_idp_url), "sso": sso.enabled, "token": not sso.enabled or settings.token_login, "siem": bool(forwarder),
+                "signed_in": bool(request.headers.get(login.MARK) and sso.find(request))}
 
     if settings.demo_idp_url:
         @app.get("/api/demo/users")
@@ -372,11 +446,11 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             return JSONResponse(r.json(), r.status_code)
 
     @app.get("/api/me")
-    def me(user: dict = Depends(person)):
+    def me(request: Request, user: dict = Depends(person)):
         acc = user["access"]
         with store.read() as c:
             names = {d["id"]: d["name"] for d in db.all_docs(c, db.domains)}
-        return {"id": user["id"], "name": user["name"], "roles": user["roles"], "perms": acc.summary(), "modules": acc.modules,
+        return {"id": user["id"], "name": user["name"], "roles": user["roles"], "perms": acc.summary(), "modules": acc.modules, "note": request.state.claims.get("roles_note", ""),
                 "scopes": {r: None if d is None else sorted(names.get(x, x) for x in d) for r, d in acc.roles.items()}}
 
     # ---------- 总览 ----------
@@ -416,8 +490,9 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     def assets(user: dict = Depends(need("assets", "view", True))):
         with store.read() as c:
             hide, sc = {"key_hash"}, within(c, user)
+            held = {r.app_id: {"values": r.changes, "changes": [[APP_REVIEW[k], _show(v)] for k, v in r.changes.items()], "by": r.by, "by_name": r.by_name, "at": r.at} for r in c.execute(select(db.app_changes))}
             return {
-                "apps": [{**{k: v for k, v in a.items() if k not in hide}, "has_key": bool(a.get("key_hash"))} for a in db.all_docs(c, db.apps) if sc.has("apps", a["id"])],
+                "apps": [{**{k: v for k, v in a.items() if k not in hide}, "has_key": bool(a.get("key_hash")), "waiting": held.get(a["id"])} for a in db.all_docs(c, db.apps) if sc.has("apps", a["id"])],
                 "agents": [a for a in db.all_docs(c, db.agents) if sc.has("agents", a["id"])], "servers": [s for s in db.all_docs(c, db.servers) if sc.has("servers", s["id"])],
                 # 还没登记的不知道归谁，只给全部范围的人看
                 "discovered": [dict(r._mapping) for r in c.execute(select(db.discovered).order_by(db.discovered.c.last_ts.desc()))] if sc.all else [],
@@ -471,6 +546,16 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             if why := netcheck.problem(getattr(doc, where), bool(doc.credential_ref) or getattr(doc, "token_tier", "") == "exchange"):
                 raise Problem(422, why)
 
+    def _weaker(old: dict, doc: App) -> dict:
+        """已经有流量的应用，这几处改动要安全管理员确认：换地址等于把提问发给别人，其余的会放宽检查。"""
+        new, out = doc.model_dump(), {}
+        if not old.get("key_hash"):
+            return out
+        for k, risky in (("upstream_base_url", True), ("on_failure", doc.on_failure == "open"), ("require_user_token", not doc.require_user_token), ("allowed_sources", bool(old.get("allowed_sources")))):
+            if old.get(k) != new[k] and risky:
+                out[k] = new[k]
+        return out
+
     @app.put("/api/apps/{app_id}")
     def put_app(app_id: str, body: dict, user: dict = Depends(need("assets", scoped=True))):
         with store.write() as c:
@@ -479,10 +564,45 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             doc = App(**{**old, **{k: v for k, v in body.items() if k not in ("key_hash", "keep_original_days")}, "id": app_id})
             placed(c, user, "apps", old, doc)
             nhi.check_ref(store, c, doc.credential_ref)
+            if held := _weaker(old, doc):
+                # 先按原来的值继续跑，不影响业务
+                doc = App(**{**doc.model_dump(), **{k: old.get(k, App.model_fields[k].default) for k in held}})
+            waiting = c.execute(select(db.app_changes).where(db.app_changes.c.app_id == app_id)).first()
+            if held and (not waiting or waiting.changes != held):
+                c.execute(delete(db.app_changes).where(db.app_changes.c.app_id == app_id))
+                c.execute(db.app_changes.insert().values(app_id=app_id, changes=held, by=user["id"], by_name=user["name"], at=now_iso()))
+                notify.to_role(store, c, SECADMIN, "有应用的关键设置等待确认", [["应用", f"{app_id} {doc.name}"], ["发起人", user["name"]], ["改动", "、".join(APP_REVIEW[k] for k in held)]], "assets/apps")
+            elif not held and waiting and any(k in body for k in waiting.changes):
+                c.execute(delete(db.app_changes).where(db.app_changes.c.app_id == app_id))  # 改回原样，等于撤回
             db.put_doc(c, db.apps, app_id, doc.model_dump())
             nhi.adopt(store, c, doc.credential_ref, doc.owner, f"{doc.name} 访问模型")
             store.bump(c)
-            admin_event(store, c, user, "app.save", app_id, _diff(old, doc.model_dump()))
+            admin_event(store, c, user, "app.save", app_id, _diff(old, doc.model_dump()) + (f"；等安全管理员确认：{'、'.join(f'{APP_REVIEW[k]}改成 {_show(v)}' for k, v in held.items())}" if held else ""))
+        return {"ok": True, "pending": [APP_REVIEW[k] for k in held]}
+
+    def _show(v) -> str:
+        return {True: "要求", False: "不要求", "open": "放行", "closed": "拒绝"}.get(v, str(v)) if isinstance(v, bool | str) else "、".join(v) or "不限"
+
+    @app.post("/api/apps/{app_id}/review")
+    def review_app(app_id: str, body: Decision, user: dict = Depends(need("admission", scoped=True))):
+        with store.write() as c:
+            within(c, user).need("apps", app_id)
+            row = c.execute(select(db.app_changes).where(db.app_changes.c.app_id == app_id)).first()
+            doc = db.get_doc(c, db.apps, app_id)
+            if not row or not doc:
+                raise Problem(409, "没有等待确认的改动，可能已经处理过")
+            if row.by == user["id"]:
+                raise Problem(403, "不能确认自己提出的改动")
+            if body.approve:
+                new = App(**{**doc, **row.changes})
+                if (url := new.upstream_base_url) and url != doc.get("upstream_base_url") and (why := netcheck.problem(url, bool(new.credential_ref))):
+                    raise Problem(422, why)
+                db.put_doc(c, db.apps, app_id, new.model_dump())
+                store.bump(c)
+            elif len(body.comment.strip()) < 2:
+                raise Problem(422, "请填写驳回的原因")
+            c.execute(delete(db.app_changes).where(db.app_changes.c.app_id == app_id))
+            admin_event(store, c, user, "app.review", app_id, f"{'确认' if body.approve else '驳回'} {row.by_name} 的改动：{'、'.join(f'{APP_REVIEW[k]}改成 {_show(v)}' for k, v in row.changes.items())}。{body.comment}".strip())
         return {"ok": True}
 
     @app.post("/api/apps/{app_id}/key")
@@ -999,6 +1119,11 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             cond.append(e.c.ts < end)
         return cond
 
+    def _order(start: str, end: str) -> tuple:
+        """筛选了时间就按时间排，否则按写入顺序。混着来的话，查几天前的一小时要从最新的一条往回翻几千万条。"""
+        e = db.events
+        return (e.c.ts.desc(), e.c.seq.desc()) if start or end else (e.c.seq.desc(),)
+
     def hidden(user: dict) -> list[str]:
         """这个人不能看的记录类型。"""
         see = user["access"].scope
@@ -1021,8 +1146,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             total = c.execute(select(func.count()).select_from(select(db.events.c.seq).where(*cond).limit(MAX_COUNT + 1).subquery())).scalar()
             if before:
                 cond.append(db.events.c.seq < before)
-            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(db.events.c.seq.desc()).offset(offset).limit(limit)).all()
-        return {"total": min(total, MAX_COUNT), "more": total > MAX_COUNT, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
+            else:
+                before = (c.execute(select(func.max(db.events.c.seq))).scalar() or 0) + 1
+            rows = c.execute(select(db.events.c.seq, db.events.c.payload).where(*cond).order_by(*_order(start, end)).offset(offset).limit(limit)).all()
+        return {"total": min(total, MAX_COUNT), "more": total > MAX_COUNT, "before": before, "items": [{"seq": r.seq, **json.loads(r.payload)} for r in rows]}
 
     @app.get("/api/events.csv")
     def events_csv(
@@ -1033,7 +1160,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 "rule_name", "args_summary", "excerpt", "content_hash", "detail"]
         with store.read() as c:
             cond += within(c, user).cond(db.events)
-            rows = [json.loads(x) for x in c.execute(select(db.events.c.payload).where(db.events.c.event_type.not_in(["admin", "unmask"]), *cond).order_by(db.events.c.seq.desc()).limit(50_000)).scalars()]
+            rows = [json.loads(x) for x in c.execute(select(db.events.c.payload).where(db.events.c.event_type.not_in(["admin", "unmask"]), *cond).order_by(*_order(start, end)).limit(50_000)).scalars()]
         with store.write() as c:
             admin_event(store, c, user, "export", "events", f"导出审计记录 {len(rows)} 行（已脱敏）")
         return _csv(["时间(UTC)", "链路编号", "检查点", "应用", "Agent", "用户", "部门", "身份路径", "MCP 服务", "工具", "判定", "实际结果", "模式", "规则", "参数摘要", "片段", "原文哈希", "说明"],
@@ -1097,7 +1224,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 c.execute(db.heartbeats.insert().values(component=component[:32], ts=now_iso(), revision=revision))
             if int(store.get_kv(c, "revision", "0")) == revision:
                 return Response(status_code=204)
-            return service.bundle(store, c)
+            out = service.bundle(store, c)
+            if key == "mcp-gateway":
+                out.signing = signing.shared(c)
+            return out
 
     if settings.tenant == MAIN:
         @app.get("/internal/tenants", dependencies=[Depends(internal)])

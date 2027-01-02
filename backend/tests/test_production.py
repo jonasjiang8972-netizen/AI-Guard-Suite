@@ -301,9 +301,9 @@ def test_old_sqlite_data_is_upgraded_in_place(tmp_path):
     service.ingest(a, [event(), event(checkpoint="C3"), event(user_id="", agent_id="solo")])
     a.engine.dispose()
     with sqlite3.connect(tmp_path / "control.db") as c:
-        for t in ("schema_version", "event_daily", "user_daily", "leases", "tenants", "access_requests"):
+        for t in ("schema_version", "event_daily", "user_daily", "leases", "tenants", "access_requests", "sessions", "signing_keys", "app_changes", "chain_marks"):
             c.execute(f"drop table {t}")
-        for (name,) in c.execute("select name from sqlite_master where name like 'ix_events_%_seq'").fetchall():
+        for (name,) in c.execute("select name from sqlite_master where name like 'ix_events_%_seq' or name like 'ix_events_%_rare'").fetchall():
             c.execute(f"drop index {name}")
         c.execute("create index ix_events_filter on events(app_id, agent_id, ts)")
         c.execute("create index ix_events_event_type on events(event_type)")
@@ -569,3 +569,131 @@ async def test_uploads_are_split_by_size(tmp_path):
             a.emit(event_type="checkpoint", checkpoint="C1", original={"data": "x" * 100_000})
         await a.flush(final=final)
     assert a.spooled == 0 and not a.queue and len(sizes) == 10 and max(sizes) <= BATCH_BYTES + 1000
+
+
+# ---------- 审计表分区和分段校验 ----------
+
+def parts(store):
+    with store.read() as c:
+        return c.exec_driver_sql(f'select no, lo, hi from "{store.schema}".event_parts order by no').all()
+
+
+@pytest.mark.skipif(not PG, reason="分区只在 PostgreSQL 上用")
+def test_partitions_grow_and_shrink(tmp_path, monkeypatch):
+    """写到下一段时自动接上；归档后空段整段删掉；控制面的账号删不掉还有数据的段。"""
+    from sqlalchemy import text
+    monkeypatch.setattr(db, "PARTITION", 100)
+    a = db.Store(replace(Settings(), data_dir=str(tmp_path), db_url=new_db()))
+    service.bootstrap(a)
+    old = "2026-01-01T00:00:00.000+00:00"
+    for _ in range(7):
+        service.ingest(a, [event(ts=old) for _ in range(50)])
+        a.extend()
+    service.ingest(a, [event() for _ in range(30)])
+    with a.read() as c:
+        last = c.execute(select(func.max(db.events.c.seq))).scalar()
+        assert a.verify_chain(c)["ok"] and a.room(c) >= 100
+    n = len(parts(a))
+    assert n >= 5 and a.extend() == 0
+    with a.write() as c:
+        assert a.drop_empty(c, last) == 0  # 还有数据，一段都不删
+    made = archive.run(a, 180, tmp_path / "out", part=90)
+    assert sum(x["count"] for x in made) >= 350 and len(parts(a)) < n
+    with a.read() as c:
+        assert a.verify_chain(c)["ok"]
+        # 同一条重复上报，即使原来那条在更早的段里，也不会重复
+        one = json.loads(c.execute(select(db.events.c.payload).order_by(db.events.c.seq.desc())).scalar())
+    for _ in range(4):
+        service.ingest(a, [event() for _ in range(50)])
+        a.extend()
+    assert service.ingest(a, [one]) == 0
+    with a.read() as c:
+        plan = "\n".join(x[0] for x in c.execute(text(f'explain select seq from "{a.schema}".events where seq > {last} order by seq limit 5')))
+        assert "events_p1 " not in plan  # 只看用得到的段
+
+
+def test_marks_make_daily_checks_cheap(twins, monkeypatch):
+    """校验过的记下位置，第二天只查新的和一部分旧的；旧记录被改，轮到时查得出来。"""
+    monkeypatch.setattr(db, "MARK", 5000)
+    a, b = twins
+    for _ in range(3):
+        service.ingest(a, [event() for _ in range(5000)])
+    first = a.verify_in_parts()
+    assert first["ok"] and first["checked"] >= 15000
+    with a.read() as c:
+        marks = a.marks(c)
+    assert len(marks) == 3
+    service.ingest(a, [event() for _ in range(10)])
+    second = a.verify_in_parts()
+    assert second["ok"] and second["fresh"] < 5000 and second["again"] == 5000 and second["checked"] == first["checked"] + 10
+    # 改最早没重查的一段
+    with a.write() as c:
+        c.execute(update(db.events).where(db.events.c.seq == marks[1]["start"] + 7).values(user_id="别人"))
+    a.release()
+    bad = [b.verify_in_parts() for _ in range(3)]
+    assert any(x["broken_at"] == marks[1]["start"] + 7 for x in bad)
+    # 伪造校验记录没有用：签名不对就从那里开始重查
+    with a.write() as c:
+        c.execute(update(db.chain_marks).values(checked_at="2099-01-01"))
+    with a.read() as c:
+        assert a.marks(c) == []
+    b.release()
+    assert a.verify_in_parts()["broken_at"] == marks[1]["start"] + 7
+
+
+def test_archiving_in_the_middle_of_a_mark(twins, tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "MARK", 5000)
+    a, _ = twins
+    service.ingest(a, [event(ts="2026-01-01T00:00:00.000+00:00") for _ in range(7000)])
+    service.ingest(a, [event() for _ in range(8100)])
+    assert a.verify_in_parts()["ok"]
+    a.release()
+    archive.run(a, 180, tmp_path / "out")
+    a.release()
+    with a.read() as c:
+        marks = a.marks(c)
+    assert len(marks) == 2 and marks[0]["n"] < 5000
+    out = a.verify_in_parts(again=1)
+    assert out["ok"] and out["again"] == sum(m["n"] for m in marks) and out["fresh"] < 5000
+
+
+def test_full_verification_from_the_command_line(tmp_path, monkeypatch, capsys):
+    from aigs.control import verify
+    monkeypatch.setattr(db, "MARK", 5000)
+    monkeypatch.setenv("AIGS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AIGS_DB_URL", new_db())
+    monkeypatch.setenv("AIGS_AUTO_MIGRATE", "true")
+    a = db.Store(Settings())
+    service.bootstrap(a)
+    service.ingest(a, [event() for _ in range(12_000)])
+    assert verify.main(["--jobs", "2"]) == 0 and "完整，12" in capsys.readouterr().out
+    with a.write() as c:
+        seq = c.execute(select(func.min(db.events.c.seq))).scalar() + 3000
+        c.execute(update(db.events).where(db.events.c.seq == seq).values(app_id="别的应用"))
+    assert verify.main([]) == 1 and f"第 {seq} 条" in capsys.readouterr().out
+
+
+def test_daily_check_runs_beside_other_background_work(demo):
+    """每日校验在单独的线程里做，审计被改动时发出提醒。"""
+    import time
+    st, _ = demo
+    app = st.services["control"].app.apps["main"]
+    store = app.state.store
+    with store.write() as c:
+        store.set_kv(c, "verify", "{}")
+        row = c.execute(select(db.events.c.seq, db.events.c.decision).where(db.events.c.event_type == "checkpoint").limit(1)).first()
+        seq, real = row
+        c.execute(update(db.events).where(db.events.c.seq == seq).values(decision="改过"))
+    try:
+        asyncio.run_coroutine_threadsafe(app.state.hourly(), app.state.loop).result(20)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with store.read() as c:
+                if c.execute(select(db.alerts.c.id).where(db.alerts.c.title == "审计记录被改动")).first():
+                    return
+            time.sleep(0.1)
+        raise AssertionError("没有提醒")
+    finally:
+        with store.write() as c:
+            c.execute(update(db.events).where(db.events.c.seq == seq).values(decision=real))
+            store.set_kv(c, "verify", "{}")

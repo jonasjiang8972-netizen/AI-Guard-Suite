@@ -59,7 +59,7 @@ def upgrade(store) -> tuple[str, str]:
         if store.pg and (role := os.environ.get("AIGS_DB_APP_ROLE", "")):
             # 控制面平时用的账号：只能读写这个租户的表，不能建表、改表
             q, where = c.dialect.identifier_preparer.quote, store.schema or "public"
-            for sql in ("usage on schema {s}", "select, insert, update, delete on all tables in schema {s}", "usage, select on all sequences in schema {s}"):
+            for sql in ("usage on schema {s}", "select, insert, update, delete on all tables in schema {s}", "usage, select on all sequences in schema {s}", "execute on all functions in schema {s}"):
                 c.execute(text(f"grant {sql.format(s=q(where))} to {q(role)}"))
         return before, current(c, store.schema)
 
@@ -87,6 +87,8 @@ def copy(source_url: str, store) -> int:
             raise SystemExit("源库不是最新版本，请先用新版本的程序打开一次，或对它执行迁移")
         if b.execute(select(func.count()).select_from(db.events)).scalar():
             raise SystemExit("目标库里已经有数据，停止搬迁")
+        if store.pg:
+            b.execute(text(f"select {store._fn('aigs_extend_events')}(:n)"), {"n": a.execute(select(func.max(db.events.c.seq))).scalar() or 0})
         for t in db.md.sorted_tables:
             b.execute(t.delete())
             rows = a.execution_options(stream_results=True).execute(select(t))

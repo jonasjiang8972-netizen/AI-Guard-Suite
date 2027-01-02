@@ -43,6 +43,15 @@ def check(path: Path, hash_key: str) -> dict:
     return head
 
 
+def _trim(store, c, last: int, prev: str):
+    """归档走的那部分，校验记录也去掉；切在一段中间时，剩下的半段按新的起点重新记。"""
+    t, keep = db.chain_marks, next((m for m in store.marks(c) if m["seq"] > last), None)
+    c.execute(delete(t).where(t.c.seq <= last))
+    if keep and keep["start"] < last:
+        n = c.execute(select(func.count()).select_from(db.events).where(db.events.c.seq > last, db.events.c.seq <= keep["seq"])).scalar()
+        store.put_mark(c, {**keep, "start": last, "start_hash": prev, "n": n})
+
+
 def run(store, days: int, out: Path, part: int = PART) -> list[dict]:
     """返回这次写出的清单。每份写完、校验过，才从库里删。"""
     out.mkdir(parents=True, exist_ok=True)
@@ -82,7 +91,9 @@ def run(store, days: int, out: Path, part: int = PART) -> list[dict]:
             gone = c.execute(delete(e).where(e.c.seq <= last)).rowcount
             if gone != n:
                 raise RuntimeError(f"要删 {n} 条，实际是 {gone} 条，已撤销")
+            _trim(store, c, last, prev)
             store.set_kv(c, "chain_anchor", prev)
+            store.drop_empty(c, last)
             store.set_kv(c, "chain_count", str(int(store.get_kv(c, "chain_count", "0")) - n))
             c.execute(delete(db.rule_hits).where(db.rule_hits.c.ts < cutoff))
             admin_event(store, c, SYSTEM, "audit.archive", name, f"归档 {n} 条（{span[0][:10]} 到 {span[1][:10]}）并从在线库删除")

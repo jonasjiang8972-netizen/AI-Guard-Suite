@@ -1,7 +1,7 @@
 """角色与授权的接口（前端 PRD P-11、P-12、P-14）：角色分配、权限分派、商用设置、资源域、脱敏项、双人授权和查看原文。"""
 from datetime import datetime
 
-from fastapi import Depends, Header, Response
+from fastapi import Depends, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 
@@ -187,9 +187,9 @@ def register(app, store, settings, need, person, within, credentials, registry):
         return {"ok": True}
 
     @app.get("/api/tenants/mine")
-    async def my_tenants(authorization: str = Header(""), user: dict = Depends(person)):
+    def my_tenants(request: Request, user: dict = Depends(person)):
         """页面顶部的租户切换：这个人能进哪些租户。"""
-        return {"now": store.tenant, "items": await registry.mine(authorization)}
+        return {"now": store.tenant, "items": registry.mine(request.state.claims)}
 
     # ---------- 商用设置 ----------
 

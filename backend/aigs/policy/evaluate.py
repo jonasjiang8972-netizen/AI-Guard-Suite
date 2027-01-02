@@ -22,6 +22,8 @@ class Ctx:
     destination: str = ""
     claims: dict = field(default_factory=dict)
     path: str = ""
+    # 检查模型输出时，它回答的提问，只给检测模型参考
+    prompt: str = ""
 
 
 def _in(wanted: list[str], value: str) -> bool:

@@ -264,10 +264,18 @@ class Runtime:
         self.credentials = self.policy.credentials
         self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
         self.sts_registered = float("-inf")
-        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers, s.tenant_claim)
-        self.policy.on_load = lambda b: self.verifier.configure(b.tenant)
+        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers, s.tenant_claim,
+                             s.idp_kinds, s.idp_user_claims, s.role_map)
+        self.policy.on_load = self._loaded
         self.policy.on_load(self.policy.bundle)
         self._tasks: list[asyncio.Task] = []
+
+    def _loaded(self, b: Bundle):
+        self.verifier.configure(b.tenant)
+        try:
+            self.sts.load(b.signing, self.settings.hash_key)
+        except ValueError:
+            log.error("签名密钥解不开，网关和控制面的 AIGS_HASH_KEY 不一致")
 
     def app_for_key(self, key: str) -> App | None:
         return self.policy.apps_by_key.get(sha256(key)) if key else None
@@ -276,7 +284,9 @@ class Runtime:
         return revoked(ident, self.policy.revocations, self.policy.disabled)
 
     async def register_key(self):
-        """把本实例的令牌公钥交给控制面汇总，这样后端从任何一个网关都能取到全部公钥。"""
+        """控制面还是旧版本、没有共用密钥时，用自己的密钥，并把公钥交给控制面汇总。升级完成后不再走这里。"""
+        if self.sts.shared or self.policy.component != "mcp-gateway":
+            return
         known = any(k.get("kid") == self.sts.kid for k in self.policy.bundle.sts_keys)
         # 控制面清掉 7 天没续期的公钥，所以在册也要每小时续一次
         if known and time.monotonic() - self.sts_registered < 3600:
@@ -288,6 +298,8 @@ class Runtime:
             self.sts_registered = float("-inf")
 
     def jwks(self) -> dict:
+        if self.sts.shared:
+            return {"keys": self.policy.bundle.sts_keys}
         return {"keys": [self.sts.jwk, *(k for k in self.policy.bundle.sts_keys if k.get("kid") != self.sts.kid)]}
 
     async def start(self):

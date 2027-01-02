@@ -12,6 +12,14 @@ def _need(name: str) -> str:
     return value
 
 
+def _secret(name: str, suffix: str = "") -> str:
+    """密钥类配置可以放在文件里：变量名中间加 _FILE，值是路径。"""
+    if path := os.environ.get(f"{name}_FILE{suffix}", ""):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    return os.environ.get(f"{name}{suffix}", "")
+
+
 @dataclass(frozen=True)
 class Settings:
     # 数据面与控制面之间的共享令牌
@@ -22,6 +30,9 @@ class Settings:
     detection_token: str = ""
     control_url: str = field(default_factory=lambda: os.environ.get("AIGS_CONTROL_URL", "http://127.0.0.1:8080"))
     detection_url: str = field(default_factory=lambda: os.environ.get("AIGS_DETECTION_URL", "http://127.0.0.1:8083"))
+    # 沙箱服务的地址。不填就在控制面里用子进程跑，只适合试用
+    sandbox_url: str = field(default_factory=lambda: os.environ.get("AIGS_SANDBOX_URL", ""))
+    sandbox_token: str = field(default_factory=lambda: _secret("AIGS_SANDBOX_TOKEN"), repr=False)
     data_dir: str = field(default_factory=lambda: os.environ.get("AIGS_DATA_DIR", "./data"))
     db_url: str = field(default_factory=lambda: os.environ.get("AIGS_DB_URL", ""))
 
@@ -31,11 +42,29 @@ class Settings:
     idp_audience: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_AUDIENCE", "aigs"))
     # 哪些签发方给的控制台角色算数，逗号分隔。不填只认第一个
     console_issuers: str = field(default_factory=lambda: os.environ.get("AIGS_CONSOLE_ISSUERS", ""))
+    # 控制台统一登录（OIDC 授权码加 PKCE）。client_id 和 console_url 都配置了才启用；签发方用上面的第一个
+    oidc_client_id: str = field(default_factory=lambda: os.environ.get("AIGS_OIDC_CLIENT_ID", ""))
+    oidc_client_secret: str = field(default_factory=lambda: _secret("AIGS_OIDC_CLIENT_SECRET"), repr=False)
+    oidc_scopes: str = field(default_factory=lambda: os.environ.get("AIGS_OIDC_SCOPES", "openid profile email"))
+    # 默认是签发方地址加 /.well-known/openid-configuration
+    oidc_discovery_url: str = field(default_factory=lambda: os.environ.get("AIGS_OIDC_DISCOVERY_URL", ""))
+    # 启用统一登录后，还允许粘贴令牌登录。只在身份系统出故障、要应急时打开
+    token_login: bool = field(default_factory=lambda: os.environ.get("AIGS_TOKEN_LOGIN", "").lower() == "true")
+    session_hours: float = field(default_factory=lambda: float(os.environ.get("AIGS_SESSION_HOURS", "8")))
+    session_idle_minutes: float = field(default_factory=lambda: float(os.environ.get("AIGS_SESSION_IDLE_MINUTES", "30")))
+    # 每个签发方是哪种身份系统：entra、keycloak、okta、generic。不写就按地址判断
+    idp_kinds: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_KINDS", ""))
+    # 员工编号用哪个字段。不写时 Entra ID 用 oid，其余用 sub
+    idp_user_claims: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_USER_CLAIMS", ""))
+    # 客户的角色或组名和我们的对应关系，JSON，例如 {"安全管理员组": "secadmin"}
+    role_map: str = field(default_factory=lambda: os.environ.get("AIGS_ROLE_MAP", ""))
     roles_claim: str = field(default_factory=lambda: os.environ.get("AIGS_ROLES_CLAIM", "roles"))
 
     # 平台令牌服务。后端用 issuer 和 MCP 网关的 /sts/jwks 校验子令牌
     sts_issuer: str = field(default_factory=lambda: os.environ.get("AIGS_STS_ISSUER", "https://aigs.internal/sts"))
     sts_ttl_seconds: int = field(default_factory=lambda: int(os.environ.get("AIGS_STS_TTL_SECONDS", "120")))
+    # 签名密钥多少天换一把
+    sts_rotate_days: int = field(default_factory=lambda: max(int(os.environ.get("AIGS_STS_ROTATE_DAYS", "30")), 2))
     # 身份系统推送员工状态（SCIM）时用的令牌，留空则不开放这个接口
     scim_token: str = field(default_factory=lambda: os.environ.get("AIGS_SCIM_TOKEN", ""))
     # 多少天没有调用算孤儿身份
@@ -69,6 +98,7 @@ class Settings:
     # 仅演示用：控制台显示演示账号登录入口。生产环境不要设置
     demo_idp_url: str = field(default_factory=lambda: os.environ.get("AIGS_DEMO_IDP_URL", ""))
 
+    own_client: bool = False
     # 哪个租户。主租户是集团自己
     tenant: str = "main"
     # 令牌里写着员工属于哪个租户的字段，可以是一个或多个
@@ -82,8 +112,10 @@ class Settings:
             return self
         name = tenant.upper().replace("-", "_")
         own = lambda key: os.environ.get(f"{key}_{name}", "")  # noqa: E731
+        # 租户有自己的登录客户端就用自己的；没有时和集团共用一个，前提是用同一个身份系统（见 login.py）
+        client = {"oidc_client_id": own("AIGS_OIDC_CLIENT_ID"), "oidc_client_secret": _secret("AIGS_OIDC_CLIENT_SECRET", f"_{name}"), "oidc_discovery_url": own("AIGS_OIDC_DISCOVERY_URL"), "own_client": True} if own("AIGS_OIDC_CLIENT_ID") else {}
         return replace(
-            self, tenant=tenant, hash_key=tenant_key(self.hash_key, tenant), data_dir=os.path.join(self.data_dir, "tenants", tenant), control_url=f"{self.control_url.rstrip('/')}/t/{tenant}",
+            self, **client, tenant=tenant, hash_key=tenant_key(self.hash_key, tenant), data_dir=os.path.join(self.data_dir, "tenants", tenant), control_url=f"{self.control_url.rstrip('/')}/t/{tenant}",
             sts_issuer=f"{self.sts_issuer.rstrip('/')}/t/{tenant}", console_url=f"{self.console_url}/t/{tenant}" if self.console_url else "", scim_token=own("AIGS_SCIM_TOKEN"),
             original_key_ref=own("AIGS_ORIGINAL_KEY_REF"), siem_url=own("AIGS_SIEM_URL") or self.siem_url, siem_token_env=f"AIGS_SIEM_TOKEN_{name}" if own("AIGS_SIEM_URL") else self.siem_token_env)
 

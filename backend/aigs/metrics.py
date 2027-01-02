@@ -28,6 +28,7 @@ ALERTS = Gauge("aigs_open_alerts", "未处理的告警", ["tenant", "risk"], **_
 PENDING = Gauge("aigs_pending", "等人处理的事", ["tenant", "kind"], **_kw)
 CHAIN_OK = Gauge("aigs_audit_chain_ok", "最近一次审计链校验是否通过", ["tenant"], **_kw)
 CHAIN_AT = Gauge("aigs_audit_chain_verified_timestamp", "最近一次审计链校验完成的时间", ["tenant"], **_kw)
+ROOM = Gauge("aigs_audit_partition_room", "现有的审计分区还能写多少条", ["tenant"], **_kw)
 SIEM_LAG = Gauge("aigs_siem_lag_events", "还没转发给 SIEM 的条数", ["tenant"], **_kw)
 DELIVERIES = Gauge("aigs_deliveries", "待发和发送失败的卡片、邮件", ["tenant", "status"], **_kw)
 LEADER = Gauge("aigs_lease_held", "这个实例是否在做某项后台任务", ["tenant", "task"], **_kw)
