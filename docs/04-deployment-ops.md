@@ -193,6 +193,41 @@
 
 世纪互联运营的 Entra ID 地址不同，是 `login.partner.microsoftonline.cn`，也能自动认出来。
 
+**其他中国和日本常见的系统（2027-01-02）：**
+
+| 系统 | 怎么接 | 核对到什么程度 |
+| --- | --- | --- |
+| 阿里云 IDaaS（EIAM） | 标准 OIDC，按通用方式配 | [公开文档](https://help.aliyun.com/zh/idaas/eiam/user-guide/description-of-eiam-s-support-for-oidc-and-oauth-2-0-protocols)写明支持配置发现和 PKCE |
+| Authing | 标准 OIDC；自己能接飞书、钉钉、企业微信当登录源 | 看过[公开文档](https://docs.authing.cn) |
+| LINE WORKS | 标准 OIDC。签发方对所有企业都是 `https://auth.worksmobile.com`，配置地址里才有企业编号，所以要设 `AIGS_OIDC_DISCOVERY_URL`；没有角色字段，角色在控制台分配 | 看过[公开文档](https://developers.worksmobile.com/jp/docs/auth-oidc) |
+| Okta、OneLogin | 标准 OIDC。Okta 能自动认出来 | Okta 有测试；OneLogin 没有查 |
+| GMO トラスト・ログイン、CloudGate UNO、HENNGE One、Gluegent Gate、SeciossLink、IIJ ID 等 | 先用下面的命令检查。只支持 SAML 的，中间放一个 Keycloak 转成 OIDC | 没有核对各家的 OIDC 细节 |
+| 飞书、Lark、钉钉、企业微信 | 没有标准 OIDC。控制台登录用自带的适配器，见下 | 接口按公开文档写，用模拟服务测过，没有接真实企业 |
+
+**对接前先检查：**
+
+```bash
+python -m aigs.idpcheck https://签发方 --token-file 员工令牌.txt --agent-token-file Agent令牌.txt
+```
+
+它会说明能不能接、差什么、该写哪些配置。不需要密钥，也不会打印令牌内容。配置地址不在签发方下面的，加 `--discovery`。
+
+**用飞书、Lark、钉钉、企业微信登录控制台：**
+
+| 变量 | 填什么 |
+| --- | --- |
+| `AIGS_LOGIN_KIND` | `feishu`、`lark`、`dingtalk` 或 `wecom` |
+| `AIGS_LOGIN_CORP` | 企业编号：飞书的 tenant_key，钉钉和企业微信的 CorpId。别的企业的人进不来 |
+| `AIGS_OIDC_CLIENT_ID`、`AIGS_OIDC_CLIENT_SECRET` | 应用编号和密钥。企业微信不填编号 |
+| `AIGS_LOGIN_AGENT` | 只有企业微信要：应用的 AgentId |
+| `AIGS_LOGIN_ROLES` | 第一批管理员，例如 `{"zhang.san":"superadmin","li.si":"auditor"}`。其余的人登录后在控制台分配 |
+| `AIGS_LOGIN_USER_FIELD` | 拿哪个字段当员工编号，默认是企业内的 userid。要和网关收到的员工令牌里的 `sub` 一致，否则“待我确认”里看不到自己的操作 |
+
+- **应用权限：** 飞书要能读 user_id；钉钉要能按 unionId 查通讯录；企业微信要把控制台域名设为可信域名，并把管理员加入可见范围。
+- **网关不认这几家的令牌：** 员工经网关调用时，要有标准 OIDC 的令牌。只有飞书或钉钉的企业，中间放一个阿里云 IDaaS、Authing 或 Keycloak，控制台也可以一起走它，就不用上面的适配器。
+- **服务商账号不能这样登录：** 这几家不告诉我们有没有用多因素认证。
+- **子公司不沿用集团的应用：** 每个租户加自己的后缀单独配，例如 `AIGS_LOGIN_KIND_EAST`。
+
 以上按各家公开文档写成测试，没有接真实系统联调过。定下来用哪家之后，第一步是拿真实令牌核对上面的字段。
 
 **登录失败时：** 页面只显示大致原因，详细原因在控制面日志里搜 `aigs.login`。常见的是回调地址没登记、签发方和 `AIGS_IDP_ISSUERS` 差一个斜杠、令牌里没有角色。

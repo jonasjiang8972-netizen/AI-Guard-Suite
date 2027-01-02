@@ -2,7 +2,7 @@
 # 对外只开放控制台（8080）和两个网关（8081、8082），检测引擎只在内部网络。TLS 由客户现有负载均衡终结。
 x-service: &service
   build: { context: .., dockerfile: deploy/Dockerfile }
-  image: aigs:0.4.0
+  image: aigs:0.5.0
   env_file: .env
   restart: unless-stopped
   read_only: true

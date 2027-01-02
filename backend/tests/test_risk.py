@@ -102,8 +102,8 @@ def test_fixed_finding_is_retested_and_regression_is_noticed(demo):
         time.sleep(0.2)
     assert next(x for x in d["items"] if x["id"] == left["id"])["status"] == "failed" and not d["queue"]
     with store.read() as c:
-        a = c.execute(select(db.alerts).where(db.alerts.c.title == "修好的红队问题又出现了")).first()
-    assert a and a.agent_id == "ticket-agent" and a.risk == "high"
+        a = c.execute(select(db.alerts).where(db.alerts.c.title == "修好的红队问题又出现了", db.alerts.c.agent_id == "ticket-agent")).first()
+    assert a and a.risk == "high"
     assert any("规则" in x["reason"] for x in d["runs"])
 
 
