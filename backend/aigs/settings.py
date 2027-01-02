@@ -111,6 +111,12 @@ class Settings:
     # 读过外部内容之后多少分钟内，外发和高风险操作要多一道确认
     taint_minutes: int = field(default_factory=lambda: int(os.environ.get("AIGS_TAINT_MINUTES", "30")))
 
+    # 入口校验过客户端证书，并把证书（转义过的 PEM）放在 X-AIGS-Client-Cert 里。入口没有这样配时不要打开，否则谁都能伪造这个头
+    trust_client_cert: bool = field(default_factory=lambda: os.environ.get("AIGS_TRUST_CLIENT_CERT", "").lower() == "true")
+    # 事件推到客户的 SOAR 或工单系统（OCSF 格式），带签名
+    ticket_url: str = field(default_factory=lambda: os.environ.get("AIGS_TICKET_URL", ""))
+    ticket_secret: str = field(default_factory=lambda: _secret("AIGS_TICKET_SECRET"), repr=False)
+
     own_client: bool = False
     # 哪个租户。主租户是集团自己
     tenant: str = "main"
@@ -137,7 +143,7 @@ class Settings:
         im["login_kind"] = im["login_kind"] or "oidc"
         return replace(
             self, **client, **im, tenant=tenant, hash_key=tenant_key(self.hash_key, tenant), data_dir=os.path.join(self.data_dir, "tenants", tenant), control_url=f"{self.control_url.rstrip('/')}/t/{tenant}",
-            sts_issuer=f"{self.sts_issuer.rstrip('/')}/t/{tenant}", console_url=f"{self.console_url}/t/{tenant}" if self.console_url else "", scim_token=own("AIGS_SCIM_TOKEN"),
+            sts_issuer=f"{self.sts_issuer.rstrip('/')}/t/{tenant}", console_url=f"{self.console_url}/t/{tenant}" if self.console_url else "", scim_token=own("AIGS_SCIM_TOKEN"), ticket_url=own("AIGS_TICKET_URL"), ticket_secret=_secret("AIGS_TICKET_SECRET", f"_{name}"),
             original_key_ref=own("AIGS_ORIGINAL_KEY_REF"), siem_url=own("AIGS_SIEM_URL") or self.siem_url, siem_token_env=f"AIGS_SIEM_TOKEN_{name}" if own("AIGS_SIEM_URL") else self.siem_token_env)
 
     def __post_init__(self):

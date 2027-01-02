@@ -78,7 +78,7 @@ class TokenVerifier:
         return claims.get("iss") in (t.get("issuers") or [])
 
     async def _key(self, issuer: str, kid: str):
-        fetched, keys = self._keys.get(issuer, (0.0, {}))
+        fetched, keys = self._keys.get(issuer, (float("-inf"), {}))  # 机器刚启动时 monotonic 也很小，不能拿 0 当“很久以前”
         # 遇到没见过的 kid 说明 IdP 换了密钥，立即重取；用 10 秒间隔防止伪造 kid 打爆 IdP
         if kid not in keys and time.monotonic() - fetched > 10 or time.monotonic() - fetched > 3600:
             try:

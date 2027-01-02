@@ -197,6 +197,7 @@ BUILTIN = {
     "c0.unknown-source": "Agent 令牌从登记网段之外使用", "c2.default-deny": "调用没有授权的工具", "c2.shadow-agent": "不带任何身份的调用",
     "c2.dangerous-args": "参数里夹带命令行选项", "c2.tainted-outbound": "读过外部内容之后往外发", "c2.call-limit": "一次任务里调用次数超过上限",
     "c2.loop": "用同样的参数反复调用", "c2.read-then-send": "读过好几个系统之后往外发",
+    "c1.language": "用没有语言包的语言提问", "c2.partner-input": "外部方传来带注入的参数", "c4.file-metadata": "把重要文件发给外部",
 }
 
 

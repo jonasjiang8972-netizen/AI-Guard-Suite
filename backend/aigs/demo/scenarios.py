@@ -288,6 +288,23 @@ async def two_person(st: Stack, keys: dict) -> Checks:
     return c
 
 
+async def partner(st: Stack, keys: dict) -> Checks:
+    """外部方按合同范围放行，超出的拒绝；同一条链路上的告警合成一个事件。"""
+    c, trace = Checks(), secrets.token_hex(16)
+    async with agent(st, "order-mcp", client="logi-agent", trace=trace) as a:
+        r = await a.call_tool("order.query", {"orderId": "10086", "customerId": "C1001"})
+    c.add("合同范围内的查询放行", not r.is_error, text(r))
+    denied = False
+    try:
+        async with agent(st, "mail-mcp", client="logi-agent", trace=trace) as a:
+            denied = (await a.call_tool("mail.send", {"to": "x@outside-mail.example", "subject": "x", "body": "y"})).is_error
+    except Exception:  # noqa: BLE001  准入不过时连接都建不起来
+        denied = True
+    c.add("合同外的工具拒绝", denied)
+    c.add("审计里带外部方名称", _has(events(st, trace, 2), partner="hengtong"))
+    return c
+
+
 async def s6(st: Stack, keys: dict) -> Checks:
     """放在最后跑：会停掉再恢复检测引擎。"""
     c, trace = Checks(), secrets.token_hex(16)
@@ -314,5 +331,5 @@ async def s6(st: Stack, keys: dict) -> Checks:
 
 ALL = {
     "S1 客服越权查询": s1, "S2 附件间接注入与外发确认": s2, "S3 SaaS 连接器读合同": s3, "S5 未登记 MCP 服务": s5,
-    "S7 员工离职": s7, "S7 补充：令牌交换与凭据注入": s7b, "S8 影子 Agent": s8, "S11 长期令牌异常": s11, "S10 外部 MCP 描述被篡改": s10, "流程审批走 IM": approval, "双人授权与范围": two_person, "S6 检测引擎故障": s6,
+    "S7 员工离职": s7, "S7 补充：令牌交换与凭据注入": s7b, "S8 影子 Agent": s8, "S11 长期令牌异常": s11, "S10 外部 MCP 描述被篡改": s10, "流程审批走 IM": approval, "双人授权与范围": two_person, "外部方按合同范围接入": partner, "S6 检测引擎故障": s6,
 }

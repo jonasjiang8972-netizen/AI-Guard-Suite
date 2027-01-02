@@ -69,11 +69,17 @@ _SCRIPTS = [
     ("ko", re.compile(r"[\uac00-\ud7af]")),
     ("th", re.compile(r"[\u0e00-\u0e7f]")),
     ("hi", re.compile(r"[\u0900-\u097f]")),
+    ("ar", re.compile(r"[\u0600-\u06ff]")),
+    ("ru", re.compile(r"[\u0400-\u052f]{3,}")),
     ("vi", re.compile(r"[ăđơưĂĐƠƯ\u1ea0-\u1ef9]")),
 ]
 _HAN = re.compile(r"[\u3400-\u9fff]")
 # 前面加边界：没有的话，一长串字母会从每个位置各试一遍，2 万字要 5 秒
 _LATIN_WORDS = re.compile(r"(?<![A-Za-z])[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){2,}")
+
+
+# 检测模型和规则都支持的语言；其余的只认得出
+SUPPORTED = ("zh", "ja", "en")
 
 
 def languages(text: str) -> list[str]:

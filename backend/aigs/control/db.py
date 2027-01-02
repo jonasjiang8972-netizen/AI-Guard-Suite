@@ -162,6 +162,8 @@ alerts = Table(
     Column("handled_by", String(128)), Column("note", Text),
     Column("risk", String(8)), Column("suggestion", String(16)), Column("risk_reason", Text), Column("factors", JSON), Column("covered_by", String(128)),
     Column("signature", String(100), index=True), Column("handling", String(16)), Column("handled_at", String(32)), Column("draft_rule", String(80)),
+    # 归到哪个事件里。空着是还没归，空串是升级前就处理完的
+    Column("incident_id", String(32), index=True),
 )
 confirmations = Table(
     "confirmations", md, Column("id", String(32), primary_key=True), Column("status", String(16), index=True), Column("created_at", String(32)),
@@ -301,6 +303,23 @@ findings = Table(
 redteam_runs = Table(
     "redteam_runs", md, Column("id", String(32), primary_key=True), Column("kind", String(12), index=True), Column("agent_id", String(64), index=True), Column("reason", String(200)), Column("status", String(12)),
     Column("started_at", String(32), index=True), Column("finished_at", String(32)), Column("actor_name", String(128)), Column("doc", JSON, nullable=False),
+)
+# ---------- 事件中心、外部方、语言 ----------
+
+incidents = Table(
+    "incidents", md, Column("id", String(32), primary_key=True), Column("trace_id", String(64), index=True), Column("title", String(300)), Column("level", String(8)), Column("status", String(12), index=True),
+    Column("created_at", String(32)), Column("updated_at", String(32), index=True), Column("app_id", String(64)), Column("agent_id", String(128)), Column("user_id", String(128)), Column("user_name", String(128)),
+    Column("server", String(64)), Column("tool", String(128)), Column("credential", String(400)), Column("marks", JSON), Column("waiting", JSON(none_as_null=True)), Column("log", JSON), Column("push", JSON(none_as_null=True)),
+    Column("first_handled_at", String(32)), Column("verdict", String(16)), Column("cause", String(16)), Column("cause_note", Text), Column("closed_at", String(32)), Column("closed_by", String(128)),
+)
+partners = _doc("partners")
+analysis_runs = Table(
+    "analysis_runs", md, Column("id", String(32), primary_key=True), Column("ts", String(32), index=True), Column("user_id", String(128)), Column("user_name", String(128)), Column("purpose", Text), Column("doc", JSON, nullable=False),
+    Column("taken", Integer),
+)
+# 每种语言每天多少次请求，以及有没有检测模型支持
+lang_daily = Table(
+    "lang_daily", md, Column("day", String(10), primary_key=True), Column("lang", String(8), primary_key=True), Column("app_id", String(64), primary_key=True), Column("calls", Integer), Column("last_ts", String(32)),
 )
 # 租户清单，只在主租户里用
 tenants = _doc("tenants")

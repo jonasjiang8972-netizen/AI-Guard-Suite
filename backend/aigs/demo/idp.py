@@ -33,7 +33,7 @@ USERS = {
     "song.vendor": {"name": "宋远", "title": "服务商运维", "roles": ["vendor"], "department": "服务商", "amr": ["pwd", "mfa"]},
     "cust-1001": {"name": "测试客户 1001", "title": "外部客户", "roles": ["customer"], "customer_id": "C1001"},
 }
-AGENTS = {"cs-bot", "ticket-agent", "crm-connector", "lowcode-agent", "night-batch", "unknown-bot"}
+AGENTS = {"cs-bot", "ticket-agent", "crm-connector", "lowcode-agent", "night-batch", "logi-agent", "unknown-bot"}
 
 
 class DemoIdp:

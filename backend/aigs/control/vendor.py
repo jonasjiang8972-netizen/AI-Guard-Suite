@@ -19,7 +19,7 @@ from .service import Problem, admin_event
 
 MAX_HOURS, RENEWALS, WARN_MINUTES = 8, 2, 30
 # 服务商能申请的：看，以及少数几样实施时要改的
-CAN_VIEW = ("overview", "assets", "servers", "domains", "alerts", "appeals", "rules", "dlp", "rollout", "identity", "channels", "audit")
+CAN_VIEW = ("overview", "assets", "servers", "domains", "alerts", "appeals", "rules", "dlp", "rollout", "identity", "channels", "audit", "effect", "analysis")
 CAN_EDIT = ("assets", "servers", "domains", "channels")
 STATUS = {"pending": "等审批", "active": "使用中", "rejected": "没有批准", "ended": "已提前收回", "expired": "已到期"}
 

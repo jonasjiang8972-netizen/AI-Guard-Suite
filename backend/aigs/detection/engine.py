@@ -227,7 +227,7 @@ class Engine:
                 found = [f for f in found if family(f.category) not in judge.covers] + final
         return found, status
 
-    async def detect(self, items: list[dict], detectors: list[str], keywords: list[str], prompt: str = "") -> dict:
+    async def detect(self, items: list[dict], detectors: list[str], keywords: list[str], prompt: str = "", no_models: list[str] = ()) -> dict:
         wanted = set(detectors)
         out, status = [], "ok"
         total = sum(len(i["text"]) for i in items)
@@ -240,7 +240,7 @@ class Engine:
             source = item.get("external")
             out.append({"id": item["id"], "findings": findings, "languages": langs, "external": "indirect" in wanted if source is None else source})
         if self.guards and wanted & {"injection", "indirect"}:
-            todo = [(o, i["text"]) for o, i in zip(out, items, strict=True) if len(i["text"]) >= 4]
+            todo = [(o, i["text"]) for o, i in zip(out, items, strict=True) if len(i["text"]) >= 4 and not set(o["languages"]) & set(no_models)]
             status = await self._models(todo, prompt)
         for o in out:
             del o["external"]

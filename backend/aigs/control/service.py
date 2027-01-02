@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from ..common import now_iso, sha256
 from ..policy.fingerprint import FP_VERSION, fingerprint, same_tool
-from ..policy.models import Agent, App, Bundle, Connector, Revocation, Rule, Server, Tool
+from ..policy.models import Agent, App, Bundle, Connector, Partner, Revocation, Rule, Server, Tool
 from . import db, notify, risk
 from .presets import BUILTIN, CONTENT
 
@@ -404,12 +404,12 @@ def shadow_short(c: Connection, v) -> str:
 # ---------- 下发 ----------
 
 def bundle(store, c: Connection) -> Bundle:
-    from . import appeals, dlp, nhi, rollout
+    from . import appeals, dlp, nhi, outside, rollout
     from .tenants import info
     config = dlp.current(c)
     return Bundle(
         rollout=rollout.current(c), exemptions=appeals.live(c), dlp=config.model_dump(include={"items", "window", "overlap"}) | {"items": [i.model_dump() for i in config.items if i.enabled]} if config else None,
-        tenant=info(c),
+        tenant=info(c), partners=[Partner(**{k: v for k, v in x.items() if k in Partner.model_fields}) for x in db.all_docs(c, db.partners)], languages=outside.languages(c), files=outside.files(c), blocked_tasks=db.get_doc(c, db.settings, "blocked_tasks") or {},
         revision=int(store.get_kv(c, "revision", "0")), generated_at=now_iso(), apps=[App(**x) for x in db.all_docs(c, db.apps)],
         agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c) + (config.rules() if config else []),
         connectors=[Connector(**x) for x in db.all_docs(c, db.connectors)],
@@ -427,7 +427,7 @@ def _public(server: dict) -> dict:
 
 def ingest(store, batch: list[dict]) -> int:
     """网关上报的一批事件。整批合起来写：高峰时每秒几百条，逐条写库跟不上。"""
-    from . import dlp, nhi, tasks
+    from . import dlp, incidents, nhi, outside, tasks
     shadow: dict[str, list[dict]] = {"shadow_counts": [], "shadow_record": []}
     events, snaps, boxes = [], {}, {}
     for e in batch:
@@ -463,10 +463,12 @@ def ingest(store, batch: list[dict]) -> int:
         nhi.track(store, c, fresh)
         dlp.watch(store, c, fresh)
         tasks.watch(store, c, fresh)
+        outside.count_languages(c, fresh)
         _alert(c, fresh, apps, servers)
         for e in fresh:
             if e["id"] in snaps:
                 _tool_changed(store, c, snaps[e["id"]])
+        incidents.attach(store, c)
     return len(fresh)
 
 

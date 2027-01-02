@@ -14,11 +14,13 @@ from .. import metrics
 from ..common import keyed_hash, now_iso, sha256
 from ..credentials import Credentials
 from ..detection.client import DetectionClient
+from ..detection.normalize import SUPPORTED
 from ..identity import Identity, TokenVerifier, revoked
 from ..originals import seal
 from ..policy.dlp import Item
 from ..policy.evaluate import Posture, wants_links
-from ..policy.models import Agent, App, Bundle, Rule, Server
+from ..policy.files import Files
+from ..policy.models import Agent, App, Bundle, Partner, Rule, Server
 from ..settings import Settings
 from ..sts import TokenService
 from ..tenancy import Dispatcher, Tenant
@@ -55,6 +57,8 @@ class PolicyCache:
         self.revocations: dict[tuple[str, str], int] = {(r.kind, r.id.lower() if r.kind == "user" else r.id): r.since for r in b.revocations}
         self.disabled: set[str] = set(b.disabled_users)
         self.posture = Posture(b.rollout, b.exemptions)
+        self.partners: dict[str, Partner] = {p.id: p for p in b.partners}
+        self.files = Files(**b.files) if b.files else None
         self.credentials.load(b.connectors, b.blocked_refs)
         self.on_load(b)
 
@@ -279,11 +283,20 @@ class Runtime:
         self.verifier.configure(b.tenant)
         self.detection.items = [Item.model_construct(**x) for x in (b.dlp or {}).get("items", [])]
         self.detection.links = wants_links(b.rules + b.shadow)
+        self.detection.no_models = list(b.languages.off)
         self.detection.reach = max((i.reach for i in self.detection.items), default=0)
         try:
             self.sts.load(b.signing, self.settings.hash_key)
         except ValueError:
             log.error("签名密钥解不开，网关和控制面的 AIGS_HASH_KEY 不一致")
+
+    def blocked_task(self, trace: str) -> bool:
+        return self.policy.bundle.blocked_tasks.get(trace, "") > now_iso()
+
+    def uncovered(self, langs) -> dict[str, str]:
+        """没有检测模型支持的语言，以及各自怎么处理。"""
+        s = self.policy.bundle.languages
+        return {x: s.actions.get(x, s.default) for x in langs if x not in SUPPORTED}
 
     def app_for_key(self, key: str) -> App | None:
         return self.policy.apps_by_key.get(sha256(key)) if key else None

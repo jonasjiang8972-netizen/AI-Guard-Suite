@@ -6,21 +6,24 @@
 import base64
 import binascii
 import copy
+import hashlib
 import json
+import ssl
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from ..common import BodyLimit, from_source, loads, make_traceparent, trace_id_from
+from ..common import BodyLimit, from_source, loads, make_traceparent, now_iso, trace_id_from
 from ..credentials import CredentialError, auth_headers
 from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
-from ..policy import argcheck
+from ..policy import argcheck, files
 from ..policy.evaluate import (
     RANK,
     Ctx,
@@ -35,6 +38,7 @@ from ..policy.evaluate import (
     scope_matches,
     try_json,
 )
+from ..policy.files import RULE as FILE_RULE
 from ..policy.fingerprint import fingerprint, same_tool
 from ..policy.models import Agent, Rule, Server, Tool
 from ..sts import scope_of
@@ -56,6 +60,17 @@ DENY_TEXT = "该操作未获授权，已被安全策略拦截。如需申诉，�
 CONFIRM_TEXT = "该操作需要发起人本人确认后才能执行。确认编号 {id}，请在业务界面或控制台确认后重试。"
 UNAVAILABLE_TEXT = "安全检查暂时不可用，该操作未执行。编号 {id}。"
 CREDENTIAL_TEXT = "访问后端所需的凭据暂时取不到，该操作未执行。编号 {id}。"
+
+
+def _fingerprint(pem: str) -> str:
+    """入口带过来的客户端证书（转义过的 PEM）的 SHA-256。"""
+    try:
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(unquote(pem))).hexdigest()
+    except ValueError:
+        return ""
+
+
+ATTACKS = {"injection", "jailbreak", "privilege_claim", "indirect_injection", "hidden_text", "malicious_link", "guard"}
 DROPPED_TEXT = "[AIGS：返回内容未通过安全检查，已移除]"
 
 
@@ -139,6 +154,7 @@ class MCPGateway:
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=5), transport=upstream_transport)
         self.verified: dict[str, tuple[float, int, dict[str, dict]]] = {}
         self.reported: dict[tuple[str, str], str] = {}
+        self.rates: dict[str, deque] = {}  # 外部方最近一分钟的调用，每个网关实例各算各的
 
     # ---------- 上游通信 ----------
 
@@ -244,7 +260,7 @@ class MCPGateway:
             department=c.ident.department, identity_path=c.ident.path, identity_basis=c.ident.basis, delegation=c.ident.delegation(),
             server=c.server_id, tool=c.tool_name, tool_fingerprint=c.tool.fingerprint if c.tool else "",
             credential_ref=c.credential_ref, token_tier=c.server.token_tier if c.server else "", source=c.source, data_level=c.server.data_level if c.server else "",
-            policy_revision=self.rt.policy.bundle.revision, **{**summarize_hits(hits), **kw},
+            policy_revision=self.rt.policy.bundle.revision, **({"partner": c.partner.id, "partner_name": c.partner.name} if c.partner else {}), **{**summarize_hits(hits), **kw},
         )
 
     def _keeps_original(self, c: "Call") -> bool:
@@ -349,6 +365,10 @@ class MCPGateway:
         """C0 服务准入和身份分流，所有方法都要过。"""
         if reason := self.rt.revoked(c.ident):
             return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail=reason, severity="high"), DENY_TEXT)
+        if self.rt.blocked_task(c.trace):
+            return self.refuse(c, self._event(c, "C2", "deny", "blocked", detail="这条会话已被阻断", severity="high"), DENY_TEXT)
+        if why := self._outsider(c):
+            return self.refuse(c, self._event(c, "C0", "deny", "blocked", detail=why, severity="high"), DENY_TEXT)
         if not c.server:
             # 没登记就没有上游地址，任何模式都无法转发；记录后进入待登记清单
             hit, _ = self._builtin("c0.unregistered-server", c, "服务未登记")
@@ -383,6 +403,33 @@ class MCPGateway:
         if c.body["method"] != "tools/call" and c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
             return self._denied(c, NOT_ALLOWED)
         return None
+
+    def _outsider(self, c: "Call") -> str:
+        """外部方的 Agent：合作还在不在、从哪里来、证书、限流。和规则模式无关，这是准入不是检测。"""
+        if not c.agent or not c.agent.partner_id:
+            return ""
+        p = self.rt.policy.partners.get(c.agent.partner_id)
+        today = now_iso()[:10]
+        if not p or p.status != "active":
+            return "外部方已终止合作，或没有登记"
+        if p.starts_on and today < p.starts_on or p.expires_on and today > p.expires_on:
+            return f"不在和{p.name}的合同期内"
+        if not from_source(c.source, p.allowed_sources):
+            return f"来自 {c.source}，不在{p.name}登记的来源里"
+        if p.cert_sha256:
+            got = _fingerprint(c.request.headers.get("x-aigs-client-cert", "")) if self.rt.settings.trust_client_cert else ""
+            if got not in p.cert_sha256:
+                return f"客户端证书和{p.name}登记的对不上"
+        if c.body["method"] == "tools/call" and not p.covers(c.server_id, str((c.body.get("params") or {}).get("name") or "")):
+            return f"超出和{p.name}的合同范围"
+        now = time.monotonic()
+        q = self.rates.setdefault(p.id, deque())
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= p.per_minute:
+            return f"{p.name}超过每分钟 {p.per_minute} 次"
+        q.append(now)
+        return ""
 
     def _denied(self, c: "Call", why: str) -> Response | None:
         """按“默认拒绝”规则当前的模式处理。"""
@@ -486,7 +533,7 @@ class MCPGateway:
         octx = Ctx(**{**c.ctx.__dict__, "destination": c.tool.destination if outbound else ""})
         detected, failure, oversize = None, "", False
         try:
-            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection"], keywords_of(self.rt.policy.all_rules, "C4", octx), strict=bool(c.tool and c.tool.on_failure == "closed"))
+            data = await self.rt.detection.detect(slots.texts, ["sensitive", "injection", *(["indirect"] if c.partner else [])], keywords_of(self.rt.policy.all_rules, "C4", octx), strict=bool(c.tool and c.tool.on_failure == "closed"))
             detected = slots.localize(data["items"])
         except DetectionUnavailable as e:
             failure, oversize = str(e), isinstance(e, DetectionOversize)
@@ -498,6 +545,15 @@ class MCPGateway:
 
         # C2：参数里的攻击特征。放在授权前面，免得让员工去确认一个明显有问题的调用
         noted: list[dict] = []  # 命中了但没有拦的，记在授权那一条里
+        langs = sorted({x for i in detected or [] for x in i["languages"]})
+        checks = [("c2.partner-input", "；".join(sorted({f["label"] for i in detected or [] for f in i["findings"] if f["category"].split(".")[0] in ATTACKS and f["score"] >= 0.7})[:3]) if c.partner else ""),
+                  (FILE_RULE, files.scan(args, self.rt.policy.files) if outbound or c.server.external else "")]
+        for rid, why in checks:
+            if why:
+                hit, enforced = self._builtin(rid, c, why)
+                if enforced:
+                    return self.refuse(c, self._event(c, "C2", "deny", "blocked", [hit], detail=why, args_summary=c.args_summary, content_hash=c.args_hash, original=c.args_raw), DENY_TEXT)
+                noted += _noted(hit)
         if bad := argcheck.scan(args):
             why = "；".join(f"参数 {k} {x}" for k, x in bad)
             hit, enforced = self._builtin("c2.dangerous-args", c, why)
@@ -509,7 +565,7 @@ class MCPGateway:
         ms = lambda: round((time.perf_counter() - t0) * 1000, 1)  # noqa: E731
         common = {"args_summary": c.args_summary, "content_hash": c.args_hash, "original": c.args_raw}
         # 控制面按这个编号数一次任务里做了多少事。没带链路编号的 Agent，按它和发起人归在一起
-        task = {"task": c.trace if c.request.headers.get("traceparent") else self.rt.taints.key(c.agent_label, c.ident.user_id), "outbound": outbound}
+        task = {"task": c.trace if c.request.headers.get("traceparent") else self.rt.taints.key(c.agent_label, c.ident.user_id), "outbound": outbound, "languages": langs}
         if c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
             decision, rule, reason = "deny", None, NOT_ALLOWED
         else:
@@ -518,6 +574,14 @@ class MCPGateway:
             deny = self.rt.policy.builtin.get("c2.default-deny")
             live_mode = mode_of(rule, c.ctx) if rule else mode_of(deny, c.ctx) if deny and deny.enabled else "observe" if deny else "block"
             self.rt.shadow.grants(c.ctx, c.trace, args, {"allow": "pass", "confirm": "confirm", "deny": "stop"}[decision] if live_mode == "block" else "pass")
+        ask = [x for x, how in self.rt.uncovered(langs).items() if how != "pass"]
+        if ask and (decision == "allow" or live_mode != "block"):
+            why, no = f"参数里有没有语言包的语言：{'、'.join(ask)}", any(self.rt.uncovered(ask)[x] == "block" for x in ask)
+            hit, enforced = self._builtin("c1.language", c, why)
+            if enforced:
+                decision, rule, reason = "deny" if no else "confirm", self.rt.policy.builtin.get("c1.language"), why
+            else:
+                noted += _noted(hit)
         # 读过外部内容之后往外发：没有别的规则要求确认时，在这里要求
         taint = self.rt.policy.builtin.get(TAINT_RULE)
         if (outbound or c.tool and c.tool.high_risk) and self.rt.taints.on and (decision == "allow" or live_mode != "block"):
@@ -704,6 +768,17 @@ class MCPGateway:
         if not quiet:
             self.rt.shadow.content("C3", c.ctx, c.trace, texts, data["items"], res.hits)
         hits = field_hits + res.hits
+        if c.partner:  # 返回给外部方等于数据出门，再按对外的出站规则查一遍
+            octx = Ctx(**{**c.ctx.__dict__, "destination": "saas"})
+            try:
+                again = (await self.rt.detection.detect(res.texts, ["sensitive"], keywords_of(self.rt.policy.all_rules, "C4", octx), strict=True))["items"]
+            except DetectionUnavailable as e:
+                return self.refuse(c, self._event(c, "C4", "deny", "fail_closed", detection_status="unavailable", detail=str(e), content_hash=joined), UNAVAILABLE_TEXT)
+            out = apply_content(self.rt.policy.rules, "C4", octx, res.texts, again)
+            hits += out.hits
+            res.texts = out.texts
+            res.action = max(res.action, out.action, key=RANK.__getitem__)
+            res.policy_action = max(res.policy_action, out.policy_action, key=RANK.__getitem__)
         if quiet and not hits:
             return None
         denied = RANK[res.action] >= RANK["drop"]
@@ -749,6 +824,7 @@ class Call:
         self.server_id = server_id[:64]
         self.server: Server | None = policy.servers.get(server_id)
         self.agent: Agent | None = policy.agents_by_client.get(ident.agent_client_id) if ident.agent_client_id else None
+        self.partner = policy.partners.get(self.agent.partner_id) if self.agent and self.agent.partner_id else None
         self.agent_label = self.agent.id if self.agent else ident.agent_client_id
         # 身份存在但没登记过的 Agent 同样按影子 Agent 处置
         self.shadow = ident.path == "shadow" or bool(ident.agent_client_id and not self.agent)

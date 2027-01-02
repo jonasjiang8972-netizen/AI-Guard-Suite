@@ -1,11 +1,15 @@
 """几家身份系统的令牌格式。字段按各家公开文档写，不是从真实系统抓的。"""
+import asyncio
 import time
+from types import SimpleNamespace
 
 import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from aigs import identity
+from aigs.demo.idp import ISSUER
 from aigs.identity import Identity, IdentityError, TokenVerifier, classify, is_agent_token
 from aigs.idp import guess
 from tests.test_login import PAGE, sign_in
@@ -119,3 +123,12 @@ def test_tenant_list_does_not_need_a_session_in_each_tenant(demo):
     assert r.headers["location"] == st.url("control") + "/t/east/" and ids(b2) == ["main", "east"]
     aid = next(a["id"] for a in east("tang.audit", "GET", "/api/access").json()["assignments"] if a["user_id"] == who)
     assert east("lin.super", "POST", f"/api/access/assignments/{aid}/revoke", json={"reason": "代管结束"}).status_code == 200 and ids(b) == ["main"]
+
+
+def test_keys_are_fetched_on_a_machine_that_just_booted(demo, monkeypatch):
+    """开机头几秒 monotonic 还小于重取间隔，不能因此不去取公钥。"""
+    st, _ = demo
+    s = st.settings
+    v = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim)
+    monkeypatch.setattr(identity, "time", SimpleNamespace(monotonic=lambda: 1.5, time=time.time))
+    assert asyncio.run(v._key(ISSUER, "demo"))

@@ -22,6 +22,8 @@ class DetectRequest(BaseModel):
     items: list[Item] = Field(max_length=MAX_ITEMS)
     detectors: list[str] = ["sensitive", "injection"]
     keywords: list[str] = []
+    # 含这些语言的文字不送检测模型，只跑规则
+    no_models: list[str] = []
     # 检查模型输出时，它回答的那个提问。只交给检测模型参考，规则层不检查
     prompt: str = Field("", max_length=20_000)
 
@@ -48,6 +50,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/detect", dependencies=[Depends(service)])
     async def detect(req: DetectRequest):
-        return await engine.detect([i.model_dump() for i in req.items], req.detectors, req.keywords, req.prompt)
+        return await engine.detect([i.model_dump() for i in req.items], req.detectors, req.keywords, req.prompt, req.no_models)
 
     return app
