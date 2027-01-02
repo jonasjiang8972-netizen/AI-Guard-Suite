@@ -39,6 +39,7 @@ from . import (
     db,
     dlp,
     identity_api,
+    imlogin,
     login,
     nhi,
     notify,
@@ -453,7 +454,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     @app.get("/api/meta")
     def meta(request: Request):
         refresh_gate()
-        return {"demo": bool(settings.demo_idp_url), "sso": sso.enabled, "token": not sso.enabled or settings.token_login, "siem": bool(forwarder),
+        return {"demo": bool(settings.demo_idp_url), "sso": sso.enabled, "sso_name": imlogin.KINDS.get(settings.login_kind, ""), "token": not sso.enabled or settings.token_login, "siem": bool(forwarder),
                 "signed_in": bool(request.headers.get(login.MARK) and sso.find(request))}
 
     if settings.demo_idp_url:

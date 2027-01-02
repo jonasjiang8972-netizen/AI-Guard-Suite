@@ -58,18 +58,18 @@ function useTheme(): [string, () => void] {
 const PROBLEMS: Record<string, string> = { denied: '身份系统没有允许这次登录。', expired: '登录超时，或这个登录链接已经用过。请重新登录。', failed: '和身份系统的对接出错。请联系系统管理员查看控制面日志。', tenant: '你的账号不属于这个租户。', barred: '你的账号已被禁用，或授权已被吊销。请联系安全管理员。' }
 
 function Login() {
-  const meta = useData<{ demo: boolean; sso: boolean; token: boolean }>('/api/meta')
+  const meta = useData<{ demo: boolean; sso: boolean; sso_name: string; token: boolean }>('/api/meta')
   const users = useData<{ id: string; name: string; title: string; tenant: string }[]>(meta.data?.demo ? '/api/demo/users' : null)
   const [error, setError] = useState(() => PROBLEMS[new URLSearchParams(location.search).get('login') ?? ''] ?? '')
   useEffect(() => { document.body.removeAttribute('arco-theme'); if (location.search) history.replaceState(null, '', location.pathname + location.hash) }, [])
   async function paste(v: any) { try { await api('/api/auth/token', 'POST', { token: v.token.trim() }); location.reload() } catch (e) { setError((e as Error).message) } }
-  const sub = !meta.data ? '' : meta.data.demo ? '演示环境，选一个账号进入' : meta.data.sso ? '使用公司账号，跳转到身份系统登录' : '使用身份系统签发的令牌'
+  const sub = !meta.data ? '' : meta.data.demo ? '演示环境，选一个账号进入' : meta.data.sso ? `使用公司账号，跳转到${meta.data.sso_name || '身份系统'}登录` : '使用身份系统签发的令牌'
   return <main className="login"><div className="brand"><Logo /></div>
     <div className="banner"><h2>每次模型和工具调用，都经过检查点</h2><p>先观察，后阻断；能追溯到人，随时可以退回</p>
       <svg viewBox="0 0 380 120" aria-hidden><path d="M30 50H350" stroke="#165dff" strokeWidth="6" />{['准入', '输入', '授权', '返回', '输出'].map((l, i) => <g key={l} transform={`translate(${30 + i * 80} 50)`}>{i === 2 ? <rect x="-17" y="-17" width="34" height="34" rx="5" fill="#f53f3f" /> : <circle r="17" fill="#1d2129" stroke="#4080ff" strokeWidth="5" />}<text y="48" textAnchor="middle" fill="#c9cdd4" fontSize="14">{l}</text></g>)}</svg></div>
     <div className="form"><div><h1>登录 AI Guard Suite</h1><p className="sub">{sub}</p><Failed error={error || meta.error || users.error} />
       {meta.data?.demo ? users.data?.map(u => <Button key={u.id} className="account" onClick={() => signIn(u.tenant || 'main', u.id)}>{u.name}<span>{u.title}</span></Button>)
-        : meta.data && <>{meta.data.sso && <Button type="primary" size="large" long onClick={() => signIn()}>用公司账号登录</Button>}{meta.data.token && <Form layout="vertical" onSubmit={paste}><Form.Item field="token" label="访问令牌" rules={[{ required: true, message: '请粘贴令牌' }]}><Input.TextArea autoSize={{ minRows: 4, maxRows: 8 }} /></Form.Item><Button type={meta.data.sso ? 'secondary' : 'primary'} long htmlType="submit">{meta.data.sso ? '用令牌登录' : '登录'}</Button></Form>}</>}</div>
+        : meta.data && <>{meta.data.sso && <Button type="primary" size="large" long onClick={() => signIn()}>{meta.data.sso_name ? `用${meta.data.sso_name}登录` : '用公司账号登录'}</Button>}{meta.data.token && <Form layout="vertical" onSubmit={paste}><Form.Item field="token" label="访问令牌" rules={[{ required: true, message: '请粘贴令牌' }]}><Input.TextArea autoSize={{ minRows: 4, maxRows: 8 }} /></Form.Item><Button type={meta.data.sso ? 'secondary' : 'primary'} long htmlType="submit">{meta.data.sso ? '用令牌登录' : '登录'}</Button></Form>}</>}</div>
       <div className="footer">AI Guard Suite</div></div></main>
 }
 

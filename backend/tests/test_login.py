@@ -156,7 +156,7 @@ def test_pasted_token_is_only_for_sites_without_sso(demo, tmp_path):
     srv = Service(create_app(s), free_port())
     try:
         b = httpx.Client(base_url=f"http://127.0.0.1:{srv.port}", trust_env=False)
-        assert b.get("/api/meta").json() == {"demo": False, "sso": False, "token": True, "siem": False, "signed_in": False}
+        assert b.get("/api/meta").json() == {"demo": False, "sso": False, "sso_name": "", "token": True, "siem": False, "signed_in": False}
         assert b.get("/api/auth/login").status_code == 404 and b.post("/api/auth/token", json={"token": "x" * 30}, headers=PAGE).status_code == 401
         assert b.post("/api/auth/token", json={"token": st.idp.agent("cs-bot")}, headers=PAGE).status_code == 403
         assert b.post("/api/auth/token", json={"token": st.idp.user(SEC, ttl=2)}, headers=PAGE).status_code == 200

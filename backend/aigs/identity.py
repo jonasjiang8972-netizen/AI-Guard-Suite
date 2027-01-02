@@ -55,6 +55,9 @@ class TokenVerifier:
         self.configure(None)
         self._keys: dict[str, tuple[float, dict]] = {}
 
+    # 用飞书、钉钉、企业微信登录控制台时的签发方，只出现在控制台的会话里，网关不认
+    login_issuer = None
+
     def configure(self, tenant: dict | None):
         """tenant 是控制面下发的租户信息。有自己身份系统的租户，以它的第一个签发方为主。"""
         if tenant == self.tenant and tenant is not None:
@@ -130,7 +133,7 @@ class TokenVerifier:
 
     def console_roles(self, claims: dict) -> list[str]:
         """能当控制台角色用的。默认只认第一个签发方：合作方的身份系统里有人叫 secadmin，不等于他是我们的安全管理员。"""
-        return self.roles(claims) if claims.get("iss") in self.console_issuers and self.belongs(claims) else []
+        return self.roles(claims) if (claims.get("iss") in self.console_issuers or claims.get("iss") == self.login_issuer) and self.belongs(claims) else []
 
     def roles(self, claims: dict) -> list[str]:
         return claims.get(self.roles_claim) or []
