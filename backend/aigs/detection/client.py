@@ -32,8 +32,8 @@ class DetectionClient:
     def state(self) -> str:
         return "open" if time.monotonic() < self.open_until else "closed"
 
-    async def detect(self, texts: list[str], detectors: list[str], keywords: list[str] = (), strict: bool = False, prompt: str = "") -> dict:
-        """strict：故障时要拒绝的对象用。检测模型没跑成、只跑了规则层，也算没有检测。"""
+    async def detect(self, texts: list[str], detectors: list[str], keywords: list[str] = (), strict: bool = False, prompt: str = "", external: list[bool] | None = None) -> dict:
+        """external：每段文字是不是外部来的。strict：故障时要拒绝的对象用。检测模型没跑成、只跑了规则层，也算没有检测。"""
         if not any(texts):
             return {"items": [{"id": str(i), "findings": [], "languages": []} for i in range(len(texts))], "status": "ok"}
         if self.state == "open":
@@ -46,9 +46,9 @@ class DetectionClient:
         began = time.perf_counter()
         try:
             resp = await self.http.post("/v1/detect", json={
-                "items": [{"id": str(i), "text": t} for i, t in enumerate(texts)],
+                "items": [{"id": str(i), "text": t, **({"external": external[i]} if external else {})} for i, t in enumerate(texts)],
                 "detectors": detectors, "keywords": list(keywords), **({"prompt": _LONE.sub("\ufffd", prompt[-20_000:])} if prompt else {}),
-            }, timeout=self.timeout + sum(map(len, texts)) / 200_000)  # 长内容按长度放宽，不能因为长就超时放行
+            }, timeout=self.timeout + sum(map(len, texts)) / 100_000)  # 长内容按长度放宽，不能因为长就超时放行
             if resp.status_code in (413, 422):
                 raise DetectionOversize("内容超出检测引擎能接受的范围")
             data = resp.raise_for_status().json()

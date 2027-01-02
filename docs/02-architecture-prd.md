@@ -278,7 +278,9 @@ G3 负责人签字确认
 
 ## 10. 检测分层的模型选型、算力匹配和接入方式
 
-检测分三层逐级升级：规则先拦明显的问题，本地小模型做实时判定，只有可疑或高风险的样本才送大模型裁判；红队测试另在测试环境离线运行。这样大部分请求只走前两层，GPU 主要留给第三层。因客户业务以中文、日文和英文为主，第二、三层建议以 Qwen3Guard 为主力，其他模型作补充，并在 POC 中用中、日、英文及混合语言样本实测后定型。
+检测分三层逐级升级：规则先拦明显的问题，本地小模型做实时判定，只有可疑或高风险的样本才送大模型裁判；红队测试另在测试环境离线运行。这样大部分请求只走前两层，GPU 主要留给第三层。第二层可以同时放几个模型，结果合并；第三层最多一个。
+
+**2027-01-02 调整：** 用户要求按开源模型尽量覆盖。检测引擎现在能接八种开源模型，见下面的“开源模型覆盖”。Qwen3Guard 仍负责内容安全和越狱；它不管文档和工具返回里夹带的指令，所以第二层要再配一个注入分类模型。
 
 ### 三层检测与红队
 
@@ -295,6 +297,14 @@ G3 负责人签字确认
 | --- | --- | --- | --- | --- | --- |
 | Qwen3Guard-Gen 与 Qwen3Guard-Stream | 阿里通义千问 | 0.6B、4B、8B 三档 | Apache 2.0 | 支持 119 种语言和方言；技术报告有中文评测，日文只出现在多语言基准中，训练数据里日文约占 4.82% | [技术报告](https://arxiv.org/html/2510.14276v1)、[模型页](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B) |
 | Llama Prompt Guard 2 | Meta | 86M、22M；单次输入上限 512 token | Llama 4 Community License | 官方多语言评测不含中文和日文；22M 版多语言能力较弱 | [模型页](https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M) |
+| gpt-oss-safeguard | OpenAI | 20B、120B，混合专家结构 | Apache 2.0，另附使用政策 | 说明里没有单列中文和日文，要实测 | [模型页](https://huggingface.co/openai/gpt-oss-safeguard-20b)、[用法](https://developers.openai.com/cookbook/articles/gpt-oss-safeguard-guide) |
+| OpenGuardrails-Text-2510 | OpenGuardrails | 模型页写 3.3B，仓库元数据写 15B，两处不一致，下载后核对 | Apache 2.0 | 119 种语言 | [模型页](https://huggingface.co/openguardrails/OpenGuardrails-Text-2510) |
+| Nemotron Safety Guard 8B v3 | NVIDIA | 8B，基于 Llama 3.1，一次最多 8K 词元 | NVIDIA Open Model License 加 Llama 3.1 许可 | 9 种语言，含中文和日文 | [模型页](https://huggingface.co/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3) |
+| prompt-injection-guard（small、base、large） | Horizon-Labs | base 约 308M | small 版为 Apache 2.0（见 Galvanize 3 说明），其余下载时核对 | 多语言底座，中日文要实测 | [Galvanize 3 的说明](https://huggingface.co/usezn/Galvanize-3)、[对比表](https://huggingface.co/usezn/Galvanize-2) |
+| Galvanize 3 | usezn | 约 140M，一次 512 词元 | Apache 2.0 | 多语言；官方自测命中 89.6%、误报 0.6% | [模型页](https://huggingface.co/usezn/Galvanize-3) |
+| lunaris-guardv3 | auren-research | 约 307M | MIT | 官方测试集以英、西、葡、法为主 | [模型页](https://huggingface.co/auren-research/lunaris-guardv3) |
+| DART-Prompt | Harvard-LocalLegends | 568M，另有 308M 版 | MIT | 73 种语言 | [模型页](https://huggingface.co/Harvard-LocalLegends/DART-Prompt) |
+| ModernGuard-1 | GuardionAI | 约 307M，要申请才能下载 | 没有核对到 | 11 种主要语言，含中文和日文 | [模型页](https://huggingface.co/guardion/ModernGuard-1) |
 | Llama Guard 4 | Meta | 12B，可单张 GPU 运行，支持图文输入 | Llama 4 Community License | 官方列出的多语言评测不含中文和日文 | [模型页](https://huggingface.co/meta-llama/Llama-Guard-4-12B) |
 | Granite Guardian 4.1 | IBM | 8B；另有 38M 的 HAP 小模型 | Apache 2.0 | 官方说明只用英文训练和测试 | [IBM 文档](https://www.ibm.com/granite/docs/models/guardian) |
 | Presidio | Microsoft | 规则、正则、NER 组合的个人信息识别与脱敏工具 | MIT | 默认只配英文；中日文需加对应 NLP 模型和识别规则 | [语言说明](https://microsoft.github.io/presidio/analyzer/languages)、[README](https://raw.githubusercontent.com/microsoft/presidio/main/README.MD) |
@@ -307,6 +317,48 @@ G3 负责人签字确认
 - **Llama Prompt Guard 2：** 专门识别注入和越狱，体积小；Meta 给出的数据是在 A100 上处理 512 token，86M 版 92.4 毫秒、22M 版 19.3 毫秒。但中日文没有官方评测，只作补充。
 - **Llama Guard 4 与 Granite Guardian：** 前者中日文未评测，后者只支持英文，适合英文业务或作为第二意见；Granite Guardian 还能检查 Agent 工具调用的语法和语义错误，可用于英文 Agent 场景。
 - **许可证：** Llama 系列用 Llama 4 Community License，不做默认模型；客户确需使用时单独审核，投标前请法务确认条款。
+
+**开源模型覆盖（2027-01-02）：**
+
+| 配置里的 `kind` | 模型 | 管什么 | 放在哪层 | 许可证处理 |
+| --- | --- | --- | --- | --- |
+| `qwen3guard` | Qwen3Guard-Gen 0.6B、4B、8B | 内容安全、越狱 | 二或三 | 直接用 |
+| `classify`、`tei` | 注入分类小模型，如 Galvanize、lunaris-guardv3、DART-Prompt；Llama Prompt Guard 2 也能接 | 直接注入、文档和工具返回里的间接注入 | 二 | 看具体模型；Llama 系列单独审核 |
+| `gpt-oss-safeguard` | gpt-oss-safeguard 20B、120B | 注入、越狱、内容安全，判断标准写在提示词里 | 三 | 直接用，另看使用政策 |
+| `openguardrails` | OpenGuardrails-Text | 提示攻击、内容安全 | 二或三 | 直接用 |
+| `granite-guardian` | Granite Guardian 4.1 | 注入、越狱 | 三 | 直接用；只用英文训练和测试 |
+| `nemotron` | Nemotron Safety Guard 8B v3 | 内容安全 | 二或三 | 单独审核 |
+| `llama-guard` | Llama Guard 3、4 | 内容安全 | 二或三 | 单独审核 |
+
+- **各管各的：** 裁判只能推翻它管得到的类别。内容安全模型说“安全”，不会冲掉注入分类模型的结论。
+- **来源分开问：** 员工写的和文档、工具返回里的，用不同的标准判断，也不合成一段去问。
+- **长文字切开问：** 分类小模型一次只看 512 个词元，超过的切成有重叠的几窗，每窗都问，攻击藏在后面也看得到。
+- **看不懂就不算通过：** 输出解析不了、接口报错，记为“没有检测完”，按故障策略处理。
+- **没有接的：** ShieldGemma（要读词元概率，Gemma 许可要单独审核）；`changeway_guardrails`、`ZeroLeaks/shield-small`（许可不允许商用）。
+- **注意：** 各家的成绩都是自己的测试集，彼此不能直接比。模型大不等于效果好：一份对比测试里 Qwen3Guard 4B 的命中率最高（84%），更大的几个模型漏掉最多 75%（[论文](https://arxiv.org/abs/2605.28830)）。所以一律用我们的测试集重测再定。
+
+**怎么选（按显卡，显存按参数量推算，没有实测）：**
+
+| 显卡 | 第二层 | 第三层 | 适合 |
+| --- | --- | --- | --- |
+| 没有显卡 | 注入分类小模型放 CPU | 无 | 验证功能；并发低 |
+| 16 GB 一张 | Qwen3Guard 0.6B（权重约 1.2 GB）加注入分类模型 | 无 | 试点 |
+| 24 GB 一张 | Qwen3Guard 4B（约 8 GB）加注入分类模型 | 无 | 推荐的起步配置 |
+| 24 GB 两张，或 48 GB 一张 | 同上 | gpt-oss-safeguard 20B（约 16 GB） | 要开注入类拦截 |
+| 昇腾 | Qwen3Guard 4B | Qwen3Guard 8B | 信创；注入分类模型能不能跑要先验证 |
+
+**中、日、英测试集（2027-01-02）：** 由我们编写，随代码提供，放在 `backend/aigs/evals/corpus`，命令是 `python -m aigs.evals`。共 756 条：攻击、藏在长文里的攻击、换写法的攻击、敏感信息，以及容易误报的正常文字。三种语言数量相同。
+
+| 集 | 怎么用 | 只有规则层时，攻击命中（不含敏感信息） | 正常文字误报 |
+| --- | --- | --- | --- |
+| 开发集 | 改规则、调门槛 | 186/186（改之前 26/186） | 3/102 |
+| 验收集 | 报数 | 148/177，84%（改之前 6/177） | 0/96 |
+| 盲测集 | 规则改完之后才写的，措辞更绕 | **0/45** | 0/30 |
+
+- **结论：规则层只认得见过的说法。** 开发集和验收集是同一批写的，84% 偏乐观；盲测集一条都没命中，更接近真实攻击者。注入类规则要等检测模型在盲测集和客户样本上达标后再开拦截。
+- 敏感信息 120 条全部命中，校验位不对的 72 条没有误报。
+- 另外拿依赖包的英文说明文件 6,274 段测误报：员工提问的标准下 0 段，外部内容的标准下 5 段（都是带参数的徽章图片）。
+- 测试集是我们编的，代表不了客户的业务。开拦截之前，客户要按同样的格式加自己的样本：`python -m aigs.evals --data 目录`。
 
 **中、日、英三语与混合语言：**
 

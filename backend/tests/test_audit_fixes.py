@@ -54,7 +54,7 @@ def test_no_input_can_stall_the_engine(text):
     """超时会按故障策略放行，所以能拖慢检测的输入等于能绕过检测。"""
     t = time.perf_counter()
     found(text, ("sensitive", "injection", "indirect", "tool"))
-    assert time.perf_counter() - t < 1
+    assert time.perf_counter() - t < 0.5 + len(text) / 100_000  # 网关给长内容留的时间（detection/client.py）
 
 
 @pytest.mark.parametrize("text", [

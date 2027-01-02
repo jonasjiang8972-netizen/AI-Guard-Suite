@@ -108,6 +108,10 @@ defaultMode: observe
 # 示意：第二层与第三层检测模型
 vllm serve Qwen/Qwen3Guard-Gen-4B --port 8001
 vllm serve Qwen/Qwen3Guard-Gen-8B --port 8002
+
+# 接好之后，在检测引擎的容器里：先确认接对了，再看检出率
+python -m aigs.detection.check
+python -m aigs.evals --split blind --misses
 ```
 
 **完成标志：** 检测引擎健康检查通过，五个应用都已绑定策略模板。

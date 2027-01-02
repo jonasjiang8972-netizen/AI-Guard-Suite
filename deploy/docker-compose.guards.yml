@@ -1,0 +1,29 @@
+# 检测模型：要有 NVIDIA 显卡和 nvidia-container-toolkit。和主文件一起用：
+#   docker compose -f docker-compose.yml -f docker-compose.guards.yml up -d
+# 选哪几个模型见 docs/02 §10 的选型表。下面是一张 24 GB 显卡的搭配：内容安全小模型加注入分类模型，都每条跑。
+# 没有在真实显卡上跑过。第一次起来之后先跑 python -m aigs.detection.check，再跑 python -m aigs.evals。
+# 模型文件提前下载好放在 AIGS_MODELS_DIR，容器不联网。
+x-vllm: &vllm
+  image: ${AIGS_VLLM_IMAGE:?请填写核对过的 vLLM 镜像和版本}
+  environment: { HF_HUB_OFFLINE: "1", VLLM_NO_USAGE_STATS: "1" }
+  volumes: ["${AIGS_MODELS_DIR:?请填写模型目录}:/models:ro"]
+  networks: [guards]
+  restart: unless-stopped
+  deploy: { resources: { reservations: { devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }] } } }
+
+services:
+  guard-content:
+    <<: *vllm
+    command: ["--model", "/models/Qwen3Guard-Gen-4B", "--served-model-name", "qwen3guard", "--max-model-len", "32768", "--gpu-memory-utilization", "0.7", "--port", "8001"]
+  guard-injection:
+    <<: *vllm
+    command: ["--model", "/models/prompt-injection-guard", "--served-model-name", "injection", "--runner", "pooling", "--gpu-memory-utilization", "0.15", "--port", "8002"]
+  detection:
+    networks: [default, guards]
+    environment:
+      AIGS_GUARD_TIERS: >-
+        [{"name":"qwen3guard","kind":"qwen3guard","stage":1,"endpoint":"http://guard-content:8001/v1","model":"qwen3guard","timeout_ms":300},
+         {"name":"injection","kind":"classify","stage":1,"endpoint":"http://guard-injection:8002","model":"injection","threshold":0.5,"timeout_ms":100}]
+
+networks:
+  guards: { internal: true }
