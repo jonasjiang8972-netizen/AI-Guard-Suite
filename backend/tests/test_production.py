@@ -301,8 +301,10 @@ def test_old_sqlite_data_is_upgraded_in_place(tmp_path):
     service.ingest(a, [event(), event(checkpoint="C3"), event(user_id="", agent_id="solo")])
     a.engine.dispose()
     with sqlite3.connect(tmp_path / "control.db") as c:
-        for t in ("schema_version", "event_daily", "user_daily", "leases", "tenants", "access_requests", "sessions", "signing_keys", "app_changes", "chain_marks"):
+        for t in ("schema_version", "event_daily", "user_daily", "leases", "tenants", "access_requests", "sessions", "signing_keys", "app_changes", "chain_marks", "appeals", "exemptions", "vendor_grants"):
             c.execute(f"drop table {t}")
+        for k in ("kind", "title", "payload"):
+            c.execute(f"alter table changes drop column {k}")
         for (name,) in c.execute("select name from sqlite_master where name like 'ix_events_%_seq' or name like 'ix_events_%_rare'").fetchall():
             c.execute(f"drop index {name}")
         c.execute("create index ix_events_filter on events(app_id, agent_id, ts)")

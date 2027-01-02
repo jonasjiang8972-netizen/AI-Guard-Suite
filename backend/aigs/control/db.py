@@ -113,6 +113,8 @@ changes = Table(
     Column("status", String(16)), Column("author", String(128)), Column("author_name", String(128)), Column("reason", Text),
     Column("created_at", String(32)), Column("decided_by", String(128)), Column("decided_name", String(128)),
     Column("decided_at", String(32)), Column("comment", Text),
+    # 规则以外也要走流程审批的事：上线阶段、临时放行、服务商访问、DLP 配置。kind 为空是规则变更
+    Column("kind", String(12)), Column("title", String(200)), Column("payload", JSON(none_as_null=True)),
 )
 # PostgreSQL 上审计表每段多少条（基准流量下约 5 天），迁移时定下来
 PARTITION = int(os.environ.get("AIGS_EVENTS_PARTITION", "20000000"))
@@ -261,6 +263,23 @@ access_requests = Table(
     "access_requests", md, Column("id", String(32), primary_key=True), Column("kind", String(12)), Column("payload", JSON, nullable=False), Column("summary", Text), Column("reason", Text),
     Column("status", String(12), index=True), Column("target", String(128)), Column("requested_by", String(128)), Column("requested_name", String(128)), Column("created_at", String(32)),
     Column("decided_by", String(128)), Column("decided_name", String(128)), Column("decided_at", String(32)), Column("comment", Text),
+)
+# ---------- 误拦申诉、服务商临时访问 ----------
+
+appeals = Table(
+    "appeals", md, Column("id", String(32), primary_key=True), Column("status", String(12), index=True), Column("event_id", String(64), index=True), Column("trace_id", String(64)),
+    Column("app_id", String(64)), Column("agent_id", String(128)), Column("server", String(64)), Column("checkpoint", String(4)), Column("rule_id", String(64), index=True), Column("rule_name", String(128)),
+    Column("excerpt", Text), Column("user_id", String(128), index=True), Column("user_name", String(128)), Column("impact", String(8)), Column("note", Text), Column("created_at", String(32)),
+    Column("due_at", String(32)), Column("late", Boolean), Column("handled_by", String(128)), Column("handled_at", String(32)), Column("reply", Text), Column("change_id", String(32)),
+)
+exemptions = Table(
+    "exemptions", md, Column("id", String(32), primary_key=True), Column("appeal_id", String(32)), Column("rule_id", String(64)), Column("app_id", String(64)), Column("user_id", String(128)),
+    Column("until", String(32), index=True), Column("created_at", String(32)), Column("ended_at", String(32)), Column("ended_by", String(128)),
+)
+vendor_grants = Table(
+    "vendor_grants", md, Column("id", String(32), primary_key=True), Column("status", String(12), index=True), Column("user_id", String(128), index=True), Column("user_name", String(128)),
+    Column("fns", JSON, nullable=False), Column("hours", Integer), Column("reason", Text), Column("ticket", String(80)), Column("created_at", String(32)), Column("starts_at", String(32)),
+    Column("expires_at", String(32)), Column("renewals", Integer), Column("renewal", JSON(none_as_null=True)), Column("ended_at", String(32)), Column("ended_by", String(128)), Column("change_id", String(32)),
 )
 # 租户清单，只在主租户里用
 tenants = _doc("tenants")

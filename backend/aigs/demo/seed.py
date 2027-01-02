@@ -99,6 +99,9 @@ def seed(st: Stack) -> dict[str, str]:
             sysadmin.put(f"/api/credentials/{cred['id']}", json={"name": "邮件服务 key", "kind": "api_key", "replaceable": "no", "rotate_days": 90})
             sysadmin.post(f"/api/credentials/{cred['id']}/check")
 
+        for to in ("pilot", "expand", "enforce"):
+            ask = sysadmin.post("/api/rollout/advance", json={"to": to, "apps": [] if to == "enforce" else ["A1"], "force": True, "reason": "演示环境直接走到开启拦截"}).json()["change_id"]
+            approver.post(f"/api/changes/{ask}/decision", json={"approve": True, "comment": "演示环境"})
         for g in GRANTS:
             publish(sec, approver, g, "演示环境授权")
         current = {r["id"]: r for r in sec.get("/api/rules").json()}

@@ -1,11 +1,12 @@
 import { Alert, Button, Card, Empty, Modal, Skeleton, Space, Table } from '@arco-design/web-react'
 import { useState } from 'react'
 import { api, useData } from '../api'
+import { MyAppeals } from './Appeals'
 import { Facts, Failed, Time, Title, pages, useAsk } from '../ui'
 
 const STATE: Record<string, string> = { pending: '待确认', approved: '已同意，等待执行', rejected: '已拒绝', expired: '已超时，按拒绝处理', redeemed: '已同意并执行' }
 
-export function Mine() {
+export function Mine({ arg = '' }: { arg?: string }) {
   const { data, error, reload } = useData<any[]>('/api/confirmations/mine', 3000)
   const [proof, setProof] = useState<any>(null)
   const ask = useAsk()
@@ -23,6 +24,7 @@ export function Mine() {
       <p style={{ marginBottom: 12 }}>{x.reason}</p><Facts rows={[...Object.entries(x.key_params ?? {}).map(([k, v]) => [k, <span className="mono">{String(v)}</span>] as [string, any]), ['截止', <Time v={x.expires_at} />]]} /></Card>)}
     <Card><Title>最近处理过的</Title><Table rowKey="id" data={data.filter(x => x.status !== 'pending')} pagination={pages(10, true)} scroll={{ x: 560 }} noDataElement="还没有处理过的操作。"
       columns={[{ title: 'Agent', dataIndex: 'agent_id' }, { title: '操作', render: (_, x: any) => <span className="mono">{x.server}/{x.tool}</span> }, { title: '结果', dataIndex: 'status', render: v => STATE[v] }, { title: '时间', render: (_, x: any) => <Time v={x.decided_at ?? x.expires_at} /> }]} /></Card>
+    <MyAppeals id={/^[0-9a-f]{8,64}$/.test(arg) ? arg : ''} />
     <Modal title="已同意" visible={!!proof} onCancel={() => setProof(null)} footer={<Button type="primary" onClick={() => setProof(null)}>关闭</Button>}><p>接入业务 SDK 的应用会自动带凭证重试。没有接入时，把下面这段放进重试请求的 <code>_meta</code>：</p>
       <pre className="secret mono">{JSON.stringify({ 'aigs/confirmation': proof }, null, 2)}</pre></Modal></>
 }

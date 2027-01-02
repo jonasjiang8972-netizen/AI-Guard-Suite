@@ -60,6 +60,11 @@ FUNCTIONS: dict[str, Fn] = {
     "alerts": Fn("告警处置", DAILY, (OPERATOR, SECADMIN), scoped=True, note="高风险告警只能由安全管理员处理"),
     "rules": Fn("策略编写、测试台、回退", DAILY, (SECADMIN,), scoped=True, note="规则对全平台生效，只有全部范围的人能改"),
     "observe": Fn("一键退回观察", None, (SECADMIN, SYSADMIN)),
+    "dlp": Fn("DLP 分级、处置和识别库", DAILY, (SECADMIN,), note="改动要走流程审批；退回观察不用"),
+    "appeals": Fn("误拦申诉", DAILY, (OPERATOR, SECADMIN), scoped=True, note="临时放行要走流程审批"),
+    "rollout": Fn("上线向导：走到下一阶段、登记告知", DAILY, (SYSADMIN,)),
+    "rollback": Fn("上线阶段一键退回", None, (SYSADMIN, SECADMIN)),
+    "vendor": Fn("服务商临时访问：查看记录、同意续期、提前收回", DAILY, (SYSADMIN, SECADMIN), locked=True),
     "approval": Fn("流程审批", None, (APPROVER,), locked=True, note="修改人和提交人不能审批自己的变更"),
     "identity": Fn("身份与令牌：登记、导入、核查", DAILY, (SYSADMIN, SECADMIN), module="identity"),
     "revoke": Fn("吊销令牌、停用凭据、对接凭据产品", None, (SECADMIN,), module="identity"),
@@ -179,6 +184,15 @@ def resolve(c: Connection, user_id: str, idp: list[str], group: bool = True) -> 
     return Access(user_id, roles_of(c, user_id, idp), table(c), modules(c), group)
 
 
+VENDOR = "vendor"
+
+
+def vendor(c: Connection, user_id: str, perms: dict[str, str], group: bool = False) -> Access:
+    """服务商的人：身份系统里给的其他角色、控制台里的分配都不算，只有批下来的那几项。"""
+    p = {k: {a: {"roles": [VENDOR] if perms.get(k) == "edit" or perms.get(k) and a == "view" else [], "users": []} for a in ("view", "edit")} for k in FUNCTIONS}
+    return Access(user_id, {VENDOR: None}, p, modules(c), group)
+
+
 def holds(c: Connection, user_id: str, role: str) -> bool:
     """不在请求里时，判断一个人现在还有没有某个角色。身份系统的角色以他最近一次登录时的为准。"""
     p = c.execute(select(db.people).where(db.people.c.id == user_id)).first()
@@ -217,6 +231,10 @@ class Scope:
 
     def has(self, kind: str, doc_id: str) -> bool:
         return self.all or doc_id in getattr(self, kind)
+
+    def allows(self, row: dict) -> bool:
+        """一条事件或申诉在不在范围里，和 cond 的口径一样。"""
+        return self.all or row.get("app_id") in self.apps or row.get("agent_id") in self.agents or row.get("server") in self.servers
 
     def need(self, kind: str, doc_id: str):
         # 和不存在时说法一样，不透露别的范围里有什么

@@ -30,9 +30,9 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown,
   return data
 }
 
-/** 上传文本文件（盘点清单）。 */
-export async function upload<T = any>(path: string, text: string): Promise<T> {
-  const r = await fetch(BASE + path, { method: 'POST', headers: { ...PAGE, 'Content-Type': 'text/plain' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
+/** 上传文件（盘点清单、识别项）。 */
+export async function upload<T = any>(path: string, text: string | Blob): Promise<T> {
+  const r = await fetch(BASE + path, { method: 'POST', headers: { ...PAGE, 'Content-Type': typeof text === 'string' ? 'text/plain' : 'application/octet-stream' }, body: text }).catch(() => { throw new Error('连不上控制面，请检查网络或服务状态') })
   const data = await r.json().catch(() => null)
   if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `导入失败（${r.status}）`)
   return data
@@ -76,7 +76,7 @@ export function useData<T = any>(path: string | null, every = 0) {
   return { data, error, at, reload }
 }
 
-export type User = { id: string; name: string; roles: string[]; perms: Record<string, 'view' | 'edit'>; modules: Record<string, boolean>; scopes: Record<string, string[] | null>; note?: string }
+export type User = { id: string; name: string; roles: string[]; perms: Record<string, 'view' | 'edit'>; modules: Record<string, boolean>; scopes: Record<string, string[] | null>; note?: string; vendor?: boolean }
 /** 能不能看或改功能清单里的某一项。接口会再查一遍，这里只决定显示什么。 */
 export const may = (u: User, fn: string, act: 'view' | 'edit' = 'edit') => act === 'view' ? fn in u.perms : u.perms[fn] === 'edit'
 export const can = (u: User, ...roles: string[]) => roles.some(r => u.roles.includes(r))

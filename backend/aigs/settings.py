@@ -102,6 +102,8 @@ class Settings:
     # 哪个租户。主租户是集团自己
     tenant: str = "main"
     # 令牌里写着员工属于哪个租户的字段，可以是一个或多个
+    # 服务商账号（身份系统里角色是 vendor）要用多因素认证登录。看令牌里的哪个字段，off 表示不检查
+    vendor_mfa: str = field(default_factory=lambda: os.environ.get("AIGS_VENDOR_MFA", "amr=mfa|otp|hwk|fido"))
     tenant_claim: str = field(default_factory=lambda: os.environ.get("AIGS_TENANT_CLAIM", "aigs_tenant"))
     # Prometheus 抓取 /metrics 时用的令牌，不配置就不开放
     metrics_token: str = field(default_factory=lambda: os.environ.get("AIGS_METRICS_TOKEN", ""))

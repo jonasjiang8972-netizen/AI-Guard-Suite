@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 
 import regex
 
+from ..common import now_iso
 from ..detection.masking import mask
-from .models import Condition, Mode, Rule, Scope
+from .models import Condition, Exemption, Mode, Rollout, Rule, Scope
 
 RANK = {"log": 0, "redact": 1, "strip": 2, "drop": 3, "deny": 4}
 
@@ -24,6 +25,8 @@ class Ctx:
     path: str = ""
     # 检查模型输出时，它回答的提问，只给检测模型参考
     prompt: str = ""
+    user: str = ""
+    posture: "Posture | None" = None
 
 
 def _in(wanted: list[str], value: str) -> bool:
@@ -39,12 +42,29 @@ def scope_matches(s: Scope, c: Ctx, roles: bool = True) -> bool:
     )
 
 
+@dataclass
+class Posture:
+    """上线阶段和临时放行。只会让规则少拦，不会多拦。"""
+    rollout: Rollout = field(default_factory=Rollout)
+    exemptions: list[Exemption] = field(default_factory=list)
+
+    def exempt(self, rule: Rule, c: "Ctx") -> str:
+        if rule.kind != "content" or not self.exemptions:
+            return ""
+        now = now_iso()
+        return next((e.id for e in self.exemptions if e.rule_id == rule.id and e.app_id == c.app and e.until > now and (not e.user_id or e.user_id == c.user)), "")
+
+    def live(self, c: "Ctx") -> bool:
+        """走到这个应用开拦截了吗。"""
+        return self.rollout.stage == "enforce" or self.rollout.stage != "observe" and c.app in self.rollout.apps
+
+
 def mode_of(rule: Rule, c: Ctx) -> Mode:
-    """同一条规则可以对 A1 阻断、对 A3 仍观察（FR-09）。取第一个匹配的覆盖项。"""
-    for o in rule.overrides:
-        if scope_matches(o, c):
-            return o.mode
-    return rule.mode
+    """同一条规则可以对 A1 阻断、对 A3 仍观察（FR-09）。取第一个匹配的覆盖项，再看上线阶段和临时放行。"""
+    mode = next((o.mode for o in rule.overrides if scope_matches(o, c)), rule.mode)
+    if mode == "block" and c.posture and (not c.posture.live(c) or c.posture.exempt(rule, c)):
+        return "observe"
+    return mode
 
 
 # ---------- C2：工具授权 ----------
@@ -305,6 +325,7 @@ def apply_content(rules: list[Rule], checkpoint: str, c: Ctx, texts: list[str], 
             "enforced": enforced, "severity": r.severity, "count": len(found),
             "categories": sorted({f["category"] for _, f in found}),
             "labels": sorted({f["label"] for _, f in found if f["category"] != "internal.keyword"})[:5],
+            **({"exempt": x} if c.posture and (x := c.posture.exempt(r, c)) else {}),
         })
         if RANK[r.action] > RANK[res.policy_action]:
             res.policy_action = r.action
@@ -327,7 +348,7 @@ def apply_content(rules: list[Rule], checkpoint: str, c: Ctx, texts: list[str], 
 
 def masked_excerpt(text: str, findings: list[dict], limit: int = 120) -> str:
     """审计里的摘要：敏感内容先打码，再截取命中处附近的一小段。"""
-    sens = [f for f in findings if f["category"].split(".")[0] in ("pii", "secret", "internal")]
+    sens = [f for f in findings if f["category"].split(".")[0] in ("pii", "secret", "internal", "dlp", "business", "code")]
     focus = min((f["start"] for f in findings), default=0)
     marked = _replace(text, [(f["start"], f["end"], mask(f["category"], text[f["start"]:f["end"]])) for f in sens])
     # 打码后长度会变，按命中前的脱敏文本长度重新定位
