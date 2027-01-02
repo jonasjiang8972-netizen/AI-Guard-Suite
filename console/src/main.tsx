@@ -1,20 +1,24 @@
 import '@arco-design/web-react/es/_util/react-19-adapter'
 import '@arco-design/web-react/dist/css/arco.min.css'
 import { Alert, Avatar, Badge, Breadcrumb, Button, ConfigProvider, Dropdown, Form, Input, Layout, Link, Menu, Select, Tag, Tooltip } from '@arco-design/web-react'
-import { IconCheckCircle, IconDashboard, IconFile, IconLock, IconMindMapping, IconMenuFold, IconMenuUnfold, IconMoonFill, IconNotification, IconPoweroff, IconSettings, IconStorage, IconSunFill } from '@arco-design/web-react/icon'
+import { IconCheckCircle, IconDashboard, IconFile, IconIdcard, IconLock, IconMindMapping, IconMenuFold, IconMenuUnfold, IconMoonFill, IconNotification, IconPoweroff, IconSend, IconSettings, IconStorage, IconSunFill } from '@arco-design/web-react/icon'
 import zhCN from '@arco-design/web-react/es/locale/zh-CN'
 import { type ComponentType, type ReactNode, StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Denied, TENANT, type User, api, home, may, signIn, useData } from './api'
 import { Access } from './pages/Access'
 import { Alerts } from './pages/Alerts'
+import { Appeals } from './pages/Appeals'
 import { Assets } from './pages/Assets'
 import { Audit } from './pages/Audit'
+import { Dlp } from './pages/Dlp'
 import { Group } from './pages/Group'
 import { Mine } from './pages/Mine'
 import { Overview } from './pages/Overview'
+import { Rollout } from './pages/Rollout'
 import { Rules } from './pages/Rules'
 import { Settings } from './pages/Settings'
+import { VendorSelf, Vendors } from './pages/Vendor'
 import { Failed, Providers } from './ui'
 import './style.css'
 
@@ -24,13 +28,15 @@ type Page = { id: string; label: string; icon: ReactNode; fns: string[]; view: C
 const PAGES: Page[] = [
   { id: 'overview', label: '总览', icon: <IconDashboard />, fns: ['overview'], view: Overview },
   { id: 'assets', label: '资产', icon: <IconStorage />, fns: ['assets', 'servers', 'identity'], view: Assets, children: [['apps', '应用', ['assets']], ['agents', 'Agent', ['assets']], ['servers', 'MCP 服务', ['servers']], ['discovered', '待登记', ['assets']], ['identity', '身份与令牌', ['identity']]] },
-  { id: 'alerts', label: '事件', icon: <IconNotification />, fns: ['alerts'], view: Alerts },
-  { id: 'rules', label: '策略', icon: <IconLock />, fns: ['rules'], view: Rules, children: [['list', '规则', ['rules']], ['bench', '测试台', ['rules']], ['changes', '流程审批', ['rules']]] },
+  { id: 'alerts', label: '事件', icon: <IconNotification />, fns: ['alerts', 'appeals'], view: p => p.arg === 'appeals' ? <Appeals {...p} /> : <Alerts {...p} />, children: [['list', '告警', ['alerts']], ['appeals', '误拦申诉', ['appeals']]] },
+  { id: 'rules', label: '策略', icon: <IconLock />, fns: ['rules', 'dlp'], view: p => p.arg === 'dlp' ? <Dlp {...p} /> : <Rules {...p} />, children: [['list', '规则', ['rules']], ['dlp', 'DLP', ['dlp']], ['bench', '测试台', ['rules']], ['changes', '流程审批', ['rules']]] },
+  { id: 'rollout', label: '上线', icon: <IconSend />, fns: ['rollout'], view: Rollout },
   { id: 'audit', label: '审计', icon: <IconFile />, fns: ['audit'], view: Audit, children: [['checkpoint', '检查点记录', ['audit']], ['confirmation', '操作确认', ['adminlog']], ['identity', '身份与凭据', ['audit']], ['approval', '流程审批记录', ['audit']], ['unmask', '双人授权', ['unmask']], ['admin', '管理员操作', ['adminlog']]] },
-  { id: 'settings', label: '设置', icon: <IconSettings />, fns: ['channels', 'domains', 'access', 'unmask', 'masking', 'commercial'], view: p => p.arg.startsWith('approval') ? <Settings {...p} /> : <Access {...p} />,
-    children: [['domains', '组织与资源域', ['domains']], ['access', '角色与授权', ['access', 'unmask', 'masking']], ['perms', '权限分派与商用设置', ['access', 'commercial']], ['approval', '流程审批通道', ['channels']]] },
+  { id: 'settings', label: '设置', icon: <IconSettings />, fns: ['channels', 'domains', 'access', 'unmask', 'masking', 'commercial', 'vendor'], view: p => p.arg === 'vendor' ? <Vendors {...p} /> : p.arg.startsWith('approval') ? <Settings {...p} /> : <Access {...p} />,
+    children: [['domains', '组织与资源域', ['domains']], ['access', '角色与授权', ['access', 'unmask', 'masking']], ['perms', '权限分派与商用设置', ['access', 'commercial']], ['approval', '流程审批通道', ['channels']], ['vendor', '服务商访问', ['vendor']]] },
   { id: 'group', label: '集团', icon: <IconMindMapping />, fns: ['group'], view: Group },
-  { id: 'mine', label: '待我确认', icon: <IconCheckCircle />, fns: [], view: Mine },
+  { id: 'vendor', label: '临时访问', icon: <IconIdcard />, fns: [], view: VendorSelf },
+  { id: 'mine', label: '我的', icon: <IconCheckCircle />, fns: [], view: Mine },
 ]
 const Mark = () => <svg viewBox="0 0 32 32" aria-hidden><rect width="32" height="32" rx="7" fill="rgb(var(--primary-6))" /><path d="M5 16h22" stroke="#fff" strokeWidth="2.5" /><circle cx="10" cy="16" r="3.5" fill="#fff" /><rect x="18.5" y="12.5" width="7" height="7" rx="1.5" fill="#fff" /></svg>
 const Logo = () => <div className="logo"><Mark /><span>AI Guard Suite</span></div>
@@ -74,7 +80,7 @@ const shown = (u: User, c: [string, string, string[]]) => sees(u, c[2]) && !(['d
 function Shell({ user }: { user: User }) {
   const [page, arg] = useHash(), [theme, toggle] = useTheme()
   const [collapsed, setCollapsed] = useState(innerWidth < 1200)
-  const pages = PAGES.filter(p => !p.fns.length || sees(user, p.fns)), now = pages.find(p => p.id === page) ?? pages[0]
+  const pages = PAGES.filter(p => p.id === 'vendor' ? user.vendor : p.id === 'mine' ? !user.vendor : sees(user, p.fns)), now = pages.find(p => p.id === page) ?? pages[0]
   const subs = now.children?.filter(c => shown(user, c)), sub = subs?.find(c => c[0] === arg.split('/')[0]) ?? subs?.[0]
   const [open, setOpen] = useState<string[]>(pages.filter(p => p.children).map(p => p.id))
   const todo = useData<any>(may(user, 'overview', 'view') ? '/api/overview' : null, 30000), mine = useData<any[]>('/api/confirmations/mine', 15000), homes = useData<{ items: { id: string; name: string }[] }>('/api/tenants/mine').data?.items ?? []

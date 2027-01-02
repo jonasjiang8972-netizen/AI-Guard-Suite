@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 
 import httpx
 
-from . import guard, patterns, recognizers
+from . import content_types, guard, patterns, recognizers
 from .normalize import languages, normalize, to_original
 
 # 一次请求最多检查这么多字。再长就不查了，由网关按“内容过长”处理，不按引擎故障处理
@@ -114,6 +114,7 @@ class Engine:
         found: list[Finding] = []
         if "sensitive" in detectors:
             found += self._sensitive(norm)
+            found += [Finding(cat, label, a, b, 0.8) for cat, (label, find) in content_types.FOUND.items() for a, b in find(norm)]
         sets, cues = [], []
         if detectors & {"injection", "indirect", "tool"}:
             sets.append(patterns.INJECTION)

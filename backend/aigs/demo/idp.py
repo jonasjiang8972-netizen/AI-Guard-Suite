@@ -30,6 +30,7 @@ USERS = {
     "ma.sec": {"name": "马骁", "title": "华东子公司 安全管理员", "roles": ["secadmin"], "department": "华东子公司", "aigs_tenant": "east"},
     "ke.sys": {"name": "柯敏", "title": "华东子公司 系统管理员", "roles": ["sysadmin"], "department": "华东子公司", "aigs_tenant": "east"},
     "fan.emp": {"name": "范悦", "title": "华东子公司 工单员工", "roles": ["ticket_staff"], "department": "华东子公司", "aigs_tenant": "east"},
+    "song.vendor": {"name": "宋远", "title": "服务商运维", "roles": ["vendor"], "department": "服务商", "amr": ["pwd", "mfa"]},
     "cust-1001": {"name": "测试客户 1001", "title": "外部客户", "roles": ["customer"], "customer_id": "C1001"},
 }
 AGENTS = {"cs-bot", "ticket-agent", "crm-connector", "lowcode-agent", "night-batch", "unknown-bot"}

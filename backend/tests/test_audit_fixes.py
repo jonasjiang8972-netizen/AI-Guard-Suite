@@ -113,7 +113,7 @@ def stream(text: str, step: int = 7, keywords=(), on_failure="open", detect=None
 
     async def real(texts, detectors, words=(), strict=False, prompt=""):
         return await ENGINE.detect([{"id": str(i), "text": t} for i, t in enumerate(texts)], detectors, list(words))
-    rt = SimpleNamespace(settings=SimpleNamespace(stream_window=50, stream_overlap=20), policy=SimpleNamespace(rules=rules, all_rules=rules),
+    rt = SimpleNamespace(settings=SimpleNamespace(stream_window=50, stream_overlap=20), policy=SimpleNamespace(rules=rules, all_rules=rules, bundle=SimpleNamespace(dlp=None)),
                          detection=SimpleNamespace(detect=detect or real), shadow=SimpleNamespace(rules=lambda *_: []))
     from aigs.policy.evaluate import Ctx
 

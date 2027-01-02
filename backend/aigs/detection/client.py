@@ -1,10 +1,12 @@
 """网关侧的检测客户端：超时加熔断。检测引擎全挂时网关仍能按故障策略工作（架构 §19）。"""
+import asyncio
 import re
 import time
 
 import httpx
 
 from .. import metrics
+from .normalize import normalize, to_original
 
 MAX_ITEMS = 20_000
 _LONE = re.compile(r"[\ud800-\udfff]")
@@ -27,6 +29,19 @@ class DetectionClient:
         self.max_failures, self.open_seconds = failures, open_seconds
         self.failures = 0
         self.open_until = 0.0
+        # 客户自己的识别项。在网关本地查：条目可能有几百个，不能每次请求都带给检测引擎
+        self.items: list = []
+        # 最长的识别项有多长。流式输出至少要扣住这么多字，否则会先放出前半截
+        self.reach = 0
+
+    def _own(self, texts: list[str], data: dict):
+        from ..policy.dlp import find
+        for text, out in zip(texts, data["items"], strict=True):
+            norm, index = normalize(text)
+            for item in self.items if norm else ():
+                for a, b in find(item, norm):
+                    a, b = to_original(index, a, b)
+                    out["findings"].append({"category": f"dlp.{item.id}", "label": item.name, "start": a, "end": b, "score": 1.0, "tier": "客户识别库"})
 
     @property
     def state(self) -> str:
@@ -64,6 +79,11 @@ class DetectionClient:
         self.failures = 0
         if data["status"] == "too_large":
             raise DetectionOversize("内容超过检测上限")
+        if self.items and "sensitive" in detectors:
+            try:
+                await asyncio.to_thread(self._own, texts, data) if sum(map(len, texts)) > 20_000 else self._own(texts, data)
+            except TimeoutError:
+                data["status"] = "partial"
         if strict and data["status"] == "partial":
             metrics.DETECT_FAILED.labels("partial").inc()
             raise DetectionUnavailable("检测模型不可用，只完成了规则检测")

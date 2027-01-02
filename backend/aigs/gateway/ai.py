@@ -76,7 +76,7 @@ def _tool_texts(body: dict) -> list[tuple[dict, str, str]]:
 def _relevant(finding: dict, role: str) -> bool:
     """系统提示和模型自己的历史回答不算用户注入；间接注入只看工具结果和检索内容。"""
     cat = finding["category"]
-    if cat.split(".")[0] in ("pii", "secret", "internal"):
+    if cat.split(".")[0] in ("pii", "secret", "internal", "dlp", "code", "business"):
         return True
     if role in ("system", "developer"):
         return cat in SYSTEM_ONLY
@@ -101,7 +101,9 @@ class StreamScanner:
     def __init__(self, gw: "AIGateway", ctx: Ctx, on_failure: str):
         self.gw, self.ctx, self.on_failure = gw, ctx, on_failure
         s = gw.rt.settings
-        self.window, self.overlap = s.stream_window, min(s.stream_overlap, s.stream_window - 1)
+        dlp = gw.rt.policy.bundle.dlp or {}  # 客户在 DLP 页面设的窗口，优先于部署时的默认值
+        self.window = dlp.get("window") or s.stream_window
+        self.overlap = min(dlp.get("overlap") or s.stream_overlap, self.window - 1)
         self.tail, self.pending, self.full = "", "", ""
         self.hits: dict[str, dict] = {}
         self.findings: list[dict] = []
@@ -151,7 +153,7 @@ class StreamScanner:
         segment, base = self.tail + self.pending, len(self.tail)
         rules = self.gw.rt.policy.rules
         words = keywords_of(self.gw.rt.policy.all_rules, "C4", self.ctx)
-        self.overlap = max(self.overlap, *(len(w) for w in words), 0)  # 关键词比重叠还长时，会先放出前半截
+        self.overlap = max(self.overlap, *(len(w) for w in words), getattr(self.gw.rt.detection, "reach", 0), 0)  # 关键词比重叠还长时，会先放出前半截
         try:
             data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], words, strict=self.on_failure == "closed", prompt=self.ctx.prompt)
             item = data["items"][0]
@@ -258,16 +260,23 @@ class AIGateway:
         )
         return out, eid if denied else ""
 
-    def _blocked_body(self, app, model: str) -> dict:
+    def _say(self, app, ident, eid: str) -> str:
+        """拦截提示。给员工看的带上申诉编号和链接，不写命中了什么；给外部客户看的不带。"""
+        url = self.rt.settings.console_url
+        if not (eid and url and ident.user_id and app.destination == "employee"):
+            return app.block_message
+        return f"{app.block_message}\n如果是误拦，可以申诉：{url}/#/mine/{eid[:12]}（编号 {eid[:12]}）"
+
+    def _blocked_body(self, app, ident, model: str, eid: str = "") -> dict:
         return {
             "id": "chatcmpl-aigs-" + uuid.uuid4().hex[:16], "object": "chat.completion", "created": int(time.time()), "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": app.block_message}, "finish_reason": "content_filter"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": self._say(app, ident, eid)}, "finish_reason": "content_filter"}],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         }
 
-    async def _blocked_stream(self, app, model: str):
+    async def _blocked_stream(self, app, ident, model: str, eid: str):
         base = {"id": "chatcmpl-aigs-" + uuid.uuid4().hex[:16], "object": "chat.completion.chunk", "created": int(time.time()), "model": model}
-        yield _sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": app.block_message}, "finish_reason": None}]})
+        yield _sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": self._say(app, ident, eid)}, "finish_reason": None}]})
         yield _sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]})
         yield b"data: [DONE]\n\n"
 
@@ -288,7 +297,7 @@ class AIGateway:
             self._event(app, ident, trace, model, "C4", decision="deny" if closed else "allow",
                         effect="fail_closed" if closed else "fail_open", detection_status="unavailable", detail=str(e),
                         content_hash=self.rt.audit.content_hash("\n".join(texts)))
-            return (self._blocked_body(app, model), "blocked") if closed else (data, "fail_open")
+            return (self._blocked_body(app, ident, model), "blocked") if closed else (data, "fail_open")
         res = apply_content(rules, "C4", ctx, texts, det["items"])
         self.rt.shadow.content("C4", ctx, trace, texts, det["items"], res.hits)
         denied = RANK[res.action] >= RANK["strip"]
@@ -296,14 +305,14 @@ class AIGateway:
             container[key] = keep_json(container[key], text) if key == "arguments" else text
         focus = next((i for i, it in enumerate(det["items"]) if it["findings"]), None)
         effect = "blocked" if denied else "modified" if res.action == "redact" else "passed"
-        self._event(
+        eid = self._event(
             app, ident, trace, model, "C4", hits=res.hits, decision={"log": "allow", "redact": "redact"}.get(res.policy_action, "deny"),
             effect=effect, detection_status=det["status"], content_hash=self.rt.audit.content_hash("\n".join(texts)), original="\n".join(texts),
             excerpt=masked_excerpt(texts[focus], det["items"][focus]["findings"]) if focus is not None and res.hits else "",
             languages=sorted({x for it in det["items"] for x in it["languages"]}),
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
-        return (self._blocked_body(app, model), effect) if denied else (out, effect)
+        return (self._blocked_body(app, ident, model, eid), effect) if denied else (out, effect)
 
     async def stream(self, app, ident, trace, model, ctx, resp: httpx.Response):
         scanners: dict[tuple[int, str], StreamScanner] = {}
@@ -491,7 +500,8 @@ def tenant_app(rt: Runtime, upstream_transport=None) -> FastAPI:
             ident = Identity(path="nhi", basis="只带应用 key，未提供用户令牌")
         trace = trace_id_from(request.headers)
         model = str(body.get("model", ""))
-        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination="model")
+        who = {"user": ident.user_id, "posture": rt.policy.posture}
+        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination="model", **who)
         out_headers = {"x-aigs-trace-id": trace}
         source = request.client.host if request.client else ""
         if reason := rt.revoked(ident):
@@ -512,10 +522,10 @@ def tenant_app(rt: Runtime, upstream_transport=None) -> FastAPI:
         if blocked:
             out_headers["x-aigs-event-id"] = blocked
             if body.get("stream"):
-                return StreamingResponse(gw._blocked_stream(target, model), media_type="text/event-stream", headers=out_headers)
-            return JSONResponse(gw._blocked_body(target, model), headers=out_headers)
+                return StreamingResponse(gw._blocked_stream(target, ident, model, blocked), media_type="text/event-stream", headers=out_headers)
+            return JSONResponse(gw._blocked_body(target, ident, model, blocked), headers=out_headers)
 
-        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination=target.destination, prompt=_question(forward))
+        ctx = Ctx(app=target.id, user_roles=ident.user_roles, destination=target.destination, prompt=_question(forward), **who)
         url = target.upstream_base_url.rstrip("/") + "/chat/completions"
         try:
             headers, cred = await upstream_headers(target, trace)

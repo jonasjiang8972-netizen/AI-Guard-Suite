@@ -33,17 +33,22 @@ from ..tenancy import MAIN
 from . import (
     access,
     access_api,
+    appeals,
     approval_api,
     approvals,
     db,
+    dlp,
     identity_api,
     login,
     nhi,
     notify,
+    requests,
+    rollout,
     service,
     signing,
     tenants,
     unmask,
+    vendor,
 )
 from .service import Problem, admin_event
 from .siem import Forwarder
@@ -276,6 +281,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         with store.write() as c:
             service.expire_confirmations(store, c)
             approvals.expire(store, c)
+            appeals.expire(store, c)
+            vendor.expire(store, c)
             unmask.expire(store, c)
             unmask.purge(c)
             access.lapse(c)
@@ -359,6 +366,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         request.state.claims = claims
         idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
         user = {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"])}
+        if access.VENDOR in verifier.console_roles(claims):
+            return guest(request, claims, user)
         with store.read() as c:
             acc = access.resolve(c, user["id"], idp, settings.tenant == MAIN)
         if not acc.roles and not verifier.belongs(claims):
@@ -371,6 +380,20 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                     access.seen(store, c, user, idp)
                 met[user["id"]] = (time.monotonic(), mark)
         return {**user, "roles": list(acc.roles), "access": acc}
+
+    trail = vendor.Trail(store)
+
+    def guest(request: Request, claims: dict, user: dict) -> dict:
+        """服务商的人：没有批下来的授权就什么都看不到；每次查看和操作都留痕。"""
+        if settings.vendor_mfa != "off" and not vendor.strong(claims, settings.vendor_mfa):
+            raise HTTPException(403, "服务商账号必须用多因素认证登录。请在身份系统里开启后重新登录")
+        with store.read() as c:
+            g = vendor.active(c, user["id"])
+            acc = access.vendor(c, user["id"], g.fns if g else {})
+        path = request.url.path.removeprefix(request.scope.get("root_path", ""))
+        if not path.startswith(("/api/me", "/api/vendor/", "/api/confirmations", "/api/tenants", "/api/meta")):
+            trail.note(user, request.method, path, g.id if g else "", request.headers.get("x-aigs-console") == "poll")
+        return {**user, "roles": [access.VENDOR], "access": acc, "vendor": True}
 
     def admits(claims: dict) -> bool:
         """集团的租户切换用：同一个人按本租户的编号能不能进来。"""
@@ -450,7 +473,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         acc = user["access"]
         with store.read() as c:
             names = {d["id"]: d["name"] for d in db.all_docs(c, db.domains)}
-        return {"id": user["id"], "name": user["name"], "roles": user["roles"], "perms": acc.summary(), "modules": acc.modules, "note": request.state.claims.get("roles_note", ""),
+        return {"id": user["id"], "name": user["name"], "roles": user["roles"], "perms": acc.summary(), "modules": acc.modules, "note": request.state.claims.get("roles_note", ""), "vendor": bool(user.get("vendor")),
                 "scopes": {r: None if d is None else sorted(names.get(x, x) for x in d) for r, d in acc.roles.items()}}
 
     # ---------- 总览 ----------
@@ -676,6 +699,16 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     identity_api.register(app, store, settings, need, credentials, reload_connectors, check_credential, _csv)
     approval_api.register(app, store, settings, need, hub)
     access_api.register(app, store, settings, need, person, within, credentials, registry)
+    rollout.register(app, store, settings, need)
+    appeals.register(app, store, settings, need, person, within)
+    vendor.register(app, store, settings, need, person)
+
+    async def sense(text: str) -> list[dict]:
+        try:
+            return (await find_sensitive([text]))[0]
+        except httpx.HTTPError as e:
+            raise Problem(503, "检测引擎暂时不可用，稍后再试") from e
+    dlp.register(app, store, settings, need, sense)
 
     # ---------- MCP 准入 ----------
 
@@ -1041,6 +1074,10 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         with store.read() as c:
             out, sc = [], within(c, user)
             for ch in c.execute(select(db.changes).order_by(db.changes.c.created_at.desc()).limit(200)).all():
+                if ch.kind:
+                    if sc.all:
+                        out.append({**requests.row(c, ch), "approval": approval_api.progress(c, ch.id), "only": sorted(service.chain(c, ch.id) or [])})
+                    continue
                 new = service.get_version(c, ch.rule_id, ch.version)
                 if not sc.rule(new.doc):
                     continue

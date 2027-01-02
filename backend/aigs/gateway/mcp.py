@@ -734,7 +734,7 @@ class Call:
         self.hide: list[str] = []
         self.ctx = Ctx(
             app=self.agent.app_id if self.agent else "", agent=self.agent.id if self.agent else "", server=self.server_id,
-            user_roles=ident.user_roles, claims=ident.user_claims, path=ident.path,
+            user_roles=ident.user_roles, claims=ident.user_claims, path=ident.path, user=ident.user_id, posture=policy.posture,
         )
 
     def set_tool(self, name: str):

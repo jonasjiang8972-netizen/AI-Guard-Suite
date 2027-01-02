@@ -99,6 +99,7 @@ def seed(st: Stack) -> dict[str, str]:
             sysadmin.put(f"/api/credentials/{cred['id']}", json={"name": "邮件服务 key", "kind": "api_key", "replaceable": "no", "rotate_days": 90})
             sysadmin.post(f"/api/credentials/{cred['id']}/check")
 
+        _stage(st)
         for g in GRANTS:
             publish(sec, approver, g, "演示环境授权")
         current = {r["id"]: r for r in sec.get("/api/rules").json()}
@@ -110,6 +111,16 @@ def seed(st: Stack) -> dict[str, str]:
         _access(st, sec)
     st.sync()
     return keys
+
+
+def _stage(st: Stack):
+    """正式环境每一步都要运行满天数、满足条件再审批。演示环境等不了，直接写到“开启拦截”。"""
+    from ..control import rollout
+    store = st.services["control"].app.apps["main"].state.store
+    with store.write() as c:
+        for to in ("pilot", "expand", "enforce"):
+            rollout.put(c, to, [] if to == "enforce" else ["A1"], {"name": "演示数据"}, "演示环境预置", "演示环境直接走到开启拦截")
+        store.bump(c)
 
 
 def _approval(st: Stack, sysadmin, sec):

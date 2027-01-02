@@ -39,6 +39,9 @@ SYSTEM = {"id": "system", "name": "系统", "roles": []}
 
 def bootstrap(store: db.Store):
     with store.write() as c:
+        if not c.execute(select(db.rules.c.id).limit(1)).first():
+            # 新装的从“只观察”开始；从旧版本升级来的规则已经在拦，不能升级完就不拦了
+            db.put_doc(c, db.settings, "rollout", {"stage": "observe", "apps": [], "since": now_iso()})
         for r in BUILTIN + CONTENT:
             if not c.execute(select(db.rules.c.id).where(db.rules.c.id == r.id)).first():
                 add_version(store, c, r, SYSTEM, "厂商预置", "初始预置", activate_as="preset", approved_by="出厂配置")
@@ -195,6 +198,9 @@ def timeout_change(store, c: Connection, change_id: str):
     """全部审批人超时：按驳回处理，要改出新版本再提交。"""
     ch = c.execute(select(db.changes).where(db.changes.c.id == change_id)).first()
     c.execute(update(db.changes).where(db.changes.c.id == change_id).values(status="timeout", decided_name="系统", decided_at=now_iso(), comment="超时无人处理，按驳回处理"))
+    if ch.kind:
+        from . import requests
+        return requests.HANDLERS[ch.kind].refused(store, c, ch, {"id": "system", "name": "系统"}, "超时无人处理")
     set_stage(c, ch.rule_id, ch.version, stage="rejected")
     store.bump(c)
 
@@ -221,6 +227,9 @@ def decide(store, c: Connection, change_id: str, approve: bool, actor: dict, com
         raise Problem(404, "没有这张审批单")
     if ch.status != "pending":
         raise Problem(409, "这张审批单已经处理过")
+    if ch.kind:
+        from . import requests
+        return requests.decide(store, c, ch, approve, actor, comment, **via)
     v = need_version(c, ch.rule_id, ch.version)
     if actor["id"] in (ch.author, v.author):
         raise Problem(403, "修改人和提交人不能审批自己的变更")
@@ -388,12 +397,14 @@ def shadow_short(c: Connection, v) -> str:
 # ---------- 下发 ----------
 
 def bundle(store, c: Connection) -> Bundle:
-    from . import nhi
+    from . import appeals, dlp, nhi, rollout
     from .tenants import info
+    config = dlp.current(c)
     return Bundle(
+        rollout=rollout.current(c), exemptions=appeals.live(c), dlp=config.model_dump(include={"items", "window", "overlap"}) | {"items": [i.model_dump() for i in config.items if i.enabled]} if config else None,
         tenant=info(c),
         revision=int(store.get_kv(c, "revision", "0")), generated_at=now_iso(), apps=[App(**x) for x in db.all_docs(c, db.apps)],
-        agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c),
+        agents=[Agent(**x) for x in db.all_docs(c, db.agents)], servers=[Server(**_public(x)) for x in db.all_docs(c, db.servers)], rules=active_rules(c) + (config.rules() if config else []),
         connectors=[Connector(**x) for x in db.all_docs(c, db.connectors)],
         blocked_refs=list(c.execute(select(db.credentials.c.ref).where(db.credentials.c.status != "active")).scalars()),
         revocations=[Revocation(kind=r.kind, id=r.id, since=r.since) for r in c.execute(select(db.revocations))],
@@ -409,7 +420,7 @@ def _public(server: dict) -> dict:
 
 def ingest(store, batch: list[dict]) -> int:
     """网关上报的一批事件。整批合起来写：高峰时每秒几百条，逐条写库跟不上。"""
-    from . import nhi
+    from . import dlp, nhi
     shadow: dict[str, list[dict]] = {"shadow_counts": [], "shadow_record": []}
     events, snaps, boxes = [], {}, {}
     for e in batch:
@@ -443,6 +454,7 @@ def ingest(store, batch: list[dict]) -> int:
         _daily(c, fresh)
         _discover(c, fresh)
         nhi.track(store, c, fresh)
+        dlp.watch(store, c, fresh)
         _alert(c, fresh, apps, servers)
         for e in fresh:
             if e["id"] in snaps:
@@ -496,7 +508,10 @@ def _alert(c: Connection, batch: list[dict], apps: dict, servers: dict):
         bad = e.get("decision") in ("deny", "confirm", "strip") and e.get("mode") in ("alert", "block")
         log_only = e.get("mode") == "alert" and e.get("hits")
         if not (failed or hard or bad or log_only or e.get("rule_id") in ALWAYS_ALERT):
-            continue
+            asked = next((h for h in e.get("hits") or [] if h.get("alert")), None)
+            if not asked:
+                continue
+            e = {**e, **{k: asked[k] for k in ("rule_id", "rule_name", "mode", "severity")}}
         title = ("检测不可用，按故障策略放行" if e["effect"] == "fail_open" else "检测不可用，按故障策略拒绝") if failed else e.get("rule_name") or e.get("detail") or "拦截"
         key = "|".join(str(e.get(k) or "") for k in ("rule_id", "effect", "app_id", "agent_id", "user_id", "server", "tool")) + ("" if e.get("rule_id") else "|" + title)
         g = groups.setdefault(key, [0, e["ts"], title, e])

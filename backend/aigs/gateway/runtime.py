@@ -16,6 +16,8 @@ from ..credentials import Credentials
 from ..detection.client import DetectionClient
 from ..identity import Identity, TokenVerifier, revoked
 from ..originals import seal
+from ..policy.dlp import Item
+from ..policy.evaluate import Posture
 from ..policy.models import Agent, App, Bundle, Rule, Server
 from ..settings import Settings
 from ..sts import TokenService
@@ -51,6 +53,7 @@ class PolicyCache:
         self.builtin: dict[str, Rule] = {r.id: r for r in b.rules if r.kind == "builtin"}
         self.revocations: dict[tuple[str, str], int] = {(r.kind, r.id.lower() if r.kind == "user" else r.id): r.since for r in b.revocations}
         self.disabled: set[str] = set(b.disabled_users)
+        self.posture = Posture(b.rollout, b.exemptions)
         self.credentials.load(b.connectors, b.blocked_refs)
         self.on_load(b)
 
@@ -272,6 +275,8 @@ class Runtime:
 
     def _loaded(self, b: Bundle):
         self.verifier.configure(b.tenant)
+        self.detection.items = [Item.model_construct(**x) for x in (b.dlp or {}).get("items", [])]
+        self.detection.reach = max((i.reach for i in self.detection.items), default=0)
         try:
             self.sts.load(b.signing, self.settings.hash_key)
         except ValueError:

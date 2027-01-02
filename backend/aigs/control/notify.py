@@ -110,15 +110,15 @@ def binding(c: Connection, channel: str, user_id: str):
 
 # ---------- 流程审批 ----------
 
-def start(store, c: Connection, change_id: str, target: str, facts: list, banned: set[str]):
+def start(store, c: Connection, change_id: str, target: str, facts: list, banned: set[str], label: str = "规则变更"):
     """提交审批时调用。没有配置 IM 审批就什么都不做，仍在控制台审批。"""
     from .access import modules
     doc = db.get_doc(c, db.notify_routes, RULE_CHANGE)
     if not doc or not doc["enabled"] or not modules(c)["im"]:
         return
-    c.execute(insert(db.approvals).values(id=change_id, route={**doc, "facts": facts, "target": target, "banned": sorted(banned)}, level=-1))
+    c.execute(insert(db.approvals).values(id=change_id, route={**doc, "facts": facts, "target": target, "banned": sorted(banned), "label": label}, level=-1))
     if doc["cc"] and store.settings.smtp_host:
-        queue(c, "mail", "", doc["cc"], "待审批：规则变更", facts, "rules/changes", approval_id=change_id, level="抄送")
+        queue(c, "mail", "", doc["cc"], f"待审批：{label}", facts, "rules/changes", approval_id=change_id, level="抄送")
     advance(store, c, change_id)
 
 
@@ -136,7 +136,7 @@ def advance(store, c: Connection, change_id: str) -> bool:
             event(store, c, "skip", route["target"], f"跳过{lv['title']} {b.user_name if b else lv['user_id']}：{why}", change_id=change_id)
             continue
         c.execute(update(t).where(t.c.id == change_id).values(level=i, user_id=b.user_id, user_name=b.user_name, deadline=later(route["timeout_minutes"])))
-        queue(c, "card", route["channel"], [b.im_user], "待审批：规则变更", route["facts"], "rules/changes", approval_id=change_id, user_id=b.user_id, user_name=b.user_name, level=lv["title"])
+        queue(c, "card", route["channel"], [b.im_user], f"待审批：{route.get('label', '规则变更')}", route["facts"], "rules/changes", approval_id=change_id, user_id=b.user_id, user_name=b.user_name, level=lv["title"])
         if not first:
             event(store, c, "escalate", route["target"], f"超时没有处理，升级给{lv['title']} {b.user_name}", change_id=change_id)
         return True

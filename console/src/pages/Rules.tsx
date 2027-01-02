@@ -157,17 +157,20 @@ function Changes({ user }: { user: User }) {
   const STATE: Record<string, string> = { approved: '已通过', rejected: '已驳回', superseded: '已被新版本替代', timeout: '超时，按驳回处理' }
   if (!data) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation />}</Card>
   const pend = data.filter(c => c.status === 'pending')
-  const decide = (c: any, approve: boolean) => ask({ title: approve ? '通过并生效' : '驳回', action: approve ? '通过' : '驳回', danger: approve && c.new.mode === 'block', done: approve ? '已通过，几秒内在网关生效' : '已驳回',
+  const decide = (c: any, approve: boolean) => ask(c.kind ? { title: approve ? '通过' : '驳回', action: approve ? '通过' : '驳回', danger: approve && c.kind !== 'vendor', done: approve ? '已通过' : '已驳回', impact: <p>{c.title}。{approve ? '通过后立即生效。' : '维持现状。'}</p>, run: async comment => { await api(`/api/changes/${c.id}/decision`, 'POST', { approve, comment }); reload() } } : { title: approve ? '通过并生效' : '驳回', action: approve ? '通过' : '驳回', danger: approve && c.new.mode === 'block', done: approve ? '已通过，几秒内在网关生效' : '已驳回',
     impact: <p>「{c.rule_name}」版本 {c.version}{approve ? '会立即生效' : '不会生效，当前版本不变'}。{approve && c.new.mode === 'block' && '这条规则会开始真正拦截。'}</p>, run: async comment => { await api(`/api/changes/${c.id}/decision`, 'POST', { approve, comment }); reload() } })
   return <><Failed error={error} retry={reload} />{pend.length === 0 && <Card><Empty description="没有等待审批的变更" /></Card>}
-    {pend.map(c => { const mine = may(user, 'approval') && c.author !== user.id && c.version_author !== user.id && (!c.approval || !c.only.length || c.only.includes(user.id))
+    {pend.filter(c => c.kind).map(c => { const can = may(user, 'approval') && !c.banned.includes(user.id) && (!c.approval || !c.only.length || c.only.includes(user.id))
+      return <Card key={c.id}><Title extra={can && <Space><Button onClick={() => decide(c, false)}>驳回</Button><Button type="primary" onClick={() => decide(c, true)}>通过</Button></Space>}>{c.kind_label}：{c.title.replace(/^[^：]+：/, '')}</Title>
+        <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!can && (c.banned.includes(user.id) ? '。提交人和当事人不能审批。' : '。等待流程审批人处理。')}</p>{c.approval && <Progress a={c.approval} />}<div style={{ marginTop: 12 }}><Facts rows={c.facts} /></div></Card> })}
+    {pend.filter(c => !c.kind).map(c => { const mine = may(user, 'approval') && c.author !== user.id && c.version_author !== user.id && (!c.approval || !c.only.length || c.only.includes(user.id))
       return <Card key={c.id}><Title extra={mine && <Space><Button onClick={() => decide(c, false)}>驳回</Button><Button type="primary" onClick={() => decide(c, true)}>通过</Button></Space>}>{c.rule_name}　版本 {c.version}</Title>
         <p>{c.reason}</p><p className="muted">{c.author_name} 提交于 <Time v={c.created_at} />{!mine && (may(user, 'approval') && c.author !== user.id && c.version_author !== user.id ? '。这张单走 IM 审批，只有审批链上的人能处理。' : '。等待流程审批人处理，修改人不能审批自己的变更。')}</p>{c.approval && <Progress a={c.approval} />}
         <div className="compare">{c.old && <div><Typography.Title heading={6}>现在</Typography.Title><Body r={c.old} /></div>}<div><Typography.Title heading={6}>{c.old ? '改为' : '新规则（现在没有这条）'}</Typography.Title><Body r={c.new} /></div></div>
         <Typography.Title heading={6}>测试依据</Typography.Title>
         <Facts rows={[['沙箱测试', c.report ? <>{c.report.status === 'passed' ? '通过' : '没有通过'}，{c.report.total} 条样本，应拦的拦住 {percent(c.report.hit_rate)}，误拦 {percent(c.report.false_rate)}。<Link href={`#/rules/bench/${c.rule_id}@${c.version}`}>看报告</Link>{c.report.waive.map((w: any) => <p key={w.id} className="caution">豁免 {w.id}：{w.reason}</p>)}</> : '没有报告'],
           ['影子运行', !c.shadow ? '没有运行' : c.shadow.evaluated === 0 ? <span className="caution">还没有相关请求经过，没有参考数据</span> : `看过 ${c.shadow.evaluated} 次请求，生效后会拦 ${c.shadow.stop + c.shadow.confirm} 次，其中新增拦截 ${c.shadow.new_stop}、新增放行 ${c.shadow.new_pass}`], ...(c.shadow?.evaluated && c.shadow_short ? [['提醒', <span className="caution">{c.shadow_short}</span>]] as any : [])]} /></Card> })}
-    <Card><Title>处理过的</Title><Table rowKey="id" data={data.filter(c => c.status !== 'pending')} pagination={pages(10, true)} scroll={{ x: 640 }} noDataElement="还没有处理过的变更。" columns={[{ title: '规则', dataIndex: 'rule_name' }, { title: '版本', dataIndex: 'version' }, { title: '结果', dataIndex: 'status', render: v => STATE[v] }, { title: '修改人', dataIndex: 'author_name' }, { title: '审批人', dataIndex: 'decided_name' }, { title: '在哪里审批', render: (_, c: any) => c.status !== 'approved' && c.status !== 'rejected' ? '' : c.approval?.reference ? <>IM<div className="mono muted">{c.approval.reference}</div></> : '控制台' }, { title: '时间', dataIndex: 'decided_at', render: v => <Time v={v} /> }]} /></Card></>
+    <Card><Title>处理过的</Title><Table rowKey="id" data={data.filter(c => c.status !== 'pending')} pagination={pages(10, true)} scroll={{ x: 640 }} noDataElement="还没有处理过的变更。" columns={[{ title: '事项', render: (_, c: any) => <>{c.rule_name}<div className="muted">{c.kind_label ?? '规则变更'}</div></> }, { title: '版本', dataIndex: 'version' }, { title: '结果', dataIndex: 'status', render: v => STATE[v] }, { title: '修改人', dataIndex: 'author_name' }, { title: '审批人', dataIndex: 'decided_name' }, { title: '在哪里审批', render: (_, c: any) => c.status !== 'approved' && c.status !== 'rejected' ? '' : c.approval?.reference ? <>IM<div className="mono muted">{c.approval.reference}</div></> : '控制台' }, { title: '时间', dataIndex: 'decided_at', render: v => <Time v={v} /> }]} /></Card></>
 }
 
 const FIELDS: SearchField[] = [['name|id', '规则'], ['checkpoint', '检查点', Object.fromEntries(CHECKPOINTS.map(([c, l]) => [c, `${c} ${l}`]))], ['kind', '类型', KIND], ['mode', '模式', MODE]]
@@ -175,12 +178,12 @@ const FIELDS: SearchField[] = [['name|id', '规则'], ['checkpoint', '检查点'
 export function Rules({ user, arg }: { user: User; arg: string }) {
   const { data, error, reload } = useData<any[]>('/api/rules', 5000)
   const [creating, setCreating] = useState(false), [revoking, setRevoking] = useState(false), [q, setQ] = useState<any>({})
-  const ask = useAsk()
+  const ask = useAsk(), rollout = useData<any>(may(user, 'rollout', 'view') ? '/api/rollout' : null).data
   if (arg === 'changes') return <Changes user={user} />
   if (arg === 'bench' || arg.startsWith('bench/')) return <Bench user={user} arg={arg.slice(6)} />
   if (!data) return <Card><Failed error={error} retry={reload} />{!error && <Skeleton animation text={{ rows: 6 }} />}</Card>
   const sel = data.find(r => r.id === arg), on = data.filter(r => r.active && (r.mode !== 'observe' || r.overrides.length)), sec = may(user, 'rules')
-  return <Card><Title>规则</Title><Search fields={FIELDS} onSearch={setQ} />
+  return <Card><Title>规则</Title>{rollout && rollout.stage !== 'enforce' && <Alert type="warning" style={{ marginBottom: 16 }} content={<>现在的上线阶段是“{rollout.stages[rollout.stage]}”，设成阻断的规则{rollout.stage === 'observe' ? '也只记录' : `只对 ${rollout.apps.join('、')} 拦截`}。<Link href="#/rollout">去看上线进度</Link></>} />}<Search fields={FIELDS} onSearch={setQ} />
     <div className="toolbar"><Space wrap>{sec && <Button type="primary" icon={<IconPlus />} onClick={() => setCreating(true)}>新建规则</Button>}{sec && <Button onClick={() => setRevoking(true)}>按时间撤回</Button>}</Space>
       {may(user, 'observe') && on.length > 0 && <Button status="danger" onClick={() => ask({ title: '全部退回观察模式', action: '全部退回观察', danger: true, done: '全部规则已退回观察', impact: <p>{on.length} 条规则立即停止拦截和告警，只记录。已封禁的服务、工具和已冻结的 Agent 不受影响。用于业务受影响时快速止损。</p>, run: async reason => { await api('/api/rules/observe-all', 'POST', { reason }); reload() } })}>全部退回观察</Button>}</div>
     <Failed error={error} retry={reload} />

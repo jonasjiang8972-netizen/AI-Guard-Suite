@@ -60,6 +60,8 @@ class Rule(BaseModel):
     categories: list[str] = []
     keywords: list[str] = []
     min_score: float = 0.7
+    # 除了处置，命中后另外产生一条告警。脱敏后照常放行的请求，平时不告警
+    alert: bool = False
     action: Literal["log", "redact", "strip", "drop", "deny"] = "log"
     # tool_grant：授权条件。没有任何授权命中的调用按默认拒绝处理
     allow_autonomous: bool = False
@@ -211,6 +213,23 @@ class Revocation(BaseModel):
     since: int
 
 
+class Rollout(BaseModel):
+    """上线走到哪一步（FR-35）。只观察时，任何规则都不拦；试点和扩大时，只对名单里的应用拦；开启拦截后按规则自己的模式。"""
+
+    stage: Literal["observe", "pilot", "expand", "enforce"] = "enforce"
+    apps: list[str] = []
+
+
+class Exemption(BaseModel):
+    """误拦申诉批下来的临时放行：某条内容规则，对某个应用里的某个人，在到期之前只记录不拦。"""
+
+    id: str
+    rule_id: str
+    app_id: str
+    user_id: str = ""
+    until: str
+
+
 class Bundle(BaseModel):
     tenant: dict | None = None
     """控制面下发给数据面的完整策略快照。"""
@@ -221,6 +240,10 @@ class Bundle(BaseModel):
     agents: list[Agent] = []
     servers: list[Server] = []
     rules: list[Rule] = []
+    rollout: Rollout = Rollout()
+    exemptions: list[Exemption] = []
+    # 客户自己的识别项和流式窗口
+    dlp: dict | None = None
     # 影子运行中的候选版本：只记录，不生效
     shadow: list[Rule] = []
     connectors: list[Connector] = []

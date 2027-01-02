@@ -31,7 +31,7 @@ MARK = "x-aigs-console"
 ATTEMPT_SECONDS = 600
 NEXT = re.compile(r"^[A-Za-z0-9/_\-.%]{0,300}$")
 # 会话里只留判断身份要用的字段
-KEEP = ("iss", "sub", "raw_sub", "base_sub", "roles_note", "oid", "name", "preferred_username", "upn", "email", "department")
+KEEP = ("iss", "sub", "raw_sub", "base_sub", "roles_note", "amr", "acr", "oid", "name", "preferred_username", "upn", "email", "department")
 ERRORS = {"denied": "身份系统没有允许这次登录", "expired": "登录超时或已经用过，请重新登录", "failed": "和身份系统的对接出错，请联系管理员", "tenant": "你的账号不属于这个租户", "barred": "你的账号已被禁用，或授权已被吊销"}
 
 

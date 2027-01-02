@@ -1,6 +1,6 @@
 """脱敏掩码。单独成文件，网关不必为它加载识别器依赖。"""
 
-MASK_LABEL = {"secret": "密钥", "internal": "内部信息"}
+MASK_LABEL = {"secret": "密钥", "internal": "内部信息", "business": "内部信息", "dlp": "内部信息", "code": "源代码"}
 
 
 def mask(category: str, value: str) -> str:
