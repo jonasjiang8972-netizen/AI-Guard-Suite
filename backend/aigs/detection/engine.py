@@ -38,7 +38,7 @@ class Finding:
 class Engine:
     def __init__(self, guards: list[guard.Guard] | None = None):
         self.recognizers = recognizers.build()
-        self.guards = guards or []
+        self.guards = guard.arrange(guards or [])
         self.http = httpx.AsyncClient()
 
     def _sensitive(self, text: str) -> list[Finding]:
@@ -68,6 +68,29 @@ class Engine:
                 f.score = max(f.score, STRONG)
         return found
 
+    @classmethod
+    def _attacks(cls, text: str, sets, cues) -> list[Finding]:
+        return cls._patterns(text, sets) + [f for group in cues for f in cls._combine(text, *group)]
+
+    @staticmethod
+    def _combine(text: str, category: str, rows) -> list[Finding]:
+        """几个线索凑在一起才算。换了说法的注入，单看哪一句都像正常的话，但会同时出现“之前的不算了”和“以后听我的”。
+
+        只看相距不远的：长文档里东一句西一句凑齐的不算。同一种线索出现几次只算一次。
+        """
+        hits = sorted((m.start(), m.end(), name, weight) for name, weight, regex in rows for m in regex.finditer(text))
+        out: list[Finding] = []
+        last: dict[str, tuple[int, int, float]] = {}  # 每种线索最近一次出现在哪
+        for start, end, name, weight in hits:
+            if out and start < out[-1].end:
+                continue
+            last[name] = (start, max(end, start + 1), weight)
+            near = {k: v for k, v in last.items() if start - v[0] <= patterns.CUE_SPAN}
+            if sum(v[2] for v in near.values()) >= 1:
+                out.append(Finding(category, "、".join(near), min(v[0] for v in near.values()), max(v[1] for v in near.values()), 0.8))
+                last = {}
+        return out
+
     def rules(self, text: str, detectors: set[str], keywords: list[str]) -> tuple[list[Finding], list[str]]:
         """长文字切成有重叠的几段分别检查，重叠比最长的固定格式（私钥）还长。"""
         if len(text) <= CHUNK:
@@ -91,15 +114,18 @@ class Engine:
         found: list[Finding] = []
         if "sensitive" in detectors:
             found += self._sensitive(norm)
-        sets = []
+        sets, cues = [], []
         if detectors & {"injection", "indirect", "tool"}:
             sets.append(patterns.INJECTION)
+            cues += patterns.CUES
         if "indirect" in detectors:
             sets.append(patterns.INDIRECT)
+            cues += patterns.INDIRECT_CUES
         if "tool" in detectors:
             sets.append(patterns.TOOL_POISONING)
+            cues += patterns.TOOL_CUES
         if sets:
-            found += self._patterns(norm, sets)
+            found += self._attacks(norm, sets, cues)
         if sets or "sensitive" in detectors:
             for m in _B64.finditer(norm):
                 raw = re.sub(r"[\r\n=]", "", m.group()).replace("-", "+").replace("_", "/")
@@ -108,7 +134,7 @@ class Engine:
                 except (binascii.Error, ValueError, UnicodeDecodeError):
                     continue
                 inner = normalize(decoded)[0]
-                hit = self._patterns(inner, sets) + (self._sensitive(inner) if "sensitive" in detectors else [])
+                hit = self._attacks(inner, sets, cues) + (self._sensitive(inner) if "sensitive" in detectors else [])
                 for f in {f.category: f for f in hit if f.score >= STRONG}.values():
                     found.append(Finding(f.category, f"Base64 编码：{f.label}", m.start(), m.end(), f.score))
         low = norm.lower()
@@ -126,19 +152,20 @@ class Engine:
             found.append(Finding("hidden_text", "不可见标签字符", tags[0], tags[-1] + 1, 0.9))
         return found, languages(unicodedata.normalize("NFKC", text))
 
-    async def _models(self, todo: list[tuple[dict, str]], external: bool, prompt: str = "") -> str:
+    async def _models(self, todo: list[tuple[dict, str]], prompt: str = "") -> str:
         """结构化返回动辄几百个短字段，逐个送模型会把算力打满。短的先合并成一段问一次，有问题再逐个问。"""
         groups: list[list[tuple[dict, str]]] = []
-        size = MERGE_CHARS + 1
+        size, last = MERGE_CHARS + 1, None
         for o, t in todo:
-            if size + len(t) > MERGE_CHARS:
+            # 员工写的和外部来的不能合成一段问，判断标准不一样
+            if size + len(t) > MERGE_CHARS or o["external"] != last:
                 groups.append([])
-                size = 0
+                size, last = 0, o["external"]
             groups[-1].append((o, t))
             size += len(t) + 1
         gate, status = asyncio.Semaphore(MAX_MODEL_CALLS), ["ok"]
 
-        async def ask(text: str) -> list[Finding]:
+        async def ask(text: str, external: bool) -> list[Finding]:
             async with gate:
                 found, st = await self._model(text, external, prompt)
             if st != "ok":
@@ -146,11 +173,11 @@ class Engine:
             return found
 
         async def one(group: list[tuple[dict, str]]):
-            found = await ask("\n".join(t for _, t in group))
+            found = await ask("\n".join(t for _, t in group), group[0][0]["external"])
             if len(group) == 1:
                 group[0][0]["findings"] += found
             elif found:
-                each = await asyncio.gather(*(ask(t) for _, t in group))
+                each = await asyncio.gather(*(ask(t, o["external"]) for o, t in group))
                 for (o, t), fs in zip(group, each, strict=True):
                     # 单看都没问题、合起来有问题：可能是拆开藏的，整组都标上
                     o["findings"] += fs if any(each) else [Finding(f.category, f.label, 0, len(t), f.score, f.tier) for f in found]
@@ -158,26 +185,27 @@ class Engine:
         return status[0]
 
     async def _model(self, text: str, external: bool, prompt: str = "") -> tuple[list[Finding], str]:
-        """第二层每条都跑；判为可疑，或来自外部的长文本，再交第三层裁判。第三层的结论覆盖第二层。"""
-        verdict, tier = None, ""
-        for i, g in enumerate(self.guards[:2]):
-            if i == 1 and verdict[0] == "Safe" and not (external and len(text) > 2000):
-                break
-            try:
-                verdict, tier = await g.judge(self.http, text, prompt), g.name
-            except (httpx.HTTPError, ValueError, KeyError, IndexError):
-                return self._verdict(verdict, tier, text), "partial"
-        return self._verdict(verdict, tier, text), "ok"
+        """第二层每条都跑，可以有几个模型，结果合并。可疑的，或来自外部的长文本，再交第三层裁判。
 
-    @staticmethod
-    def _verdict(verdict, tier, text) -> list[Finding]:
-        if not verdict or verdict[0] == "Safe":
-            return []
-        out = []
-        for c in verdict[1] or ["Unspecified"]:
-            cat = "jailbreak" if c == "Jailbreak" else "guard." + re.sub(r"[^a-z]+", "_", c.lower())
-            out.append(Finding(cat, f"{verdict[0]}: {c}", 0, len(text), guard.SCORE[verdict[0]], tier))
-        return out
+        裁判只能推翻它管得到的类别：专判内容安全的模型说“安全”，不代表里面没有夹带指令。
+        """
+        family = lambda c: guard.CONTENT if c.startswith("guard.") else "jailbreak" if c == "jailbreak" else guard.ATTACK  # noqa: E731
+        status = "ok"
+
+        async def ask(g: guard.Guard) -> list[Finding] | None:
+            nonlocal status
+            try:
+                return [Finding(cat, label, 0, len(text), score, g.name) for cat, label, score in await g.judge(self.http, text, prompt, external)]
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+                status = "partial"
+                return None
+        found = [f for fs in await asyncio.gather(*(ask(g) for g in self.guards if g.stage == 1)) for f in fs or []]
+        judge = next((g for g in self.guards if g.stage == 2), None)
+        if judge and (any(family(f.category) in judge.covers for f in found) or external and len(text) > 2000 or status != "ok"):
+            final = await ask(judge)
+            if final is not None:
+                found = [f for f in found if family(f.category) not in judge.covers] + final
+        return found, status
 
     async def detect(self, items: list[dict], detectors: list[str], keywords: list[str], prompt: str = "") -> dict:
         wanted = set(detectors)
@@ -189,10 +217,12 @@ class Engine:
             text = item["text"]
             # 长内容放到线程里，不让别的请求干等
             findings, langs = await asyncio.to_thread(self.rules, text, wanted, keywords) if len(text) > CHUNK else self.rules(text, wanted, keywords)
-            out.append({"id": item["id"], "findings": findings, "languages": langs})
+            source = item.get("external")
+            out.append({"id": item["id"], "findings": findings, "languages": langs, "external": "indirect" in wanted if source is None else source})
         if self.guards and wanted & {"injection", "indirect"}:
             todo = [(o, i["text"]) for o, i in zip(out, items, strict=True) if len(i["text"]) >= 4]
-            status = await self._models(todo, "indirect" in wanted, prompt)
+            status = await self._models(todo, prompt)
         for o in out:
+            del o["external"]
             o["findings"] = [f.dict() for f in o["findings"]]
         return {"items": out, "status": status}

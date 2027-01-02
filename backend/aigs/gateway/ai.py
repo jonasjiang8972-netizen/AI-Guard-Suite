@@ -228,7 +228,8 @@ class AIGateway:
         note = "含未检测的图片或音频" if unchecked else ""
         t0 = time.perf_counter()
         try:
-            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(self.rt.policy.all_rules, "C1", ctx), strict=app.on_failure == "closed")
+            data = await self.rt.detection.detect(texts, ["sensitive", "injection", "indirect"], keywords_of(self.rt.policy.all_rules, "C1", ctx), strict=app.on_failure == "closed",
+                                                  external=[role in ("tool", "function") for _, _, role in slots])
         except DetectionUnavailable as e:
             closed = app.on_failure == "closed" or isinstance(e, DetectionOversize) and blocking(rules, "C1", ctx)
             eid = self._event(

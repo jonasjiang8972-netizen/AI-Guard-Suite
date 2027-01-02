@@ -163,6 +163,38 @@
 5. 控制面要能访问身份系统的配置地址、换令牌地址和公钥地址。
 6. 验证：登录、退出、关掉浏览器再打开、在身份系统里禁用账号后刷新，各做一次。
 
+**用哪家身份系统（2027-01-02）：** 代码同时认 Entra ID、Keycloak、Okta，以及其他标准 OpenID Connect 的系统。按签发方地址自动判断，判断不出来时用 `AIGS_IDP_KINDS` 写明。
+
+| | Microsoft Entra ID | Keycloak |
+| --- | --- | --- |
+| 是什么 | 微软的云服务，公司用 Microsoft 365 的一般已经有 | 开源软件（Apache 2.0），自己装、自己管 |
+| 部署和断网 | 在微软云上，控制面和网关要能访问它 | 装在客户机房，可以完全断网 |
+| 谁来维护 | 微软 | 客户：升级、备份、双机、打补丁 |
+| 费用 | 按用户授权，高级功能要 P1 或 P2，以合同为准 | 软件免费，人力和服务器自己出 |
+| 员工编号 | 用 `oid`。`sub` 在每个应用里都不同，不能用 | 用 `sub` |
+| 角色放在哪 | 顶层的 `roles`，在应用登记里建“应用角色”再分配给人或组 | `realm_access.roles` 或 `resource_access.应用.roles` |
+| 组太多时 | 令牌里最多放 200 个组，超过就不写了。所以用应用角色，不用组 | 没有这个限制，但令牌会变长 |
+| Agent 的令牌 | 没有 `scp`；建议加上可选字段 `idtyp` | 用户名是 `service-account-客户端编号`；默认不带受众，要加 Audience 映射 |
+| 员工离职同步 | 能主动推送（SCIM）到我们的接口 | 没有查到自带的主动推送。26.8 新支持的 SCIM 是别人来管理 Keycloak 的接口。要用插件，或离职时在控制台吊销 |
+| 条件访问、设备合规 | 自带 | 要自己配或另接产品 |
+
+**怎么选：** 公司已经用 Microsoft 365，就用 Entra ID。要断网、信创、数据不能出机房，或者没有统一登录，就用 Keycloak。已经有别的系统（Okta、AD FS 等）就用现有的，不用为我们再装一套。集团和子公司各用一家也可以，按租户分别配。
+
+**各家要做的：**
+
+| 步骤 | Entra ID | Keycloak |
+| --- | --- | --- |
+| 登记控制台 | 应用注册 → Web 平台 → 填回调地址 → 建客户端密码 | 建客户端，打开 Client authentication 和 Standard flow，填回调地址，PKCE 选 S256 |
+| 签发方 | `https://login.microsoftonline.com/租户编号/v2.0` | `https://地址/realms/域名` |
+| 公钥地址 | `https://login.microsoftonline.com/租户编号/discovery/v2.0/keys` | `签发方/protocol/openid-connect/certs` |
+| 受众 `AIGS_IDP_AUDIENCE` | API 应用的客户端编号；清单里把访问令牌版本设为 2 | 加 Audience 映射，写成同一个名字 |
+| 角色 | 建应用角色，值写 `secadmin`、`sysadmin` 等 | 建同名的域角色或客户端角色 |
+| 角色名不能改时 | 两家都用 `AIGS_ROLE_MAP` 对应，例如 `{"AIGS.SecurityAdmin":"secadmin"}` | 同左 |
+
+世纪互联运营的 Entra ID 地址不同，是 `login.partner.microsoftonline.cn`，也能自动认出来。
+
+以上按各家公开文档写成测试，没有接真实系统联调过。定下来用哪家之后，第一步是拿真实令牌核对上面的字段。
+
 **登录失败时：** 页面只显示大致原因，详细原因在控制面日志里搜 `aigs.login`。常见的是回调地址没登记、签发方和 `AIGS_IDP_ISSUERS` 差一个斜杠、令牌里没有角色。
 
 **身份系统坏了怎么进控制台：** 临时设 `AIGS_TOKEN_LOGIN=true` 并重启控制面，用事先由身份系统签发、还没过期的令牌登录。用完改回来。网关不受影响：已经缓存的公钥继续可用一小时以上。
@@ -314,6 +346,7 @@ docker compose -f deploy/docker-compose.ha.yml run --rm archive python -m aigs.c
 | 控制面 | 2 核 4 GB × 2 | 请求量小，重在可用 |
 | PostgreSQL | 8 核 32 GB × 2，固态硬盘 | 每条审计含索引约 1.7 KB（实测），180 天约 7.2 亿条、1.3 TB，按 2 TB 准备 |
 | 归档 | 压缩后另算，按实际数据估 | 保留期限按客户要求 |
+| 检测模型（要开注入类拦截时） | 24 GB 显存的推理卡一张起 | 搭配见[架构 §10](./02-architecture-prd.md)；显存按参数量推算，没有实测 |
 | 采集连接器 | 4 核 8 GB × 2 | 只处理日志元数据 |
 | 旁路探针 | 按镜像口带宽选型，出口 1 Gbps 用一台通用服务器 | 只提取元数据，不存载荷 |
 | 终端包装程序（二期） | 常驻内存目标 50 MB 以内 | 只在 AI 工具启动 MCP 时运行 |

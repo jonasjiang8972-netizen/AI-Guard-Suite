@@ -14,6 +14,8 @@ from .engine import Engine
 class Item(BaseModel):
     id: str
     text: str
+    # 这段文字来自文档、网页或工具返回，不是员工自己写的。不写时按检测项判断
+    external: bool | None = None
 
 
 class DetectRequest(BaseModel):
