@@ -31,7 +31,7 @@ MARK = "x-aigs-console"
 ATTEMPT_SECONDS = 600
 NEXT = re.compile(r"^[A-Za-z0-9/_\-.%]{0,300}$")
 # 会话里只留判断身份要用的字段
-KEEP = ("iss", "sub", "raw_sub", "oid", "name", "preferred_username", "upn", "email", "department")
+KEEP = ("iss", "sub", "raw_sub", "base_sub", "roles_note", "oid", "name", "preferred_username", "upn", "email", "department")
 ERRORS = {"denied": "身份系统没有允许这次登录", "expired": "登录超时或已经用过，请重新登录", "failed": "和身份系统的对接出错，请联系管理员", "tenant": "你的账号不属于这个租户", "barred": "你的账号已被禁用，或授权已被吊销"}
 
 
@@ -213,15 +213,19 @@ class Login:
         if not secrets.compare_digest(str(claims["nonce"]).encode(), nonce.encode()) or claims.get("azp", self.settings.oidc_client_id) != self.settings.oidc_client_id:
             raise _Failed("failed", "身份令牌不是为这次登录签发的")
         v = self.verifier
+        try:
+            claims = v.place(claims, issuer)
+        except IdentityError as e:
+            raise _Failed("failed", str(e)) from e
         if not claims.get(v.roles_claim) or not claims.get(v.tenant_claim):
             # 有的身份系统只把角色放在访问令牌里。同一个人的才能补
             try:
                 more = await v.verify(str(tokens.get("access_token") or ""))
-                if more.get("raw_sub", more["sub"]) == claims["sub"]:
+                if more["sub"] == claims["sub"] and not is_agent_token(more):
                     claims = {**{k: more[k] for k in (v.roles_claim, v.tenant_claim) if more.get(k)}, **{k: x for k, x in claims.items() if x}}
             except IdentityError:
                 pass
-        return v._place(claims, issuer)
+        return claims
 
 
 def register(app, login: Login, admit, sync):

@@ -187,9 +187,9 @@ def register(app, store, settings, need, person, within, credentials, registry):
         return {"ok": True}
 
     @app.get("/api/tenants/mine")
-    async def my_tenants(request: Request, user: dict = Depends(person)):
+    def my_tenants(request: Request, user: dict = Depends(person)):
         """页面顶部的租户切换：这个人能进哪些租户。"""
-        return {"now": store.tenant, "items": await registry.mine(request)}
+        return {"now": store.tenant, "items": registry.mine(request.state.claims)}
 
     # ---------- 商用设置 ----------
 

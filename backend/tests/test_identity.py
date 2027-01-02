@@ -131,8 +131,12 @@ def test_revoke_user_kills_old_tokens_everywhere_but_not_new_login(demo):
     old = st.idp.user("chen.emp", "ticket-agent")
     weather = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "weather.get", "arguments": {"city": "东京"}}}
     assert raw(st, "weather-mcp", weather, old).status_code == 200
-    preview = call(st, "sun.sec", "GET", "/api/identity/impact?kind=user&id=chen.emp").json()
-    assert preview["tasks"] >= 1
+    for _ in range(40):  # 审计记录每隔一小会儿才送到控制面
+        if call(st, "sun.sec", "GET", "/api/identity/impact?kind=user&id=chen.emp").json()["tasks"]:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("吊销前没有列出正在用的任务")
     assert call(st, "sun.sec", "POST", "/api/identity/revoke", json={"kind": "user", "id": "chen.emp", "reason": "令牌可能泄露"}).status_code == 200
     st.sync()
     r = raw(st, "weather-mcp", weather, old)

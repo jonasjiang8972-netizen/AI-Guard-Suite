@@ -264,7 +264,8 @@ class Runtime:
         self.credentials = self.policy.credentials
         self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
         self.sts_registered = float("-inf")
-        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers, s.tenant_claim)
+        self.verifier = TokenVerifier(s.idp_issuers, s.idp_jwks_urls, s.idp_audience, s.roles_claim, s.console_issuers, s.tenant_claim,
+                             s.idp_kinds, s.idp_user_claims, s.role_map)
         self.policy.on_load = self._loaded
         self.policy.on_load(self.policy.bundle)
         self._tasks: list[asyncio.Task] = []

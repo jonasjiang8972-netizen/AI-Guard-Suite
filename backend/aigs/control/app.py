@@ -155,7 +155,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     """一个租户完整的控制面。"""
     store = db.Store(settings)
     service.bootstrap(store)
-    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers, settings.tenant_claim)
+    verifier = TokenVerifier(settings.idp_issuers, settings.idp_jwks_urls, settings.idp_audience, settings.roles_claim, settings.console_issuers, settings.tenant_claim,
+                             settings.idp_kinds, settings.idp_user_claims, settings.role_map)
     pool = RemotePool(settings.sandbox_url, settings.sandbox_token) if settings.sandbox_url else Pool()
     sts = TokenService(settings.sts_issuer, settings.sts_ttl_seconds)
     credentials = Credentials(tenant=settings.tenant)
@@ -304,7 +305,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
     app = FastAPI(title="AIGS 控制面", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(BodyLimit)
     app.state.store, app.state.hub, app.state.sweep = store, hub, _sweep
-    app.state.person = lambda request: person(request)
+    app.state.person, app.state.admits = lambda request: person(request), lambda claims: admits(claims)
 
     @app.exception_handler(Problem)
     async def _problem(_, e: Problem):
@@ -355,6 +356,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         refresh_gate()
         if why := barred(claims):
             raise HTTPException(401, why)
+        request.state.claims = claims
         idp = [r for r in verifier.console_roles(claims) if r in CONSOLE_ROLES]
         user = {"id": str(claims["sub"]), "name": str(claims.get("name") or claims["sub"])}
         with store.read() as c:
@@ -369,6 +371,12 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                     access.seen(store, c, user, idp)
                 met[user["id"]] = (time.monotonic(), mark)
         return {**user, "roles": list(acc.roles), "access": acc}
+
+    def admits(claims: dict) -> bool:
+        """集团的租户切换用：同一个人按本租户的编号能不能进来。"""
+        refresh_gate()
+        iss = claims.get("iss", "")
+        return iss in verifier.jwks_by_issuer and not admit(verifier.locate(claims, iss))[0]
 
     def admit(claims: dict) -> tuple[str, str]:
         """登录时先看能不能进来，不能进的不建会话。返回（代码, 原因）。"""
@@ -438,11 +446,11 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             return JSONResponse(r.json(), r.status_code)
 
     @app.get("/api/me")
-    def me(user: dict = Depends(person)):
+    def me(request: Request, user: dict = Depends(person)):
         acc = user["access"]
         with store.read() as c:
             names = {d["id"]: d["name"] for d in db.all_docs(c, db.domains)}
-        return {"id": user["id"], "name": user["name"], "roles": user["roles"], "perms": acc.summary(), "modules": acc.modules,
+        return {"id": user["id"], "name": user["name"], "roles": user["roles"], "perms": acc.summary(), "modules": acc.modules, "note": request.state.claims.get("roles_note", ""),
                 "scopes": {r: None if d is None else sorted(names.get(x, x) for x in d) for r, d in acc.roles.items()}}
 
     # ---------- 总览 ----------

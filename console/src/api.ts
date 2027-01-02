@@ -76,7 +76,7 @@ export function useData<T = any>(path: string | null, every = 0) {
   return { data, error, at, reload }
 }
 
-export type User = { id: string; name: string; roles: string[]; perms: Record<string, 'view' | 'edit'>; modules: Record<string, boolean>; scopes: Record<string, string[] | null> }
+export type User = { id: string; name: string; roles: string[]; perms: Record<string, 'view' | 'edit'>; modules: Record<string, boolean>; scopes: Record<string, string[] | null>; note?: string }
 /** 能不能看或改功能清单里的某一项。接口会再查一遍，这里只决定显示什么。 */
 export const may = (u: User, fn: string, act: 'view' | 'edit' = 'edit') => act === 'view' ? fn in u.perms : u.perms[fn] === 'edit'
 export const can = (u: User, ...roles: string[]) => roles.some(r => u.roles.includes(r))

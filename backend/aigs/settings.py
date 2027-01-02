@@ -52,6 +52,12 @@ class Settings:
     token_login: bool = field(default_factory=lambda: os.environ.get("AIGS_TOKEN_LOGIN", "").lower() == "true")
     session_hours: float = field(default_factory=lambda: float(os.environ.get("AIGS_SESSION_HOURS", "8")))
     session_idle_minutes: float = field(default_factory=lambda: float(os.environ.get("AIGS_SESSION_IDLE_MINUTES", "30")))
+    # 每个签发方是哪种身份系统：entra、keycloak、okta、generic。不写就按地址判断
+    idp_kinds: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_KINDS", ""))
+    # 员工编号用哪个字段。不写时 Entra ID 用 oid，其余用 sub
+    idp_user_claims: str = field(default_factory=lambda: os.environ.get("AIGS_IDP_USER_CLAIMS", ""))
+    # 客户的角色或组名和我们的对应关系，JSON，例如 {"安全管理员组": "secadmin"}
+    role_map: str = field(default_factory=lambda: os.environ.get("AIGS_ROLE_MAP", ""))
     roles_claim: str = field(default_factory=lambda: os.environ.get("AIGS_ROLES_CLAIM", "roles"))
 
     # 平台令牌服务。后端用 issuer 和 MCP 网关的 /sts/jwks 校验子令牌

@@ -99,6 +99,7 @@ function Shell({ user }: { user: User }) {
         </Menu></nav><button className="collapse" aria-label={collapsed ? '展开菜单' : '收起菜单'} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <IconMenuUnfold /> : <IconMenuFold />}</button></Layout.Sider>
       <div className="content" style={{ paddingLeft: width, flex: 1 }}><div className="inner"><Breadcrumb className="breadcrumb"><Breadcrumb.Item>{now.label}</Breadcrumb.Item>{sub && <Breadcrumb.Item>{sub[1]}</Breadcrumb.Item>}</Breadcrumb>
         {todo.data?.channels_down?.length > 0 && <Alert type="warning" style={{ marginBottom: 16 }} content={<>{todo.data.channels_down.join('、')}推送失败，流程审批改用{todo.data.channels_down.includes('邮件') ? '' : '邮件和'}控制台待办。<Link href="#/settings/approval">去查看</Link></>} />}
+        {user.note && <Alert type="warning" style={{ marginBottom: 16 }} content={user.note} />}
         <main key={now.id + (sub?.[0] ?? '')}><View user={user} arg={arg || sub?.[0] || ''} /></main></div><div className="footer">AI Guard Suite</div></div>
     </Layout></Layout>
 }

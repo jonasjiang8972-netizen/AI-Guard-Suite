@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import httpx
 import jwt
 
+from .idp import ClaimError, profiles
+
 ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "PS256"]
 
 
@@ -37,14 +39,17 @@ class Identity:
 
 
 class TokenVerifier:
-    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles", console_issuers: str = "", tenant_claim: str = "aigs_tenant"):
+    def __init__(self, issuers: str, jwks_urls: str, audience: str, roles_claim: str = "roles", console_issuers: str = "", tenant_claim: str = "aigs_tenant",
+                 kinds: str = "", user_claims: str = "", role_map: str = ""):
         iss = [x.strip() for x in issuers.split(",") if x.strip()]
         urls = [x.strip() for x in jwks_urls.split(",") if x.strip()]
         if len(iss) != len(urls):
             raise RuntimeError("AIGS_IDP_ISSUERS 与 AIGS_IDP_JWKS_URLS 的数量必须一致")
         self.jwks_by_issuer = dict(zip(iss, urls, strict=True))
         self.audience = audience
-        self.roles_claim = roles_claim
+        # roles_claim 可以是路径；读出来之后统一放在一个字段里
+        self.profiles = profiles(iss, audience, kinds, roles_claim, user_claims, role_map)
+        self.roles_claim = "roles"
         self._console = [x.strip() for x in console_issuers.split(",") if x.strip()]
         self.tenant, self.tenant_claim = None, tenant_claim
         self.configure(None)
@@ -98,26 +103,37 @@ class TokenVerifier:
                 token, key, algorithms=ALGORITHMS, audience=self.audience, issuer=issuer,
                 options={"require": ["exp", "iss", "aud", "sub"]},
             )
-            return self._place(claims, issuer)
+            return self.place(claims, issuer)
         except jwt.ExpiredSignatureError as e:
             raise IdentityError("令牌已过期") from e
         except jwt.PyJWTError as e:
             raise IdentityError("令牌校验未通过") from e
 
-    def _place(self, claims: dict, issuer: str) -> dict:
-        """编号只在一个签发方里唯一。主签发方的保持原样，其余的加上签发方，免得两边的 1001 被当成同一个人。"""
+    def place(self, claims: dict, issuer: str) -> dict:
+        """把各家的字段统一，再按这个租户的主签发方编号。"""
+        try:
+            return self.locate(self.profiles[issuer].normalize(claims, self.roles_claim), issuer)
+        except ClaimError as e:
+            raise IdentityError(str(e)) from e
+
+    def locate(self, claims: dict, issuer: str) -> dict:
+        """编号只在一个签发方里唯一。主签发方的保持原样，其余的加上签发方，免得两边的 1001 被当成同一个人。
+
+        base_sub 是没加签发方的编号：同一个人进别的租户时，要按那个租户的主签发方重新编。
+        """
+        base = claims.get("base_sub") or claims["sub"]
+        claims = {**claims, "sub": base, "base_sub": base}
         if issuer == self.primary:
             return claims
         suffix = "@" + issuer.split("://", 1)[-1].rstrip("/")
-        return {**claims, "raw_sub": claims["sub"], **{k: f"{claims[k]}{suffix}" for k in ("sub", "client_id", "azp") if claims.get(k)}}
+        return {**claims, "raw_sub": claims.get("raw_sub") or base, **{k: f"{claims[k]}{suffix}" for k in ("sub", "client_id", "azp") if claims.get(k)}}
 
     def console_roles(self, claims: dict) -> list[str]:
         """能当控制台角色用的。默认只认第一个签发方：合作方的身份系统里有人叫 secadmin，不等于他是我们的安全管理员。"""
         return self.roles(claims) if claims.get("iss") in self.console_issuers and self.belongs(claims) else []
 
     def roles(self, claims: dict) -> list[str]:
-        value = claims.get(self.roles_claim) or []
-        return [value] if isinstance(value, str) else [str(x) for x in value]
+        return claims.get(self.roles_claim) or []
 
 
 def _client_id(claims: dict) -> str:
