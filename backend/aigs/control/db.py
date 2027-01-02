@@ -281,6 +281,27 @@ vendor_grants = Table(
     Column("fns", JSON, nullable=False), Column("hours", Integer), Column("reason", Text), Column("ticket", String(80)), Column("created_at", String(32)), Column("starts_at", String(32)),
     Column("expires_at", String(32)), Column("renewals", Integer), Column("renewal", JSON(none_as_null=True)), Column("ended_at", String(32)), Column("ended_by", String(128)), Column("change_id", String(32)),
 )
+# ---------- 污点标记、一次任务的调用计数、风险分、红队 ----------
+
+# 哪个 Agent 替哪个人读过外部内容，到什么时候为止。编号是哈希
+taints = Table("taints", md, Column("id", String(32), primary_key=True), Column("server", String(64)), Column("until", String(32), index=True))
+task_state = Table(
+    "task_state", md, Column("id", String(64), primary_key=True), Column("agent_id", String(128), index=True), Column("first_ts", String(32)), Column("last_ts", String(32), index=True),
+    Column("doc", JSON, nullable=False),
+)
+# 每个 Agent 每天留一份风险分，能回看怎么变的
+score_history = Table(
+    "score_history", md, Column("agent_id", String(64), primary_key=True), Column("day", String(10), primary_key=True), Column("total", Integer), Column("level", String(8)), Column("doc", JSON, nullable=False),
+)
+findings = Table(
+    "findings", md, Column("id", String(32), primary_key=True), Column("agent_id", String(64), index=True), Column("title", String(200)), Column("severity", String(8)), Column("channel", String(12)),
+    Column("input", JSON, nullable=False), Column("source", String(40)), Column("note", Text), Column("status", String(12), index=True), Column("created_at", String(32)), Column("created_name", String(128)),
+    Column("fixed_at", String(32)), Column("fixed_name", String(128)), Column("fixed_note", Text), Column("tested_at", String(32)), Column("result", JSON(none_as_null=True)), Column("log", JSON),
+)
+redteam_runs = Table(
+    "redteam_runs", md, Column("id", String(32), primary_key=True), Column("kind", String(12), index=True), Column("agent_id", String(64), index=True), Column("reason", String(200)), Column("status", String(12)),
+    Column("started_at", String(32), index=True), Column("finished_at", String(32)), Column("actor_name", String(128)), Column("doc", JSON, nullable=False),
+)
 # 租户清单，只在主租户里用
 tenants = _doc("tenants")
 heartbeats = Table("heartbeats", md, Column("component", String(32), primary_key=True), Column("ts", String(32)), Column("revision", Integer))

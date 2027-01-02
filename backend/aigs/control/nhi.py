@@ -235,6 +235,8 @@ def _user_changed(store, c: Connection, old, new):
     if old and before and not after:
         cancelled = _cancel(store, c, _ids(new), "", "员工账号已在身份系统中禁用")
         identity_event(store, c, "user.disabled", new.user_name, f"身份系统通知 {name} 已禁用，撤回其委托" + (f"，取消 {cancelled} 项待确认操作" if cancelled else ""))
+        from .claims import hand_over
+        hand_over(store, c)
         owned = [a["id"] for a in db.all_docs(c, db.agents) if a["status"] != "retired" and a.get("owner") and owner_state(c, a["owner"]) == "left"]
         for a in owned:
             notice(store, c, "Agent 的负责人已离职", a, f"{a} 的负责人 {name} 已禁用，请指定新的负责人")
@@ -242,13 +244,20 @@ def _user_changed(store, c: Connection, old, new):
         identity_event(store, c, "user.enabled", new.user_name, f"身份系统通知 {name} 已恢复")
 
 
+def owner_check(c: Connection):
+    """返回一个查负责人状态的函数，员工目录只读一次。
+
+    ok、missing（没填）、left（负责人是目录里已禁用的员工）。填的是部门名时查不到人，按 ok 算。
+    """
+    known: dict[str, bool] = {}
+    for u in c.execute(select(db.users)).all():
+        for k in _ids(u) | {(u.display_name or "").lower()} - {""}:
+            known[k] = known.get(k, False) or bool(u.active)
+    return lambda owner: "missing" if not (owner or "").strip() else "ok" if known.get(owner.strip().lower(), True) else "left"
+
+
 def owner_state(c: Connection, owner: str) -> str:
-    """ok、missing（没填）、left（负责人是目录里已禁用的员工）。填的是部门名时查不到人，按 ok 算。"""
-    if not owner.strip():
-        return "missing"
-    low = owner.strip().lower()
-    rows = [u for u in c.execute(select(db.users)).all() if low in _ids(u) or (u.display_name or "").lower() == low]
-    return "left" if rows and not any(u.active for u in rows) else "ok"
+    return owner_check(c)(owner)
 
 
 # ---------- 吊销 ----------

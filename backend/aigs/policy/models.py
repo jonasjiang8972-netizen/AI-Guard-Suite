@@ -1,5 +1,6 @@
 """策略、资产的数据模型。一期不用策略描述语言（FR-48 分期），规则就是下面这些结构化字段。"""
 import ipaddress
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -62,6 +63,8 @@ class Rule(BaseModel):
     min_score: float = 0.7
     # 除了处置，命中后另外产生一条告警。脱敏后照常放行的请求，平时不告警
     alert: bool = False
+    # 类别里选了外部链接（external_link）时，这些域名和它们的子域名放行
+    allowed_domains: list[str] = []
     action: Literal["log", "redact", "strip", "drop", "deny"] = "log"
     # tool_grant：授权条件。没有任何授权命中的调用按默认拒绝处理
     allow_autonomous: bool = False
@@ -71,7 +74,20 @@ class Rule(BaseModel):
     # field_filter：返回字段白名单和需要打码的字段
     allowed_fields: list[str] = []
     mask_fields: list[str] = []
+    # 调用异常类内置规则的门槛，0 表示用默认值，见 policy/tasks.py
+    limit: int = Field(0, ge=0, le=100_000)
     version: int = 0
+
+    @field_validator("allowed_domains")
+    @classmethod
+    def _domains(cls, v):
+        out = []
+        for x in v:
+            d = x.strip().lower().rstrip(".").removeprefix("*.")
+            if not re.fullmatch(r"(?:[a-z0-9_](?:[a-z0-9_\-]{0,61}[a-z0-9])?\.)+[a-z0-9\-]{2,63}", d):
+                raise ValueError(f"{x} 不是域名。只写域名，不带 https:// 和路径")
+            out.append(d)
+        return list(dict.fromkeys(out))
 
     @model_validator(mode="after")
     def _check(self):
@@ -86,7 +102,6 @@ class Rule(BaseModel):
             raise ValueError("字段规则至少要填一个字段")
         if self.kind in ("tool_grant", "field_filter") and not (self.scope.tools or self.scope.servers):
             raise ValueError("必须指定 MCP 服务或工具")
-        import re
         for c in self.allow_if + self.confirm_if:
             if c.op == "matches":
                 try:
@@ -136,6 +151,8 @@ class Agent(BaseModel):
     # 这个 Agent 访问某个服务时用自己的凭据引用，不填就用服务上登记的那一份
     credentials: dict[str, str] = {}
     allowed_sources: list[str] = []
+    # 一次任务最多调用多少次工具，超过就暂停（FR-08）。0 表示用规则里的统一上限
+    max_calls: int = Field(0, ge=0, le=100_000)
     # retired：已下线。名下令牌作废，凭据进入待回收（FR-54）
     status: Literal["active", "suspended", "retired"] = "active"
     domain_id: str = ""  # 不填就跟着所属应用

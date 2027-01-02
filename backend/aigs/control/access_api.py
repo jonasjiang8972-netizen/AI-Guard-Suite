@@ -78,6 +78,11 @@ class DomainIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     kind: str = Field("other", pattern="^(idc|cloud|endpoint|other)$")
     note: str = Field("", max_length=300)
+    # 主负责人，以及离职时依次接手的 A 岗、B 岗
+    owner: str = Field("", max_length=128)
+    backups: list[str] = Field([], max_length=3)
+    # 这个域里的系统和数据最高到哪一级，给风险打分用
+    level: str = Field("", pattern="^(L[1-5]|)$")
 
 
 class KeepIn(Reason):

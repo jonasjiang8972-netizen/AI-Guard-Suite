@@ -76,7 +76,7 @@ def _tool_texts(body: dict) -> list[tuple[dict, str, str]]:
 def _relevant(finding: dict, role: str) -> bool:
     """系统提示和模型自己的历史回答不算用户注入；间接注入只看工具结果和检索内容。"""
     cat = finding["category"]
-    if cat.split(".")[0] in ("pii", "secret", "internal", "dlp", "code", "business"):
+    if cat.split(".")[0] in ("pii", "secret", "internal", "dlp", "code", "business", "external_link"):
         return True
     if role in ("system", "developer"):
         return cat in SYSTEM_ONLY

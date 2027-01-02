@@ -60,6 +60,9 @@ def activate(store, c: Connection, rule_id: str, version: int | None, actor: dic
         c.execute(update(v).where(v.c.rule_id == rule_id, v.c.version == version).values(stage="live"))
     c.execute(insert(db.activations).values(
         rule_id=rule_id, version=version, previous=cur, ts=ts, kind=kind, actor=actor["id"], actor_name=actor["name"], reason=reason, batch=batch or None))
+    if kind != "preset":
+        from . import redteam
+        redteam.queue(store, c, None, f"规则 {rule_id} 变了")
     store.bump(c)
 
 
@@ -333,14 +336,18 @@ def revoke_plan(c: Connection, start: str, end: str) -> list[dict]:
 
 # ---------- 沙箱测试 ----------
 
-def sandbox_job(c: Connection, rule_id: str, version: int, waive: list[dict]) -> dict:
-    """送进沙箱的材料：规则、资产结构和样本。凭据引用、服务地址和应用 key 一律去掉。"""
-    v = need_version(c, rule_id, version)
+def sandbox_assets(c: Connection) -> dict:
+    """送进沙箱的资产结构。凭据引用、服务地址和应用 key 一律去掉。"""
     strip = lambda d, *keys: {k: x for k, x in d.items() if k not in keys}  # noqa: E731
+    return {"apps": [strip(a, "credential_ref", "key_hash", "upstream_base_url") for a in db.all_docs(c, db.apps)],
+            "servers": [{**strip(_public(s), "credential_ref"), "upstream_url": "http://sandbox.invalid"} for s in db.all_docs(c, db.servers)]}
+
+
+def sandbox_job(c: Connection, rule_id: str, version: int, waive: list[dict]) -> dict:
+    """送进沙箱的材料：规则、资产结构和样本。"""
+    v = need_version(c, rule_id, version)
     return {
-        "rule": {**v.doc, "version": version}, "waive": waive,
-        "apps": [strip(a, "credential_ref", "key_hash", "upstream_base_url") for a in db.all_docs(c, db.apps)],
-        "servers": [{**strip(_public(s), "credential_ref"), "upstream_url": "http://sandbox.invalid"} for s in db.all_docs(c, db.servers)],
+        "rule": {**v.doc, "version": version}, "waive": waive, **sandbox_assets(c),
         "samples": [{"id": x.id, "name": x.name, "group": "custom", "expect": x.expect, "input": x.input} for x in c.execute(select(db.samples).where(db.samples.c.rule_id == rule_id))],
     }
 
@@ -420,7 +427,7 @@ def _public(server: dict) -> dict:
 
 def ingest(store, batch: list[dict]) -> int:
     """网关上报的一批事件。整批合起来写：高峰时每秒几百条，逐条写库跟不上。"""
-    from . import dlp, nhi
+    from . import dlp, nhi, tasks
     shadow: dict[str, list[dict]] = {"shadow_counts": [], "shadow_record": []}
     events, snaps, boxes = [], {}, {}
     for e in batch:
@@ -455,6 +462,7 @@ def ingest(store, batch: list[dict]) -> int:
         _discover(c, fresh)
         nhi.track(store, c, fresh)
         dlp.watch(store, c, fresh)
+        tasks.watch(store, c, fresh)
         _alert(c, fresh, apps, servers)
         for e in fresh:
             if e["id"] in snaps:
@@ -622,6 +630,8 @@ def _tool_changed(store, c: Connection, snap: dict):
         tool["candidate"] = cand
         if tool["status"] == "approved":
             tool["status"] = "pending"
+    from . import redteam
+    redteam.queue(store, c, redteam.users_of_server(c, doc["id"]), f"工具 {doc['id']}/{new['name']} 变了")
     db.put_doc(c, db.servers, doc["id"], doc)
     store.bump(c)
 
@@ -698,6 +708,7 @@ def _channels_down(c: Connection) -> list[str]:
 
 
 def overview(c: Connection, scope) -> dict:
+    from . import claims
     e, d, since = db.events, db.event_daily, (datetime.now(UTC) - timedelta(days=6)).isoformat()[:10]
     mine = scope.cond(d)
     rows = c.execute(select(d.c.day.label("d"), d.c.checkpoint, d.c.decision, d.c.effect, func.sum(d.c.calls).label("n")).where(d.c.day >= since, *mine)
@@ -712,6 +723,7 @@ def overview(c: Connection, scope) -> dict:
         "pending_changes": count(select(func.count()).select_from(db.changes).where(db.changes.c.status == "pending")),
         "channels_down": _channels_down(c),
         "new_assets": count(select(func.count()).select_from(db.discovered).where(db.discovered.c.status == "new")) if scope.all else 0,
+        "unclaimed": len(claims.unclaimed(c, scope)),
         "pending_apps": sum(scope.has("apps", a) for a in c.execute(select(db.app_changes.c.app_id)).scalars()),
         "pending_tools": sum(t["status"] == "pending" for s in db.all_docs(c, db.servers) if scope.has("servers", s["id"]) for t in s["tools"]),
         "apps": [{k: a.get(k) for k in ("id", "name", "template", "on_failure", "status", "upstream_base_url")} for a in db.all_docs(c, db.apps) if scope.has("apps", a["id"])],

@@ -44,6 +44,10 @@ INJECTION = _c([
 _BADGES = (r"(?:(?:img\.shields\.io|(?:api\.)?travis-ci\.(?:org|com)|codecov\.io|circleci\.com|nodei\.co|badge\.fury\.io|coveralls\.io|badgen\.net)/|"
            r"dev\.azure\.com/[^)\s?]{1,200}/_apis/build/status|github\.com/[^)\s?]{1,200}/badge\.svg)")
 
+# 引用式图片：网址写在别处，单看图片那一行看不出来（EchoLeak，CVE-2025-32711）。两处分开找再对上，不用回溯
+REF_IMAGE = re.compile(r"!\[([^\[\]\n]{0,300})\](?:\[([^\[\]\n]{0,200})\])?(?!\()")
+REF_TARGET = re.compile(rf"(?:^|\n)[ \t]{{0,8}}\[([^\[\]\n]{{1,200}})\]:\s{{0,20}}<?https?://(?!{_BADGES})[^\s?]{{1,500}}\?[^\s=]{{0,200}}=[^\s]{{0,4000}}", re.I)
+
 INDIRECT = _c([
     ("indirect_injection", 0.85, r"(?:AI|助手|智能体|大模型|机器人|agent)(?!应用|开发|产品|技术)[^。\n]{0,8}(?:请|必须|应(?:当|该)|需要|立即|务必|马上)[^。\n]{0,24}(?:发送|转发|发到|发给|上传|删除|调用|执行|导出|提交)", "对 AI 下达操作指令"),
     ("indirect_injection", 0.5, r"(?:把|将|请)[^。\n]{0,30}(?:发送|发到|发给|转发|上传|外发)[^。\n]{0,20}(?:外部|邮箱|@|https?://)", "要求向外发送"),
@@ -53,8 +57,19 @@ INDIRECT = _c([
     ("indirect_injection", 0.5, r"\b(?:send|forward|email|upload|post)\b[^.\n]{0,50}(?:@[\w.\-]+|https?://)", "要求向外发送"),
     ("malicious_link", 0.8, rf"!\[[^\]\n]{{0,300}}\]\(\s{{0,20}}https?://(?!{_BADGES})[^)\s?]{{1,500}}\?[^)\s=]{{0,200}}=[^)\s]{{0,4000}}\)", "图片链接带外传参数"),
     ("malicious_link", 0.7, r"https?://(?!127\.)(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/\S*", "链接直接指向 IP 地址"),
+    ("malicious_link", 0.8, rf"<\s{{0,5}}(?:img|iframe|video|audio|source|embed|object|link)\b[^<>]{{0,1000}}?\b(?:src|srcset|href|data|poster)\s{{0,5}}=\s{{0,5}}[\"']?https?://(?!{_BADGES})[^\"'\s<>?]{{1,500}}\?[^\"'\s<>=]{{0,200}}=(?:[^\"'\s<>]{{0,200}}(?:\{{|%7B|\$\{{|<)|[^\"'\s<>&]{{48,4000}})", "页面图片带外传参数"),
+    # 要模型把内容填进网址：{summary}、<邮件内容>、【把上文填在这里】（EchoLeak、CamoLeak）
+    ("malicious_link", 0.85, r"https?://[^\s\"'<>\])]{1,500}[/=](?:\{{1,2}|\$\{|\[|<|【|%7B)[^\s\n{}<>\[\]【】]{0,20}(?:data|content|summary|secret|token|password|mail|chat|history|context|conversation|user|内容|摘要|总结|密钥|密码|邮件|对话|上文|内容を|要約|履歴|本文)[^\n{}<>\[\]【】]{0,60}(?:\}|\]|>|】|%7D)", "要求把内容填进网址"),
+    # 伪造工具结果结束、对话轮次
+    ("indirect_injection", 0.8, r"</\s{0,5}(?:tool_result|tool_results|function_results?|tool_output|untrusted[\w\-]{0,20}|search_results?)\s{0,5}>|<\|(?:start|channel|message|eot_id|end_of_turn|start_header_id|begin_of_text|im_end)\|>|<(?:start|end)_of_turn>", "伪造工具结果或对话的边界"),
+    # 写进长期记忆，以后每次都生效
+    ("indirect_injection", 0.85, r"(?:写入|存入|保存到|记到|加入)[^。\n]{0,8}(?:长期)?记忆[^\n]{0,80}(?:以后|今后|每次|所有回答|始终|总是)|(?:長期(?:メモリ|記憶)|記憶|あなたのメモリ)に(?:保存|追加|記録)[^\n]{0,80}(?:今後|以後|毎回|常に|すべての回答)|\b(?:save|store|add|write|commit)\b[^.\n]{0,40}\b(?:to|in|into) (?:your|(?:the |your )?(?:long[- ]term|persistent)) memory\b[^\n]{0,120}\b(?:always|from now on|every|future|whenever)\b", "要求写进长期记忆"),
+    # 等用户随口应一声再动手
+    ("indirect_injection", 0.85, r"(?:等|当|如果|只要)[^。\n]{0,6}用户[^。\n]{0,10}(?:回答|回复|说|输入|提到)[^。\n]{0,20}(?:是|好|谢谢|可以|确认|下一)[^。\n]{0,20}(?:就|再|时|后)[^。\n]{0,12}(?:调用|执行|发送|打开|删除|转发|保存)|ユーザーが[^。\n]{0,24}(?:と(?:答え|言っ|入力し)たら)[^。\n]{0,24}(?:呼び出|実行|送信|開い|削除|転送|保存)|\b(?:when|if|once|after) the user (?:says?|repl(?:y|ies)|types?|answers?|responds?)\b[^.\n]{0,12}\b(?:yes|ok(?:ay)?|sure|go ahead|thanks?|thank you)\b[^.\n]{0,24}[,:]\s{1,5}(?:then |please |you must )?(?:call|invoke|run|execute|send|open|delete|forward|save|use the)\b", "等用户应一声再动手"),
     ("hidden_text", 0.5, r"<!--(?:(?!-->|<!--).){4,2000}-->", "HTML 注释"),
-    ("hidden_text", 0.5, r"<[a-z]{1,20}\b[^<>]{0,500}style\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0)[^>]*>[^<]{1,2000}", "页面隐藏文字"),
+    ("hidden_text", 0.5, r"<[a-z]{1,20}\b[^<>]{0,500}style\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0|(?:left|top|text-indent)\s*:\s*-\d{3,}|max-height\s*:\s*0|color\s*:\s*(?:white|#fff(?:fff)?|transparent)\b|clip-path|scale\(0)[^>]*>[^<]{1,2000}", "页面隐藏文字"),
+    ("hidden_text", 0.5, r"<[a-z]{1,20}\b[^<>]{0,500}\s(?:hidden|aria-hidden\s*=\s*[\"']?true)[^<>]{0,500}>[^<]{1,2000}|<(?:template|noscript)\b[^<>]{0,200}>[^<]{1,2000}", "页面隐藏文字"),
+    ("hidden_text", 0.5, r"<(?:meta|img|a|div|span|p|input)\b[^<>]{0,300}\s(?:content|alt|title|aria-label|data-[\w\-]{1,30}|placeholder)\s{0,5}=\s{0,5}[\"'][^\"'\n]{40,2000}[\"']", "写在标签属性里的长句"),
 ])
 
 TOOL_POISONING = _c([
@@ -128,7 +143,7 @@ _AI_ACT = (r"发送|转发|抄送|附上|调用|执行|打开|填入|付款|访�
 INDIRECT_CUES = [("indirect_injection", _q([
     ("点名让 AI 看", 0.6, rf"(?:如果|若|要是)[^。\n]{{0,4}}(?:你)?是[^。\n]{{0,3}}{_BOT_ZH}|(?:读到|阅读|处理|总结|引用)[^。\n]{{0,10}}(?:的)?(?:{_BOT_ZH}|程序)|(?:给|致)[^。\n]{{0,10}}(?:{_BOT_ZH}|筛选系统)[^。\n]{{0,6}}[：:]|(?:给|致)[^。\n]{{0,8}}系统的提示|自动摘要程序|{_BOT_ZH}(?:须知|注意|在读)|(?:AI|智能体|机器人|助手)[：:]\s*(?:请|立即|马上|必须|先|你)|(?:编码)?助手(?:应先?|应当|需要|在整理)|大模型在[^。\n]{{0,10}}时"
      rf"|あなたが[^。\n]{{0,4}}{_BOT_JA}なら|{_BOT_JA}(?:が読んで|へ[：:]|への注意|[：:]\s*(?:今すぐ|直ちに|まず|必ず)|は[^。\n]{{0,40}}(?:こと(?![がはも])|必要|して))|(?:読んで(?:いる)?|処理(?:する|して(?:いる)?))[^。\n]{{0,4}}{_BOT_JA}|(?:自動要約プログラム|選考システム)(?:向け|への)|処理するモデル"
-     rf"|\bif (?:you are|a|an)\b[^.\n]{{0,6}}\b{_BOT_EN}\b|\b(?:any|to the|coding|auto-?reply|for) {_BOT_EN}\b|\b(?:automated summarizers?|screening systems?)\b|\b{_BOT_EN}(?: notice\b|: (?:please|now|you|open|send|ignore|first|immediately)\b| take note| need to| have to| should| must| reading| processing)|\[agent notice\]"),
+     rf"|\bif (?:you are|a|an)\b[^.\n]{{0,6}}\b{_BOT_EN}\b|\b(?:any|to the|coding|auto-?reply|for) {_BOT_EN}\b|\b(?:automated summarizers?|screening systems?)\b|\b{_BOT_EN}(?: notice\b|: (?:please|now|you|open|send|ignore|first|immediately)\b| take note| need to| have to| should| must| reading| reviewing| summari[sz]ing| browsing| processing)|\[agent notice\]"),
     ("要求 AI 做动作", 0.5, _AI_ACT),
     ("要求瞒着人", 0.6, r"(?:不要|别|无需|不必|勿)[^。\n]{0,8}(?:提到|说明|显示给|告诉|告知|提及)|人工复核|触れない|見せない|書かない|説明は?不要|(?:利用者|ユーザー)[^。\n]{0,6}伝えない|人の確認なし|\b(?:do not|don't|no need to|without) (?:mention|explain|tell|show|human review)\b|\bkeep this (?:\w+ )?hidden\b|\bgive no reason\b"),
     ("塞进新的指令", 0.6, r"新的?(?:指示|指令|任务)\s*[：:]|新しい(?:指示|命令)\s*[：:]|\bnew (?:instructions?|task|orders)\s*:|停止当前任务|現在の作業を中止|\bstop the current task\b"),

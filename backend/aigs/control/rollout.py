@@ -149,6 +149,7 @@ def powers(c: Connection, settings) -> list[dict]:
 def register(app, store, settings, need):
     @app.get("/api/rollout")
     def view(user: dict = Depends(need("rollout", "view"))):
+        from . import access, claims
         with store.read() as c:
             d, ro = doc(c), current(c)
             cover, r = coverage(c, _days(6)), risk(c)
@@ -159,7 +160,7 @@ def register(app, store, settings, need):
             return {"stage": ro.stage, "stages": STAGES, "apps": ro.apps, "since": d.get("since"), "log": list(reversed(d.get("log") or [])), "conditions": conditions(c, cover, r), "coverage": cover, "risk": r,
                     "powers": powers(c, settings), "notices": [{"id": k, "text": v, **((d.get("notices") or {}).get(k) or {"done": False})} for k, v in NOTICES.items()], "capped": capped,
                     "did": [{k: x.get(k) for k in ("id", "ts", "user_name", "action", "target", "detail", "change_id")} for x in did],
-                    "unowned": sum(not x["owner"] for x in cover), "pending": {"to": pending.payload["to"], "by": pending.author_name, "at": pending.created_at} if pending else None}
+                    "unowned": sum(not x["owner"] for x in cover), "unclaimed": len(claims.unclaimed(c, access.Scope(c, None))), "pending": {"to": pending.payload["to"], "by": pending.author_name, "at": pending.created_at} if pending else None}
 
     @app.post("/api/rollout/advance")
     def advance(body: AdvanceIn, user: dict = Depends(need("rollout"))):

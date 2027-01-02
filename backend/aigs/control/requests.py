@@ -27,7 +27,7 @@ HANDLERS: dict[str, Handler] = {}
 def submit(store, c: Connection, kind: str, target: str, title: str, facts: list[list[str]], payload: dict, actor: dict, reason: str, banned: set[str] = frozenset()) -> str:
     """banned：除了提交人，还有谁不能批（例如提出申诉的人）。"""
     t = db.changes
-    if kind in ("stage", "dlp") and c.execute(select(t.c.id).where(t.c.kind == kind, t.c.status == "pending")).first():
+    if kind in ("stage", "dlp", "score") and c.execute(select(t.c.id).where(t.c.kind == kind, t.c.status == "pending")).first():
         raise Problem(409, f"已经有一张“{HANDLERS[kind].label}”在等审批，处理完再提交")
     cid = uuid.uuid4().hex[:12]
     no = sorted({actor["id"], *banned} - {""})

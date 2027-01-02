@@ -98,6 +98,19 @@ class Settings:
     # 仅演示用：控制台显示演示账号登录入口。生产环境不要设置
     demo_idp_url: str = field(default_factory=lambda: os.environ.get("AIGS_DEMO_IDP_URL", ""))
 
+    # 控制台用什么登录：oidc（默认）、feishu、lark、dingtalk、wecom。后四种见 control/imlogin.py
+    login_kind: str = field(default_factory=lambda: os.environ.get("AIGS_LOGIN_KIND", "") or "oidc")
+    # 企业编号：飞书的 tenant_key、钉钉和企业微信的 CorpId。只认这一家企业的人
+    login_corp: str = field(default_factory=lambda: os.environ.get("AIGS_LOGIN_CORP", ""))
+    login_agent: str = field(default_factory=lambda: os.environ.get("AIGS_LOGIN_AGENT", ""))
+    # 拿哪个字段当员工编号，要和网关收到的员工令牌里的 sub 一致，否则“本人确认”对不上人
+    login_user_field: str = field(default_factory=lambda: os.environ.get("AIGS_LOGIN_USER_FIELD", ""))
+    # 第一批管理员，JSON：员工编号 → 角色
+    login_roles: str = field(default_factory=lambda: os.environ.get("AIGS_LOGIN_ROLES", ""))
+
+    # 读过外部内容之后多少分钟内，外发和高风险操作要多一道确认
+    taint_minutes: int = field(default_factory=lambda: int(os.environ.get("AIGS_TAINT_MINUTES", "30")))
+
     own_client: bool = False
     # 哪个租户。主租户是集团自己
     tenant: str = "main"
@@ -116,8 +129,14 @@ class Settings:
         own = lambda key: os.environ.get(f"{key}_{name}", "")  # noqa: E731
         # 租户有自己的登录客户端就用自己的；没有时和集团共用一个，前提是用同一个身份系统（见 login.py）
         client = {"oidc_client_id": own("AIGS_OIDC_CLIENT_ID"), "oidc_client_secret": _secret("AIGS_OIDC_CLIENT_SECRET", f"_{name}"), "oidc_discovery_url": own("AIGS_OIDC_DISCOVERY_URL"), "own_client": True} if own("AIGS_OIDC_CLIENT_ID") else {}
+        im = {k: own(f"AIGS_{k.upper()}") for k in ("login_kind", "login_corp", "login_agent", "login_user_field", "login_roles")}
+        if not client and not im["login_kind"] and self.login_kind != "oidc":
+            client = {"oidc_client_id": "", "oidc_client_secret": ""}  # 集团的飞书、钉钉应用只认集团的人，子公司要配自己的
+        if im["login_kind"] and not client:
+            client = {"oidc_client_id": "", "oidc_client_secret": _secret("AIGS_OIDC_CLIENT_SECRET", f"_{name}"), "own_client": True}  # 企业微信没有 client_id
+        im["login_kind"] = im["login_kind"] or "oidc"
         return replace(
-            self, **client, tenant=tenant, hash_key=tenant_key(self.hash_key, tenant), data_dir=os.path.join(self.data_dir, "tenants", tenant), control_url=f"{self.control_url.rstrip('/')}/t/{tenant}",
+            self, **client, **im, tenant=tenant, hash_key=tenant_key(self.hash_key, tenant), data_dir=os.path.join(self.data_dir, "tenants", tenant), control_url=f"{self.control_url.rstrip('/')}/t/{tenant}",
             sts_issuer=f"{self.sts_issuer.rstrip('/')}/t/{tenant}", console_url=f"{self.console_url}/t/{tenant}" if self.console_url else "", scim_token=own("AIGS_SCIM_TOKEN"),
             original_key_ref=own("AIGS_ORIGINAL_KEY_REF"), siem_url=own("AIGS_SIEM_URL") or self.siem_url, siem_token_env=f"AIGS_SIEM_TOKEN_{name}" if own("AIGS_SIEM_URL") else self.siem_token_env)
 

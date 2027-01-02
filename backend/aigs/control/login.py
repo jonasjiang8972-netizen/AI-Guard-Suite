@@ -23,7 +23,7 @@ from .. import netcheck
 from ..common import now_iso, sha256
 from ..identity import ALGORITHMS, IdentityError, _iat, is_agent_token
 from ..originals import seal, unseal
-from . import db, nhi
+from . import db, imlogin, nhi
 
 log = logging.getLogger("aigs.login")
 # 页面自己发的请求都带这个头，别的网站带不了（没有开放跨域）。值为 poll 表示定时刷新，不算人在操作
@@ -58,6 +58,9 @@ class Login:
     def __init__(self, store, settings, verifier, transport=None):
         self.store, self.settings, self.verifier = store, settings, verifier
         self.transport = transport
+        self.im, self._im_roles = imlogin.build(settings), imlogin.roles(settings)
+        if self.im:
+            verifier.login_issuer = self.im.issuer
         self.secure = settings.console_url.startswith("https://")
         # __Host- 前缀：只能由本站通过 HTTPS 设置，子域名上的页面盖不掉
         name = f"aigs-{settings.tenant}"
@@ -67,6 +70,8 @@ class Login:
     @property
     def enabled(self) -> bool:
         """租户有自己的身份系统时，集团的登录客户端对它没用，要单独配置。"""
+        if self.im:
+            return True
         own = bool((self.verifier.tenant or {}).get("issuers"))
         return bool(self.settings.oidc_client_id and self.settings.console_url and self.verifier.primary and (self.settings.own_client or not own))
 
@@ -146,13 +151,17 @@ class Login:
         return f"{self.settings.console_url}/api/auth/callback"
 
     async def start(self, next_: str, hint: str) -> RedirectResponse:
-        meta = await self.meta()
+        meta = None if self.im else await self.meta()
         a = {"state": secrets.token_urlsafe(24), "nonce": secrets.token_urlsafe(24), "verifier": secrets.token_urlsafe(48), "next": next_ if NEXT.match(next_) else "", "until": time.time() + ATTEMPT_SECONDS}
         challenge = base64.urlsafe_b64encode(hashlib.sha256(a["verifier"].encode()).digest()).rstrip(b"=").decode()
         query = {"response_type": "code", "client_id": self.settings.oidc_client_id, "redirect_uri": self.callback, "scope": self.settings.oidc_scopes,
                  "state": a["state"], "nonce": a["nonce"], "code_challenge": challenge, "code_challenge_method": "S256", **({"login_hint": hint} if hint else {})}
-        url = meta["authorization_endpoint"]
-        r = RedirectResponse(f"{url}{'&' if '?' in url else '?'}{urlencode(query)}", 302, {"cache-control": "no-store"})
+        if self.im:
+            to = self.im.authorize(self.callback, a["state"], challenge)
+        else:
+            url = meta["authorization_endpoint"]
+            to = f"{url}{'&' if '?' in url else '?'}{urlencode(query)}"
+        r = RedirectResponse(to, 302, {"cache-control": "no-store"})
         box = seal(self._key, json.dumps(a), self.attempt)
         self.set_cookie(r, self.attempt, base64.urlsafe_b64encode(json.dumps(box).encode()).decode(), ATTEMPT_SECONDS)
         return r
@@ -175,6 +184,8 @@ class Login:
         a, q = self._attempt(request), request.query_params
         if q.get("error"):
             raise _Failed("denied", f"身份系统返回 {q['error'][:60]!r}")
+        if self.im:
+            return await self._from_im(a, q), a["next"]
         # 有的身份系统会把签发方带回来，用来防止回调被调包到另一个身份系统
         if q.get("iss") and q["iss"] != self.verifier.primary:
             raise _Failed("failed", "回调里的签发方不对")
@@ -199,6 +210,15 @@ class Login:
             raise _Failed("denied", "这是客户端身份，不是员工")
         # 从现在起算：吊销之后重新登录才有效，不受两边时钟误差影响
         return {**claims, "iat": int(time.time())}, a["next"]
+
+    async def _from_im(self, a: dict, q) -> dict:
+        try:
+            async with self._http() as h:
+                got = await self.im.claims(h, q.get(self.im.code_param) or q.get("code") or "", self.callback, a["verifier"])
+        except imlogin.IMLoginError as e:
+            raise _Failed(e.code, str(e)) from e
+        v = self.verifier
+        return {**got, v.tenant_claim: self.settings.tenant, v.roles_claim: self._im_roles.get(got["sub"], []), "iat": int(time.time())}
 
     async def _claims(self, tokens: dict, nonce: str) -> dict:
         raw, issuer = str(tokens.get("id_token") or ""), self.verifier.primary
@@ -293,7 +313,7 @@ def register(app, login: Login, admit, sync):
         if not request.headers.get(MARK):
             raise HTTPException(403, "请求不是从控制台页面发出的")
         url = ""
-        if login.end(request) and login.enabled:
+        if login.end(request) and login.enabled and not login.im:
             try:
                 end = (await login.meta()).get("end_session_endpoint") or ""
                 if end and not netcheck.problem(end, True):

@@ -33,6 +33,8 @@ class DetectionClient:
         self.items: list = []
         # 最长的识别项有多长。流式输出至少要扣住这么多字，否则会先放出前半截
         self.reach = 0
+        # 有规则要看外部链接时才查
+        self.links = False
 
     def _own(self, texts: list[str], data: dict):
         from ..policy.dlp import find
@@ -84,6 +86,11 @@ class DetectionClient:
                 await asyncio.to_thread(self._own, texts, data) if sum(map(len, texts)) > 20_000 else self._own(texts, data)
             except TimeoutError:
                 data["status"] = "partial"
+        if self.links and "sensitive" in detectors:
+            from ..policy.links import find
+            found = await asyncio.to_thread(lambda: [find(t) for t in texts]) if sum(map(len, texts)) > 20_000 else [find(t) for t in texts]
+            for out, more in zip(data["items"], found, strict=True):
+                out["findings"] += more
         if strict and data["status"] == "partial":
             metrics.DETECT_FAILED.labels("partial").inc()
             raise DetectionUnavailable("检测模型不可用，只完成了规则检测")

@@ -20,6 +20,7 @@ from ..common import BodyLimit, from_source, loads, make_traceparent, trace_id_f
 from ..credentials import CredentialError, auth_headers
 from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
+from ..policy import argcheck
 from ..policy.evaluate import (
     RANK,
     Ctx,
@@ -35,11 +36,12 @@ from ..policy.evaluate import (
     try_json,
 )
 from ..policy.fingerprint import fingerprint, same_tool
-from ..policy.models import Agent, Server, Tool
+from ..policy.models import Agent, Rule, Server, Tool
 from ..sts import scope_of
 from .runtime import GatewayTenants, Runtime, summarize_hits
 from .shadow import observing
 from .slots import Slots
+from .taint import RULE as TAINT_RULE
 
 MODERN = "2026-07-28"
 META_VERSION = "io.modelcontextprotocol/protocolVersion"
@@ -321,6 +323,8 @@ class MCPGateway:
             if method == "tools/list":
                 return await self._tools_list(c)
             status, msg, back = await self._ask(c, await self._headers(c), body)
+            if "result" in msg and method in ("resources/read", "prompts/get") and (c.server.untrusted_content or c.server.external):
+                await self.rt.taints.mark(c.agent_label, c.ident.user_id, c.server_id)
             if "result" in msg and method != "ping":
                 refusal = await self._check_result(c, msg, quiet=method not in ("resources/read", "prompts/get"))
                 if refusal:
@@ -487,12 +491,25 @@ class MCPGateway:
         except DetectionUnavailable as e:
             failure, oversize = str(e), isinstance(e, DetectionOversize)
         c.args_summary = _summarize(args, detected)
+        if outbound and detected:
+            slots.spare_recipients(detected)  # 放在摘要后面：审计里的地址仍然打码
         raw = json.dumps(args, sort_keys=True, ensure_ascii=False)
         c.args_hash, c.args_raw = self.rt.audit.content_hash(raw), raw if self._keeps_original(c) else ""
+
+        # C2：参数里的攻击特征。放在授权前面，免得让员工去确认一个明显有问题的调用
+        noted: list[dict] = []  # 命中了但没有拦的，记在授权那一条里
+        if bad := argcheck.scan(args):
+            why = "；".join(f"参数 {k} {x}" for k, x in bad)
+            hit, enforced = self._builtin("c2.dangerous-args", c, why)
+            if enforced:
+                return self.refuse(c, self._event(c, "C2", "deny", "blocked", [hit], detail=why, args_summary=c.args_summary, content_hash=c.args_hash, original=c.args_raw), DENY_TEXT)
+            noted += _noted(hit)
 
         # C2：授权
         ms = lambda: round((time.perf_counter() - t0) * 1000, 1)  # noqa: E731
         common = {"args_summary": c.args_summary, "content_hash": c.args_hash, "original": c.args_raw}
+        # 控制面按这个编号数一次任务里做了多少事。没带链路编号的 Agent，按它和发起人归在一起
+        task = {"task": c.trace if c.request.headers.get("traceparent") else self.rt.taints.key(c.agent_label, c.ident.user_id), "outbound": outbound}
         if c.agent and c.agent.allowed_servers and c.server_id not in c.agent.allowed_servers:
             decision, rule, reason = "deny", None, NOT_ALLOWED
         else:
@@ -501,6 +518,17 @@ class MCPGateway:
             deny = self.rt.policy.builtin.get("c2.default-deny")
             live_mode = mode_of(rule, c.ctx) if rule else mode_of(deny, c.ctx) if deny and deny.enabled else "observe" if deny else "block"
             self.rt.shadow.grants(c.ctx, c.trace, args, {"allow": "pass", "confirm": "confirm", "deny": "stop"}[decision] if live_mode == "block" else "pass")
+        # 读过外部内容之后往外发：没有别的规则要求确认时，在这里要求
+        taint = self.rt.policy.builtin.get(TAINT_RULE)
+        if (outbound or c.tool and c.tool.high_risk) and self.rt.taints.on and (decision == "allow" or live_mode != "block"):
+            came = await self.rt.taints.source(c.agent_label, c.ident.user_id)
+            if came or came is None and c.tool.on_failure == "closed":
+                why = f"之前读过外部内容（{came}）" if came else "问不到之前有没有读过外部内容"
+                hit, enforced = self._builtin(TAINT_RULE, c, why)
+                if enforced:
+                    decision, rule, reason = "confirm", taint or Rule(id=TAINT_RULE, name="读过外部内容后往外发", checkpoint="C2", kind="builtin", mode="block"), why
+                else:
+                    noted += _noted(hit)
 
 
         def uninspected() -> Response | None:
@@ -511,8 +539,8 @@ class MCPGateway:
             return self.refuse(c, eid, UNAVAILABLE_TEXT)
 
         if decision == "allow":
-            self._event(c, "C2", "allow", "passed", rule_id=rule.id, rule_name=rule.name, rule_version=rule.version,
-                        mode=mode_of(rule, c.ctx), detail=reason, latency_ms=ms(), **common)
+            self._event(c, "C2", "allow", "passed", noted, rule_id=rule.id, rule_name=rule.name, rule_version=rule.version,
+                        mode=mode_of(rule, c.ctx), detail=reason, latency_ms=ms(), **common, **task)
         else:
             if rule:
                 mode = mode_of(rule, c.ctx)
@@ -521,16 +549,16 @@ class MCPGateway:
                 enforced = hit["enforced"]
             else:
                 hit, enforced = self._builtin("c2.default-deny", c, reason)
-            hits = [hit] if hit else []
+            hits = ([hit] if hit else []) + noted
             if decision == "confirm" and enforced:
                 if refusal := uninspected():
                     return refusal
                 outcome = await self._confirmation(c, rule, reason, args, params)
                 if outcome is not None:
                     return outcome
-                self._event(c, "C2", "allow", "passed", hits, detail="发起人已确认", latency_ms=ms(), **common)
+                self._event(c, "C2", "allow", "passed", hits, detail="发起人已确认", latency_ms=ms(), **common, **task)
             else:
-                eid = self._event(c, "C2", decision, "blocked" if enforced else "passed", hits, detail=reason, latency_ms=ms(), **common)
+                eid = self._event(c, "C2", decision, "blocked" if enforced else "passed", hits, detail=reason, latency_ms=ms(), **common, **task)
                 if enforced:
                     return self.refuse(c, eid, DENY_TEXT)
 
@@ -561,8 +589,11 @@ class MCPGateway:
             if not fwd["params"]["_meta"]:
                 del fwd["params"]["_meta"]
         status, msg, back = await self._ask(c, up, fwd)
-        if "result" in msg and (refusal := await self._check_result(c, msg)):
-            return refusal
+        if "result" in msg:
+            if c.server.untrusted_content or c.server.external:
+                await self.rt.taints.mark(c.agent_label, c.ident.user_id, c.server_id)
+            if refusal := await self._check_result(c, msg):
+                return refusal
         return JSONResponse(msg, status, headers={**c.out_headers, **back})
 
     async def _confirmation(self, c: "Call", rule, reason: str, args: dict, params: dict) -> Response | None:
@@ -689,6 +720,11 @@ class MCPGateway:
             return self.refuse(c, eid, DENY_TEXT)
         slots.write(res.texts)
         return None
+
+
+def _noted(hit: dict) -> list[dict]:
+    """附在授权记录里的命中。告警模式的要另外标出来，那条记录本身是放行。"""
+    return [{**hit, **({"alert": True} if hit["mode"] == "alert" else {})}] if hit else []
 
 
 def _summarize(args: dict, detected: list | None) -> str:

@@ -17,12 +17,13 @@ from ..detection.client import DetectionClient
 from ..identity import Identity, TokenVerifier, revoked
 from ..originals import seal
 from ..policy.dlp import Item
-from ..policy.evaluate import Posture
+from ..policy.evaluate import Posture, wants_links
 from ..policy.models import Agent, App, Bundle, Rule, Server
 from ..settings import Settings
 from ..sts import TokenService
 from ..tenancy import Dispatcher, Tenant
 from .shadow import Shadow
+from .taint import Taints
 
 log = logging.getLogger("aigs.gateway")
 
@@ -264,6 +265,7 @@ class Runtime:
             s.detection_url, s.detection_token, s.detect_timeout_ms, s.breaker_failures, s.breaker_open_seconds, detection_transport
         )
         self.shadow = Shadow(self)
+        self.taints = Taints(self)
         self.credentials = self.policy.credentials
         self.sts = TokenService(s.sts_issuer, s.sts_ttl_seconds)
         self.sts_registered = float("-inf")
@@ -276,6 +278,7 @@ class Runtime:
     def _loaded(self, b: Bundle):
         self.verifier.configure(b.tenant)
         self.detection.items = [Item.model_construct(**x) for x in (b.dlp or {}).get("items", [])]
+        self.detection.links = wants_links(b.rules + b.shadow)
         self.detection.reach = max((i.reach for i in self.detection.items), default=0)
         try:
             self.sts.load(b.signing, self.settings.hash_key)

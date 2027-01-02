@@ -11,7 +11,7 @@ const OPS: Record<string, string> = {
   path_within: '路径在目录内', sql_readonly: '是只读查询', exists: '必填',
 }
 const LISTS = ['in', 'not_in', 'domain_in', 'domain_not_in', 'path_within']
-const CATEGORIES: [string, string][] = [['injection', '注入'], ['jailbreak', '越狱'], ['privilege_claim', '自称管理员'], ['indirect_injection', '间接注入'], ['hidden_text', '隐藏文字'], ['malicious_link', '可疑链接'], ['pii', '个人信息'], ['secret', '密钥和凭据'], ['guard', '检测模型判定']]
+const CATEGORIES: [string, string][] = [['injection', '注入'], ['jailbreak', '越狱'], ['privilege_claim', '自称管理员'], ['indirect_injection', '间接注入'], ['hidden_text', '隐藏文字'], ['malicious_link', '可疑链接'], ['external_link.image', '图片和自动加载的外链'], ['external_link', '全部外链'], ['pii', '个人信息'], ['secret', '密钥和凭据'], ['guard', '检测模型判定']]
 const SCOPE: [string, string][] = [['apps', '应用'], ['agents', 'Agent'], ['servers', 'MCP 服务'], ['tools', '工具'], ['user_roles', '员工角色'], ['destinations', '输出去向']]
 const cond = (c: any) => `${c.arg} ${OPS[c.op]}${c.op === 'equals_claim' ? ` ${c.value}` : Array.isArray(c.value) ? ` ${c.value.join('、')}` : c.value != null ? ` ${c.value}` : ''}`
 
@@ -22,7 +22,7 @@ function Body({ r }: { r: any }) {
     ...r.overrides.map((o: any) => [`对 ${[...o.apps, ...o.tools, ...o.user_roles].join('、')}`, <Mode v={o.mode} />] as [string, any]),
     ...(scope.length ? scope : [['适用范围', '全部']]) as [string, any][],
     ...(r.categories?.length ? [['检测类别', r.categories.map((c: string) => CATEGORIES.find(x => x[0] === c)?.[1] ?? c).join('、')]] : []) as [string, any][],
-    ...(r.keywords?.length ? [['关键词', r.keywords.join('、')]] : []) as [string, any][], ...(r.kind === 'content' ? [['处置', ACTION[r.action]]] : []) as [string, any][],
+    ...(r.keywords?.length ? [['关键词', r.keywords.join('、')]] : []) as [string, any][], ...(r.categories?.some((c: string) => c.startsWith('external_link')) ? [['放行的域名', r.allowed_domains?.join('、') || '没有，外链一律处理']] : []) as [string, any][], ...(r.limit ? [['门槛', `${r.limit}`]] : []) as [string, any][], ...(r.kind === 'content' ? [['处置', ACTION[r.action]]] : []) as [string, any][],
     ...(r.kind === 'tool_grant' ? [['放行条件', r.allow_if.map(cond).join('；') || '无附加条件'], ['需发起人确认', r.always_confirm ? '每次都要' : r.confirm_if.map(cond).join('；') || '不需要'], ['Agent 自主调用', r.allow_autonomous ? '允许' : '不允许']] : []) as [string, any][],
     ...(r.allowed_fields?.length ? [['允许返回的字段', r.allowed_fields.join('、')]] : []) as [string, any][], ...(r.mask_fields?.length ? [['打码的字段', r.mask_fields.join('、')]] : []) as [string, any][],
     ['等级', SEVERITY[r.severity]], ...(r.enabled ? [] : [['启用', '已停用']]) as [string, any][],
@@ -56,6 +56,7 @@ function Editor({ rule, onClose, onSaved }: { rule: any; onClose: () => void; on
   const kind = Form.useWatch('kind', form) ?? rule.kind, cp = Form.useWatch('checkpoint', form) ?? rule.checkpoint
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const toast = useToast()
+  const links = (Form.useWatch('categories', form) ?? rule.categories ?? []).some((c: string) => c.startsWith('external_link'))
   const isNew = !rule.id, builtin = kind === 'builtin'
   const kinds: Record<string, [string, string][]> = { content: [['C1', '输入检测'], ['C3', '返回检测'], ['C4', '输出管控']], tool_grant: [['C2', '调用授权']], field_filter: [['C3', '返回检测']], builtin: [[rule.checkpoint, CHECKPOINTS.find(c => c[0] === rule.checkpoint)![1]]] }
   const actions = Object.fromEntries(Object.entries(ACTION).filter(([k]) => cp === 'C3' || !['strip', 'drop'].includes(k)))
@@ -66,7 +67,8 @@ function Editor({ rule, onClose, onSaved }: { rule: any; onClose: () => void; on
     const body: any = { ...rule, id: v.id?.trim() ?? rule.id, name: v.name?.trim() ?? rule.name, kind, checkpoint: cp, mode: v.mode, severity: v.severity, enabled: v.enabled,
       overrides: (v.overrides ?? []).filter((o: any) => o.apps.length || o.tools?.length || o.user_roles?.length || o.agents?.length || o.servers?.length) }
     if (!builtin) body.scope = Object.fromEntries(SCOPE.map(([k]) => [k, v.scope?.[k] ?? []]))
-    if (kind === 'content') Object.assign(body, { categories: v.categories ?? [], keywords: v.keywords ?? [], action: v.action })
+    if (kind === 'content') Object.assign(body, { categories: v.categories ?? [], keywords: v.keywords ?? [], action: v.action, allowed_domains: v.allowed_domains ?? [], alert: !!v.alert })
+    if (rule.limit) body.limit = v.limit || rule.limit
     if (kind === 'tool_grant') Object.assign(body, { allow_if: fix(v.allow_if), confirm_if: fix(v.confirm_if), always_confirm: !!v.always_confirm, allow_autonomous: !!v.allow_autonomous })
     if (kind === 'field_filter') Object.assign(body, { allowed_fields: v.allowed_fields ?? [], mask_fields: v.mask_fields ?? [] })
     for (const k of ['version', 'active', 'latest_version', 'source', 'pending_change', 'in_progress', 'false_positives', 'hits', 'enforced']) delete body[k]
@@ -83,7 +85,8 @@ function Editor({ rule, onClose, onSaved }: { rule: any; onClose: () => void; on
         <Form.Item label="编号" field="id" rules={[...need('请填写编号'), { match: /^[a-z0-9][a-z0-9._-]+$/, message: '用小写字母、数字、点、横线和下划线' }]}><Input placeholder="如 c2.erp-read" /></Form.Item></>}
       {!builtin && <><Form.Item label="名称" field="name" rules={need('请填写名称')}><Input /></Form.Item><Form.Item label="检查点" field="checkpoint"><Select options={kinds[kind].map(([value, l]) => ({ value, label: `${value} ${l}` }))} /></Form.Item></>}
       <Form.Item label="模式" field="mode"><Select options={options(MODE)} /></Form.Item><Form.Item label="等级" field="severity"><Select options={options(SEVERITY)} /></Form.Item>
-      {kind === 'content' && <><Form.Item className="wide" label="检测类别" field="categories"><Checkbox.Group options={CATEGORIES.map(([value, label]) => ({ value, label }))} /></Form.Item><Form.Item label="关键词" field="keywords"><Tags placeholder="如 内部底价，按回车确认" /></Form.Item><Form.Item label="命中后" field="action"><Select options={options(actions)} /></Form.Item></>}
+      {kind === 'content' && <><Form.Item className="wide" label="检测类别" field="categories"><Checkbox.Group options={CATEGORIES.map(([value, label]) => ({ value, label }))} /></Form.Item><Form.Item label="关键词" field="keywords"><Tags placeholder="如 内部底价，按回车确认" /></Form.Item><Form.Item label="命中后" field="action"><Select options={options(actions)} /></Form.Item>{links && <Form.Item className="wide" label="放行的域名" field="allowed_domains" extra="子域名一起放行。不要写能转发任意网址的服务，例如图片代理、短链接、别人也能上传的图床。"><Tags placeholder="如 corp.example，按回车确认" /></Form.Item>}<Form.Item className="wide" field="alert" triggerPropName="checked"><Checkbox>命中时另外告警（脱敏后照常放行的，平时不告警）</Checkbox></Form.Item></>}
+      {builtin && rule.limit > 0 && <Form.Item label={({ 'c2.call-limit': '一次任务最多调用几次', 'c2.loop': '同样的调用做几次算反复', 'c2.read-then-send': '读过几个系统之后外发算异常' } as any)[rule.id] ?? '门槛'} field="limit" rules={need('请填写')}><InputNumber min={1} max={100000} precision={0} /></Form.Item>}
       {kind === 'tool_grant' && <><Form.Item className="wide" label="放行条件" extra="全部满足才放行，不满足即拒绝。" field="allow_if" rules={[complete]}><Conditions /></Form.Item><Form.Item className="wide" label="需要发起人确认的情况" extra="满足任意一条，就要发起人本人确认。" field="confirm_if" rules={[complete]}><Conditions /></Form.Item>
         <Form.Item field="always_confirm" triggerPropName="checked"><Checkbox>每次都要发起人确认</Checkbox></Form.Item><Form.Item field="allow_autonomous" triggerPropName="checked"><Checkbox>允许 Agent 自主调用（没有员工发起）</Checkbox></Form.Item></>}
       {kind === 'field_filter' && <><Form.Item label="允许返回的字段" field="allowed_fields"><Tags placeholder="如 id、contact.name" /></Form.Item><Form.Item label="打码的字段" field="mask_fields"><Tags placeholder="如 contact.phone" /></Form.Item></>}

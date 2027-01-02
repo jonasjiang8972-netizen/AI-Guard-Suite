@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Card, Checkbox, Empty, Form, Input, InputTag, Modal, Select, Skeleton, Space, Switch, Table, Typography } from '@arco-design/web-react'
+import { Alert, Badge, Button, Card, Checkbox, Empty, Form, Input, InputNumber, InputTag, Modal, Select, Skeleton, Space, Switch, Table, Typography } from '@arco-design/web-react'
 import { IconDelete, IconDownload, IconPlus, IconSync } from '@arco-design/web-react/icon'
 import { useState } from 'react'
 import { type User, api, download, may, useData } from '../api'
@@ -11,11 +11,11 @@ const LABEL: Record<string, string> = { apps: '应用', agents: 'Agent', servers
 const TEMPLATE = { external: '对外服务', internal: '内部办公', dev: '研发', saas: 'SaaS 内置' }
 const FAILURE = { open: '放行并记录', closed: '拒绝' }
 
-type Field = [key: string, label: string, kind?: 'bool' | 'list' | 'refs' | Record<string, string>, hint?: string]
+type Field = [key: string, label: string, kind?: 'bool' | 'list' | 'refs' | 'num' | Record<string, string>, hint?: string]
 const FORMS: Record<string, Field[]> = {
   apps: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['domain_id', '资源域'], ['data_level', '数据级别'], ['model', '所用模型'], ['template', '类型', TEMPLATE], ['destination', '输出去向', { employee: '内部员工', customer: '外部客户', saas: '第三方 SaaS' }],
     ['on_failure', '检测不可用时', FAILURE], ['upstream_base_url', '模型地址', undefined, '例如 https://模型服务/v1'], ['credential_ref', '模型凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['block_message', '拦截话术'], ['require_user_token', '必须带员工令牌', 'bool']],
-  agents: [['id', '编号'], ['name', '名称'], ['app_id', '所属应用'], ['owner', '负责人'], ['domain_id', '资源域', undefined, '不填就跟着所属应用'], ['purpose', '用途'], ['client_id', '客户端身份', undefined, '身份系统里的 OAuth 客户端编号'], ['allowed_servers', '可用的 MCP 服务', 'list', '输入编号后按回车，不填表示不限'], ['data_level', '数据级别'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['credentials', '专用凭据（不填就用服务上登记的）', 'refs']],
+  agents: [['id', '编号'], ['name', '名称'], ['app_id', '所属应用'], ['owner', '负责人'], ['domain_id', '资源域', undefined, '不填就跟着所属应用'], ['purpose', '用途'], ['client_id', '客户端身份', undefined, '身份系统里的 OAuth 客户端编号'], ['allowed_servers', '可用的 MCP 服务', 'list', '输入编号后按回车，不填表示不限'], ['data_level', '数据级别'], ['max_calls', '一次任务最多调用几次工具', 'num', '0 表示用统一的上限'], ['allowed_sources', '允许的来源', 'list', 'IP 或网段，不填表示不限'], ['credentials', '专用凭据（不填就用服务上登记的）', 'refs']],
   servers: [['id', '编号'], ['name', '名称'], ['owner', '负责人'], ['domain_id', '资源域'], ['upstream_url', '服务地址'], ['credential_ref', '凭据引用', undefined, 'env:变量名，或 vault:连接器/路径#字段'], ['credential_style', '凭据怎么交给后端', { bearer: 'Bearer 令牌', basic: '用户名和密码（Basic）', header: '指定的请求头' }], ['credential_header', '请求头名称', undefined, '只在选“指定的请求头”时用'],
     ['token_tier', '接入档位', TIER], ['audience', '子令牌的受众', undefined, '令牌交换时用，不填就用服务地址'], ['data_level', '数据级别'], ['external', '第三方提供', 'bool'], ['untrusted_content', '会返回网页、邮件等外部内容', 'bool'],
     ['on_failure', '读资源和模板时检测不可用', FAILURE]],
@@ -39,13 +39,13 @@ function Edit({ kind, item, domains, onClose, onSaved }: { kind: string; item: a
     let v: any
     try { v = await form.validate() } catch { return }
     const body: any = {}
-    for (const [k, , t] of FORMS[kind]) body[k] = t === 'bool' ? !!v[k] : t === 'list' ? v[k] ?? [] : t === 'refs' ? v[k] ?? {} : String(v[k] ?? '').trim()
+    for (const [k, , t] of FORMS[kind]) body[k] = t === 'bool' ? !!v[k] : t === 'list' ? v[k] ?? [] : t === 'refs' ? v[k] ?? {} : t === 'num' ? v[k] ?? 0 : String(v[k] ?? '').trim()
     setBusy(true)
     try { const r = await api(`/api/${kind}/${encodeURIComponent(body.id)}`, 'PUT', body); toast(r.pending?.length ? `已保存。${r.pending.join('、')}要等安全管理员确认后才改` : '已保存'); onSaved(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return <Modal visible title={item.id ? `编辑 ${item.id}` : `新建${/^\w/.test(LABEL[kind]) ? ' ' : ''}${LABEL[kind]}`} okText="保存" confirmLoading={busy} onOk={save} onCancel={onClose} style={{ width: 720, maxWidth: '94vw' }}>
     <Form form={form} layout="vertical" initialValues={{ ...DEFAULTS[kind], ...item }} className="two">{FORMS[kind].map(([k, label, t, hint]) => <Form.Item key={k} field={k} label={label} className={t === 'refs' ? 'wide' : undefined} triggerPropName={t === 'bool' ? 'checked' : undefined} rules={REQUIRED.includes(k) ? [{ required: true, message: `请填写${label}` }] : []}>
-      {t === 'refs' ? <Refs /> : t === 'bool' ? <Switch checkedText="是" uncheckedText="否" /> : t === 'list' ? <InputTag allowClear saveOnBlur tokenSeparators={[',', '，', ' ']} placeholder={hint} /> : t ? <Select options={options(t)} /> : k === 'domain_id' ? <Select options={[{ value: '', label: hint ?? '还没有归属' }, ...domains.map(x => ({ value: x.id, label: x.name }))]} /> : <Input placeholder={hint} disabled={k === 'id' && !!item.id} />}</Form.Item>)}</Form>
+      {t === 'refs' ? <Refs /> : t === 'bool' ? <Switch checkedText="是" uncheckedText="否" /> : t === 'list' ? <InputTag allowClear saveOnBlur tokenSeparators={[',', '，', ' ']} placeholder={hint} /> : t === 'num' ? <InputNumber min={0} max={100000} precision={0} placeholder={hint} /> : t ? <Select options={options(t)} /> : k === 'domain_id' ? <Select options={[{ value: '', label: hint ?? '还没有归属' }, ...domains.map(x => ({ value: x.id, label: x.name }))]} /> : <Input placeholder={hint} disabled={k === 'id' && !!item.id} />}</Form.Item>)}</Form>
     <Failed error={error} /></Modal>
 }
 
