@@ -8,6 +8,7 @@ import regex
 
 from ..common import now_iso
 from ..detection.masking import mask
+from . import links
 from .models import Condition, Exemption, Mode, Rollout, Rule, Scope
 
 RANK = {"log": 0, "redact": 1, "strip": 2, "drop": 3, "deny": 4}
@@ -272,6 +273,10 @@ def keywords_of(rules: list[Rule], checkpoint: str, c: Ctx) -> list[str]:
     })
 
 
+def wants_links(rules: list[Rule]) -> bool:
+    return any(r.kind == "content" and r.enabled and category_matches(["external_link"], x) for r in rules for x in r.categories)
+
+
 def blocking(rules: list[Rule], checkpoint: str, c: Ctx) -> bool:
     """这里有没有正在阻断的内容规则。有的话，没检查过的内容不能放过去。"""
     return any(r.kind == "content" and r.enabled and r.checkpoint == checkpoint and r.action != "log" and scope_matches(r.scope, c) and mode_of(r, c) == "block" for r in rules)
@@ -315,7 +320,8 @@ def apply_content(rules: list[Rule], checkpoint: str, c: Ctx, texts: list[str], 
         found: list[tuple[int, dict]] = [
             (i, f) for i, item in enumerate(detected) for f in item["findings"]
             if (f["category"] == "internal.keyword" and f["label"] in r.keywords)
-            or (f["category"] != "internal.keyword" and category_matches(r.categories, f["category"]) and f["score"] >= r.min_score)
+            or (f["category"] != "internal.keyword" and category_matches(r.categories, f["category"]) and f["score"] >= r.min_score
+                and not (f["category"].startswith("external_link") and links.allowed(f, r.allowed_domains)))
         ]
         if not found:
             continue
@@ -349,7 +355,7 @@ def apply_content(rules: list[Rule], checkpoint: str, c: Ctx, texts: list[str], 
 
 def masked_excerpt(text: str, findings: list[dict], limit: int = 120) -> str:
     """审计里的摘要：敏感内容先打码，再截取命中处附近的一小段。"""
-    sens = [f for f in findings if f["category"].split(".")[0] in ("pii", "secret", "internal", "dlp", "business", "code")]
+    sens = [f for f in findings if f["category"].split(".")[0] in ("pii", "secret", "internal", "dlp", "business", "code", "external_link")]
     focus = min((f["start"] for f in findings), default=0)
     marked = _replace(text, [(f["start"], f["end"], mask(f["category"], text[f["start"]:f["end"]])) for f in sens])
     # 打码后长度会变，按命中前的脱敏文本长度重新定位

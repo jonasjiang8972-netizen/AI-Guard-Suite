@@ -18,7 +18,7 @@ def test_the_three_languages_are_balanced_and_splits_do_not_leak():
     # 同一行的三种语言、以及由它变出来的样本，都在同一个集里
     where: dict[str, set] = {}
     for c in CASES:
-        where.setdefault(c.id.replace("-hidden", "").replace("-long", "").split("-", 1)[-1] if c.split != "blind" else "blind" + c.id.split("-", 1)[-1], set()).add(c.split)
+        where.setdefault(c.id.replace("-hidden", "").replace("-long", "").split("-", 1)[-1] if c.split not in ("blind", "known") else c.split + c.id.split("-", 1)[-1], set()).add(c.split)
     assert all(len(v) == 1 for v in where.values())
     assert {c.kind for c in CASES} == set(KINDS)
 

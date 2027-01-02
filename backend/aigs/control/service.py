@@ -420,7 +420,7 @@ def _public(server: dict) -> dict:
 
 def ingest(store, batch: list[dict]) -> int:
     """网关上报的一批事件。整批合起来写：高峰时每秒几百条，逐条写库跟不上。"""
-    from . import dlp, nhi
+    from . import dlp, nhi, tasks
     shadow: dict[str, list[dict]] = {"shadow_counts": [], "shadow_record": []}
     events, snaps, boxes = [], {}, {}
     for e in batch:
@@ -455,6 +455,7 @@ def ingest(store, batch: list[dict]) -> int:
         _discover(c, fresh)
         nhi.track(store, c, fresh)
         dlp.watch(store, c, fresh)
+        tasks.watch(store, c, fresh)
         _alert(c, fresh, apps, servers)
         for e in fresh:
             if e["id"] in snaps:

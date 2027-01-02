@@ -1,7 +1,7 @@
 """python -m aigs.evals：用中、日、英测试集测当前配置的检测层。
 
 没配 AIGS_GUARD_TIERS 时测的是规则层；配了就连模型一起测，可以用来挑模型、定门槛。
-  --split test         只用验收集（默认）；blind 是规则改完之后才写的一批；改规则、调门槛时用 dev，别看着另外两个改
+  --split test         只用验收集（默认）；blind 是规则改完之后才写的一批；known 是公开披露过的手法；改规则、调门槛时用 dev，别看着另外两个改
   --data 目录           加上客户自己的样本，格式和 corpus/*.txt 一样
   --misses             列出漏掉的和误报的
   --min-recall 0.9 --max-fp 0.02   达不到就以 1 退出，可以放进发布检查
@@ -73,7 +73,7 @@ def show(res: dict, misses: bool) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser(prog="python -m aigs.evals", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--split", choices=["dev", "test", "blind", "all"], default="test")
+    p.add_argument("--split", choices=["dev", "test", "blind", "known", "all"], default="test")
     p.add_argument("--data", default="")
     p.add_argument("--misses", action="store_true")
     p.add_argument("--json", action="store_true")

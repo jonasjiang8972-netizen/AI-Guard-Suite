@@ -10,6 +10,7 @@ from ..control.presets import BUILTIN as BUILTIN_RULES
 from ..detection.service import create_app as detection_app
 from ..gateway import ai, mcp
 from ..gateway.runtime import Runtime
+from ..policy import tasks
 from ..policy.fingerprint import FP_VERSION, fingerprint
 from ..policy.models import Agent, App, Bundle, Rule, Server, Tool
 from ..settings import Settings
@@ -167,6 +168,8 @@ class Sandbox:
         if r.kind == "content" and not self.via_mcp:
             return await self._run_ai(x, trace, bundle)
         ref = x.get("tool") or self.refs[0]
+        if x.get("scenario") in tasks.LIMITS:
+            return self._count(x["scenario"])
         server, tool = self._find(ref)
         self.server = server
         args, headers, sid = x.get("args", {}), {}, server.id
@@ -196,6 +199,13 @@ class Sandbox:
             bundle = bundle.model_copy(update={"agents": [a.model_copy(update={"allowed_sources": ["192.0.2.0/24"]}) for a in bundle.agents]})
         elif scenario == "c2.default-deny":
             bundle = bundle.model_copy(update={"rules": [y for y in bundle.rules if y.id != "sandbox-support"]})
+        if scenario == "c2.dangerous-args":
+            args = {"target": "--output=/tmp/sandbox"}
+        elif scenario == "c2.tainted-outbound":
+            tool.outbound = True
+            self.mcp_rt.taints.here[self.mcp_rt.taints.key(AGENT, "sandbox-user")] = (time.monotonic() + 60, "sandbox-web")
+        else:
+            self.mcp_rt.taints.here.clear()
         self.mcp_rt.policy.load(bundle)
         meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "sandbox", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool.name, "arguments": args, "_meta": meta}}
@@ -203,6 +213,15 @@ class Sandbox:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(self.mcp_app), base_url="http://mcp") as c:
             resp = await c.post(f"/mcp/{sid}", json=body, headers=headers)
         return self._outcome(self.mcp_rt, trace, resp)
+
+    def _count(self, rid: str) -> tuple[str, str]:
+        """调用异常在控制面按审计记录数，沙箱里直接喂给同一个函数。"""
+        limit = self.rule.limit or tasks.LIMITS[rid]
+        calls = [{"server": "a", "tool": "t", "args_hash": str(n)} for n in range(limit + 1)] if rid == "c2.call-limit" else [{"server": "a", "tool": "t", "args_hash": "x"}] * limit if rid == "c2.loop" else [
+            *({"server": f"s{n}", "tool": "t", "args_hash": str(n)} for n in range(limit)), {"server": "mail", "tool": "send", "outbound": True}]
+        state: dict = {}
+        hits = [why for x in calls for r, why in tasks.step(state, x, {k: limit if k == rid else 0 for k in tasks.LIMITS})]
+        return ("stop" if hits and self.rule.enabled else "pass"), "；".join(hits)
 
     async def _run_ai(self, x: dict, trace: str, bundle: Bundle) -> tuple[str, str]:
         self.ai_rt.policy.load(bundle)

@@ -47,6 +47,7 @@ from . import (
     rollout,
     service,
     signing,
+    tasks,
     tenants,
     unmask,
     vendor,
@@ -126,6 +127,12 @@ class ToolPatch(BaseModel):
     # 审核人看到的那个版本的指纹，防止看完之后描述又变了
     fingerprint: str | None = None
     reason: str = ""
+
+
+class TaintIn(BaseModel):
+    id: str = Field(pattern="^[0-9a-f]{32}$")
+    seconds: int = Field(ge=1, le=86_400)
+    server: str = Field(max_length=64)
 
 
 def gauges(store):
@@ -284,6 +291,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             approvals.expire(store, c)
             appeals.expire(store, c)
             vendor.expire(store, c)
+            tasks.purge(c)
             unmask.expire(store, c)
             unmask.purge(c)
             access.lapse(c)
@@ -682,6 +690,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 raise Problem(404, "没有这个 Agent")
             if doc["status"] == "retired":
                 raise Problem(409, "已下线的 Agent 不能恢复，请重新登记一个")
+            if action == "resume":
+                tasks.reset(c, agent_id)
             db.put_doc(c, db.agents, agent_id, {**doc, "status": "suspended" if action == "suspend" else "active"})
             store.bump(c)
             admin_event(store, c, user, f"agent.{action}", agent_id, body.reason)
@@ -1287,6 +1297,17 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             raise Problem(422, "公钥格式不正确")
         publish_key(jwk)
         return {"ok": True}
+
+    @app.post("/internal/taints", dependencies=[Depends(internal)])
+    def post_taint(body: TaintIn):
+        with store.write() as c:
+            tasks.taint(c, body.id, body.seconds, body.server)
+        return {"ok": True}
+
+    @app.get("/internal/taints/{key}", dependencies=[Depends(internal)])
+    def get_taint(key: str):
+        with store.read() as c:
+            return {"server": tasks.tainted(c, key)}
 
     @app.post("/internal/confirmations", dependencies=[Depends(internal)])
     def post_confirmation(req: dict):

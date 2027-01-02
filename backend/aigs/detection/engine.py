@@ -5,6 +5,7 @@ import binascii
 import re
 import unicodedata
 from dataclasses import asdict, dataclass
+from urllib.parse import unquote_plus
 
 import httpx
 
@@ -20,6 +21,15 @@ MAX_MODEL_CALLS = 8
 # 标准和 URL 安全两种写法，也允许中间折行
 _B64 = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{24,}(?:\r?\n[A-Za-z0-9+/_\-]{4,})*={0,2}")
 STRONG = 0.7
+_URL = re.compile(r"https?://[^\s<>\"'`，。；）」]{12,4000}")
+
+
+def _carried(url: str) -> list[str]:
+    """网址参数值和井号后面的文字，解码以后看着像一句话的才要。"""
+    head, _, frag = url.partition("#")
+    parts = [p.partition("=")[2] for p in head.partition("?")[2].split("&")][:30] + [frag]
+    texts = [unquote_plus(unquote_plus(p)) for p in parts if len(p) >= 12]
+    return [t for t in texts if re.search(r"[\s\u3040-\u30ff\u3400-\u9fff]", t.strip())][:5]
 
 
 @dataclass
@@ -127,6 +137,15 @@ class Engine:
             cues += patterns.TOOL_CUES
         if sets:
             found += self._attacks(norm, sets, cues)
+            if "indirect" in detectors and (targets := {m.group(1).strip().lower(): m for m in patterns.REF_TARGET.finditer(norm)}):
+                used = {(m.group(2) or m.group(1)).strip().lower() for m in patterns.REF_IMAGE.finditer(norm)}
+                found += [Finding("malicious_link", "引用式图片带外传参数", m.start(), m.end(), 0.8) for k, m in targets.items() if k in used]
+        if sets:
+            for m in _URL.finditer(norm):
+                # 网址参数和井号后面带着一段话：点开就自动提交给 AI（Reprompt），或由浏览器助手读到（HashJack）
+                for raw in _carried(m.group()):
+                    for f in {f.category: f for f in self._attacks(normalize(raw)[0], sets, cues) if f.score >= STRONG}.values():
+                        found.append(Finding(f.category, f"网址里带着指令：{f.label}", m.start(), m.end(), f.score))
         if sets or "sensitive" in detectors:
             for m in _B64.finditer(norm):
                 raw = re.sub(r"[\r\n=]", "", m.group()).replace("-", "+").replace("_", "/")

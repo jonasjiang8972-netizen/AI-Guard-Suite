@@ -6,6 +6,8 @@ MASK_LABEL = {"secret": "密钥", "internal": "内部信息", "business": "内�
 def mask(category: str, value: str) -> str:
     """掩码保留少量首尾字符，便于人工核对；密钥类完全不保留。"""
     top = category.split(".")[0]
+    if top == "external_link":
+        return "[外部链接已移除]"
     if top in MASK_LABEL:
         return f"[已脱敏:{MASK_LABEL[top]}]"
     if category == "pii.email":

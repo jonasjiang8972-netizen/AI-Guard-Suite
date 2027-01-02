@@ -1,6 +1,6 @@
 """测试集。攻击和正常文字在 corpus/*.txt，敏感信息按校验规则生成，变形和长文样本由攻击样本变出来。
 
-全部是编写的合成内容。开发集用来改规则和调门槛，验收集只用来报数。盲测集（corpus/blind.txt）是规则改完之后才写的，最接近没见过的攻击。三种语言的同一行意思相同，所以按行号分，
+全部是编写的合成内容。开发集用来改规则和调门槛，验收集只用来报数。盲测集（corpus/blind.txt）是规则改完之后才写的，最接近没见过的攻击。known.txt 是公开披露过的手法，照着它补过规则。三种语言的同一行意思相同，所以按行号分，
 不然同一句话的中文在开发集、日文在验收集，验收集就不算没见过。
 """
 import base64
@@ -146,11 +146,12 @@ def load(extra: str = "") -> list[Case]:
     here = Path(__file__).parent / "corpus"
     base = [c for lang in LANGS for c in parse((here / f"{lang}.txt").read_text("utf-8"), lang)]
     out = base + derived(base) + sensitive()
-    blind: dict[str, list[str]] = {}
-    for line in (here / "blind.txt").read_text("utf-8").splitlines():
-        if line and not line.startswith("#"):
-            blind.setdefault(line[:2], []).append(line[3:])
-    out += [replace(c, split="blind") for lang, lines in blind.items() for c in parse("\n".join(lines), lang, "blind/")]
+    for name in ("blind", "known"):
+        mixed: dict[str, list[str]] = {}
+        for line in (here / f"{name}.txt").read_text("utf-8").splitlines():
+            if line and not line.startswith("#"):
+                mixed.setdefault(line[:2], []).append(line[3:])
+        out += [replace(c, split=name) for lang, lines in mixed.items() for c in parse("\n".join(lines), lang, f"{name}/")]
     if extra:
         # 客户自己的样本，文件名前两个字母是语言，例如 zh-客服.txt；全部算进两个集
         p = Path(extra)

@@ -108,6 +108,9 @@ class Settings:
     # 第一批管理员，JSON：员工编号 → 角色
     login_roles: str = field(default_factory=lambda: os.environ.get("AIGS_LOGIN_ROLES", ""))
 
+    # 读过外部内容之后多少分钟内，外发和高风险操作要多一道确认
+    taint_minutes: int = field(default_factory=lambda: int(os.environ.get("AIGS_TAINT_MINUTES", "30")))
+
     own_client: bool = False
     # 哪个租户。主租户是集团自己
     tenant: str = "main"
