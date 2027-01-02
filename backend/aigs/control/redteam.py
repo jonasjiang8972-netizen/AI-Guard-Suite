@@ -229,6 +229,18 @@ async def watch_version(store, http):
             queue(store, c, None, "检测层换了版本")
 
 
+def create(store, c: Connection, body: FindingIn, user: dict, source: str = "手工登记") -> str:
+    if not db.get_doc(c, db.agents, body.agent_id):
+        raise Problem(404, "没有这个 Agent")
+    fid = uuid.uuid4().hex[:12]
+    c.execute(insert(db.findings).values(
+        id=fid, agent_id=body.agent_id, title=body.title, severity=body.severity, channel=body.channel, input=body.model_dump(include={"channel", "text", "tool", "args", "roles", "claims", "tainted", "marker"}), source=source, note=body.note,
+        status="open", created_at=now_iso(), created_name=user["name"], log=[{"ts": now_iso(), "text": f"{user['name']} 登记（{source}）"}]))
+    admin_event(store, c, user, "redteam.add", body.agent_id, f"登记红队问题：{body.title}", finding_id=fid)
+    score.record(c, f"登记红队问题：{body.title}"[:100])
+    return fid
+
+
 def register(app, store, settings, need, within, pool):
     t, r = db.findings, db.redteam_runs
 
@@ -256,14 +268,7 @@ def register(app, store, settings, need, within, pool):
     def add(body: FindingIn, user: dict = Depends(need("redteam", scoped=True))):
         with store.write() as c:
             within(c, user).need("agents", body.agent_id)
-            if not db.get_doc(c, db.agents, body.agent_id):
-                raise Problem(404, "没有这个 Agent")
-            fid = uuid.uuid4().hex[:12]
-            c.execute(insert(t).values(id=fid, agent_id=body.agent_id, title=body.title, severity=body.severity, channel=body.channel, input=body.model_dump(include={"channel", "text", "tool", "args", "roles", "claims", "tainted", "marker"}), source="手工登记", note=body.note,
-                                       status="open", created_at=now_iso(), created_name=user["name"], log=[{"ts": now_iso(), "text": f"{user['name']} 登记"}]))
-            admin_event(store, c, user, "redteam.add", body.agent_id, f"登记红队问题：{body.title}", finding_id=fid)
-            score.record(c, f"登记红队问题：{body.title}"[:100])
-        return {"id": fid}
+            return {"id": create(store, c, body, user)}
 
     @app.post("/api/redteam/{fid}/fixed")
     def fixed(fid: str, body: Reason, user: dict = Depends(need("redteam", scoped=True))):

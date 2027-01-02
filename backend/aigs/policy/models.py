@@ -91,7 +91,7 @@ class Rule(BaseModel):
 
     @model_validator(mode="after")
     def _check(self):
-        want = {"content": {"C1", "C3", "C4"}, "tool_grant": {"C2"}, "field_filter": {"C3"}, "builtin": {"C0", "C2"}}
+        want = {"content": {"C1", "C3", "C4"}, "tool_grant": {"C2"}, "field_filter": {"C3"}, "builtin": {"C0", "C1", "C2", "C4"}}
         if self.checkpoint not in want[self.kind]:
             raise ValueError(f"{self.kind} 类规则不能用在 {self.checkpoint}")
         if self.kind == "content" and not (self.categories or self.keywords):
@@ -156,6 +156,7 @@ class Agent(BaseModel):
     # retired：已下线。名下令牌作废，凭据进入待回收（FR-54）
     status: Literal["active", "suspended", "retired"] = "active"
     domain_id: str = ""  # 不填就跟着所属应用
+    partner_id: str = ""  # 外部方的 Agent
 
     _sources = field_validator("allowed_sources")(check_sources)
 
@@ -247,7 +248,51 @@ class Exemption(BaseModel):
     until: str
 
 
+class Partner(BaseModel):
+    """外部方：子公司、合作伙伴、供应链（FR-21）。它的 Agent 各有自己的客户端身份，权限以合同为准。"""
+
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_\-]{0,31}$")
+    name: str = Field(min_length=1, max_length=80)
+    contact: str = Field("", max_length=200)
+    contract: str = Field("", max_length=80)
+    starts_on: str = Field("", pattern=r"^(\d{4}-\d{2}-\d{2}|)$")
+    expires_on: str = Field("", pattern=r"^(\d{4}-\d{2}-\d{2}|)$")
+    # 合同范围内的工具，写 服务编号/工具名；整个服务写 服务编号/*
+    tools: list[str] = Field([], max_length=200)
+    allowed_sources: list[str] = []
+    # 客户端证书的 SHA-256 指纹，由入口校验证书后带过来。填了就必须对上
+    cert_sha256: list[str] = []
+    per_minute: int = Field(60, ge=1, le=100_000)
+    status: Literal["active", "ended"] = "active"
+
+    _sources = field_validator("allowed_sources")(check_sources)
+
+    @field_validator("cert_sha256")
+    @classmethod
+    def _certs(cls, v):
+        out = [x.replace(":", "").strip().lower() for x in v]
+        if any(not re.fullmatch("[0-9a-f]{64}", x) for x in out):
+            raise ValueError("证书指纹要写 SHA-256，64 位十六进制")
+        return out
+
+    def covers(self, server: str, tool: str) -> bool:
+        return f"{server}/{tool}" in self.tools or f"{server}/*" in self.tools
+
+
+class Languages(BaseModel):
+    """语言设置（FR-45）。没有语言包的语言只认得出、检测不了，按这里定的处理。"""
+
+    off: list[str] = []  # 关掉的已支持语言：只留规则层
+    actions: dict[str, Literal["pass", "block", "confirm"]] = {}
+    default: Literal["pass", "block", "confirm"] = "pass"
+
+
 class Bundle(BaseModel):
+    partners: list[Partner] = []
+    languages: Languages = Languages()
+    files: dict | None = None
+    # 被阻断的会话：链路编号 → 到什么时候
+    blocked_tasks: dict[str, str] = {}
     tenant: dict | None = None
     """控制面下发给数据面的完整策略快照。"""
 

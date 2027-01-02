@@ -35,6 +35,8 @@ class DetectionClient:
         self.reach = 0
         # 有规则要看外部链接时才查
         self.links = False
+        # 客户关掉的语言：不送检测模型，只跑规则
+        self.no_models: list[str] = []
 
     def _own(self, texts: list[str], data: dict):
         from ..policy.dlp import find
@@ -64,7 +66,7 @@ class DetectionClient:
         try:
             resp = await self.http.post("/v1/detect", json={
                 "items": [{"id": str(i), "text": t, **({"external": external[i]} if external else {})} for i, t in enumerate(texts)],
-                "detectors": detectors, "keywords": list(keywords), **({"prompt": _LONE.sub("\ufffd", prompt[-20_000:])} if prompt else {}),
+                "detectors": detectors, "keywords": list(keywords), **({"no_models": self.no_models} if self.no_models else {}), **({"prompt": _LONE.sub("\ufffd", prompt[-20_000:])} if prompt else {}),
             }, timeout=self.timeout + sum(map(len, texts)) / 100_000)  # 长内容按长度放宽，不能因为长就超时放行
             if resp.status_code in (413, 422):
                 raise DetectionOversize("内容超出检测引擎能接受的范围")

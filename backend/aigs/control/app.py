@@ -33,17 +33,21 @@ from ..tenancy import MAIN
 from . import (
     access,
     access_api,
+    analysis,
     appeals,
     approval_api,
     approvals,
     claims,
     db,
     dlp,
+    effect,
     identity_api,
     imlogin,
+    incidents,
     login,
     nhi,
     notify,
+    outside,
     redteam,
     requests,
     rollout,
@@ -51,6 +55,7 @@ from . import (
     service,
     signing,
     tasks,
+    templates,
     tenants,
     unmask,
     vendor,
@@ -217,7 +222,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 if not await asyncio.to_thread(store.lease, "deliver"):
                     await asyncio.sleep(3)  # 别的控制面实例在发
                     continue
-                busy = await hub.step()
+                busy = await hub.step() + await incidents.deliver(store)
                 if time.monotonic() > due:
                     due = time.monotonic() + 300
                     await hub.check_all()
@@ -301,6 +306,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             appeals.expire(store, c)
             vendor.expire(store, c)
             tasks.purge(c)
+            incidents.attach(store, c)
+            incidents.settle(store, c)
             unmask.expire(store, c)
             unmask.purge(c)
             access.lapse(c)
@@ -672,6 +679,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             # 冻结和恢复只能由安全管理员走专门的接口
             doc = Agent(**{**old, **{k: v for k, v in body.items() if k != "status"}, "id": agent_id})
             placed(c, user, "agents", old, doc)
+            if doc.partner_id and doc.partner_id != old.get("partner_id") and (db.get_doc(c, db.partners, doc.partner_id) or {}).get("status") != "active":
+                raise Problem(422, "外部方没有登记，或已经终止合作")
             if any(a["client_id"] == doc.client_id and a["id"] != agent_id for a in db.all_docs(c, db.agents)):
                 raise Problem(409, "这个客户端身份已经登记给另一个 Agent；每个 Agent 要有独立身份")
             for sid, ref in doc.credentials.items():
@@ -733,6 +742,11 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         except httpx.HTTPError as e:
             raise Problem(503, "检测引擎暂时不可用，稍后再试") from e
     dlp.register(app, store, settings, need, sense)
+    incidents.register(app, store, settings, need, within)
+    templates.register(app, store, settings, need, within)
+    outside.register(app, store, settings, need, within)
+    effect.register(app, store, settings, need, within, person)
+    analysis.register(app, store, settings, need)
     claims.register(app, store, settings, need, within)
     score.register(app, store, settings, need, within)
     redteam.register(app, store, settings, need, within, pool)

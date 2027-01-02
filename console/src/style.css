@@ -50,3 +50,19 @@ p { margin: 0; }
 @media (max-width: 600px) { .level { grid-template-columns: 16px 1fr; } .level > :nth-child(n+3) { grid-column: 2; } }
 @media (max-width: 600px) { .navbar .limits { display: none; } }
 .original { max-height: 50vh; overflow: auto; }
+
+/* 效能：一项指标一行 */
+.cards { columns: 2 440px; column-gap: 16px; margin-top: 16px }
+.cards + .arco-card { margin-top: 16px }
+.cards > .arco-card { margin: 0 0 16px; break-inside: avoid }
+.measure .name .arco-link { margin-left: -4px }
+.measure { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 4px 16px; padding: 12px 0; border-top: 1px solid var(--color-border-1) }
+.measure:first-of-type { border-top: 0 }
+.measure p { margin: 4px 0 0 }
+.split { display: flex; gap: 2px; height: 8px; margin: 8px 0 }
+.split i { min-width: 3px; border-radius: 2px }
+.part { display: inline-flex; align-items: center; margin-right: 16px }
+.part i { width: 8px; height: 8px; border-radius: 2px; margin-right: 6px }
+.tile { height: 100%; padding: 12px 16px; border: 1px solid var(--color-border-2); border-radius: 4px; display: flex; flex-direction: column; align-items: flex-start; gap: 4px }
+.tile .arco-btn { margin-top: auto; margin-left: -15px }
+@media (max-width: 560px) { .measure { grid-template-columns: 1fr } }

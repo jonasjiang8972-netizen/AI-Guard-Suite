@@ -40,7 +40,7 @@ def test_scores_show_their_sources_and_missing_data(demo):
     assert any("网关" in m for m in item(low, "governance")["missing"])
     assert [x["id"] for x in d["agents"]] == [x["id"] for x in sorted(d["agents"], key=lambda x: -(x["total"] if x["total"] is not None else 101))]
     # 只管一部分资源域的人，只看得到自己的
-    assert {x["id"] for x in call(st, "gao.op", "GET", "/api/risk").json()["agents"]} == {"cs-bot"}
+    assert {x["id"] for x in call(st, "gao.op", "GET", "/api/risk").json()["agents"]} == {"cs-bot", "logi-agent"}
 
 
 def test_missing_items_are_left_out_of_the_total():

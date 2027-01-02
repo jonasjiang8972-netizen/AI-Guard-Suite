@@ -234,6 +234,24 @@ python -m aigs.idpcheck https://签发方 --token-file 员工令牌.txt --agent-
 
 **身份系统坏了怎么进控制台：** 临时设 `AIGS_TOKEN_LOGIN=true` 并重启控制面，用事先由身份系统签发、还没过期的令牌登录。用完改回来。网关不受影响：已经缓存的公钥继续可用一小时以上。
 
+### 3.10 事件推到客户的工单系统
+
+可选。设了 `AIGS_TICKET_URL` 和 `AIGS_TICKET_SECRET` 之后，新事件和关闭的事件会推过去，格式是 OCSF 的 Detection Finding（`class_uid` 2004）。
+
+| 方向 | 怎么做 |
+| --- | --- |
+| 推送 | `POST` 到 `AIGS_TICKET_URL`。请求头 `X-AIGS-Timestamp` 是秒级时间戳，`X-AIGS-Signature` 是 `HMAC-SHA256(密钥, 时间戳 + "." + 正文)` 的十六进制。接收方先验签，再检查时间戳在 5 分钟以内 |
+| 返回 | 回 2xx。正文里带 `{"ticket": "工单编号"}` 就会显示在事件上。没收下的最多重试 8 次，间隔逐次加长，最长一小时 |
+| 写回 | 工单状态变了，`POST` 到 `https://控制台地址/hooks/tickets`，正文 `{"incident": "事件编号", "ticket": "工单编号", "status": "处理中"}`，请求头 `X-AIGS-Ticket-Token` 是 `HMAC-SHA256(密钥, "callback")` 的十六进制。只改显示，不会关闭事件：关闭要有人填根因 |
+
+### 3.11 外部方用客户端证书接入
+
+可选，用在合作伙伴、供应链的 Agent 上。
+
+1. 在入口的 MCP 网关域名上打开客户端证书校验，写法在 `deploy/nginx.conf` 里，换成签发合作方证书的 CA。
+2. 网关设 `AIGS_TRUST_CLIENT_CERT=true`。**入口没有覆盖 `X-AIGS-Client-Cert` 这个请求头时不要打开**，否则谁都能伪造。
+3. 在“资产 → 外部方”填证书的 SHA-256 指纹。对不上的全部拒绝。
+
 ## 4. 升级
 
 - **顺序：** 控制面先升，数据面后升。控制面新版本要兼容上一版数据面，保证升级过程中两边版本不一致也能工作。

@@ -2,6 +2,7 @@ import { Alert, Button, Card, Checkbox, Collapse, Form, Input, InputNumber, Link
 import { useEffect, useRef, useState } from 'react'
 import { type User, api, download, may, upload, useData } from '../api'
 import { Failed, Panel, Reason, Time, Title, options, pages, useAsk, useToast } from '../ui'
+import { FileRules } from './Outside'
 
 const COLOR = ['', 'gray', 'arcoblue', 'orange', 'red', 'magenta'], MODES = { observe: '观察：只记录', block: '按处置执行' }
 const fresh = (t: string, d: any) => ({ template: t, mode: 'observe', grades: 4, levels: {}, actions: d.templates[t].actions, items: [], window: 50, overlap: 20, daily_limit: d.templates[t].daily_limit, version: 0 })
@@ -69,6 +70,7 @@ export function Dlp({ user }: { user: User }) {
         <label>级数 <Radio.Group disabled={!edit} type="button" value={cfg.grades} onChange={g => custom({ grades: g, actions: Object.fromEntries(Object.entries(cfg.actions).filter(([k]) => +k <= g)), levels: Object.fromEntries(Object.entries(cfg.levels).filter(([, v]: any) => v <= g)), items: cfg.items.map((i: any) => ({ ...i, level: Math.min(i.level, g) })) })} options={[{ value: 4, label: '四级' }, { value: 5, label: '五级' }]} /></label></Space>
       <Table rowKey="id" size="small" data={d.builtin} pagination={false} scroll={{ x: 560 }} columns={[{ title: '内置识别项', dataIndex: 'name' }, { title: '类型', render: (_, b: any) => d.types[b.type] }, { title: '怎么认', dataIndex: 'method' }, { title: '级别', width: 130, render: (_, b: any) => <Select size="small" aria-label={`${b.name}的级别`} disabled={!edit} value={level(b)} onChange={v => { const { [b.id]: _, ...rest } = cfg.levels; custom({ levels: v === b.level ? rest : { ...rest, [b.id]: v } }) }} options={names.map((l: string, i: number) => ({ value: i + 1, label: l }))} /> }]} /></Collapse.Item>
       {d.log.length > 0 && <Collapse.Item name="log" header="变更记录">{d.log.map((x: any) => <p key={x.version}><Time v={x.at} />　版本 {x.version}　<span className="muted">{x.by}，{x.how}：{x.reason}</span></p>)}</Collapse.Item>}</Collapse></Card></>}
+    <FileRules user={user} />
     {item && <ItemForm item={item} d={d} grades={cfg.grades} onClose={() => setItem(null)} onSave={v => { if (!item.id && cfg.items.some((x: any) => x.id === v.id)) return toast('这个编号已经有了', false); up({ items: item.id ? cfg.items.map((x: any) => x.id === v.id ? v : x) : [...cfg.items, v] }); setItem(null) }} />}
     <Panel title="提交审批" width={520} open={saving} onClose={() => setSaving(false)} footer={<Button type="primary" onClick={submit}>提交</Button>}><Failed error={failed} /><p style={{ marginBottom: 16 }}>审批单上会列出每一级处置、级别和识别项的变化。{cfg?.mode !== 'observe' && '通过后立即按处置执行，会开始脱敏和拦截。'}</p><Form form={form} layout="vertical"><Reason /></Form></Panel></>
 }

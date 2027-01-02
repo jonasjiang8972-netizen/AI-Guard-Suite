@@ -17,7 +17,9 @@ from ..common import BodyLimit, from_source, loads, make_traceparent, trace_id_f
 from ..credentials import CredentialError
 from ..detection.client import DetectionOversize, DetectionUnavailable
 from ..identity import Identity, IdentityError, classify
+from ..policy import files
 from ..policy.evaluate import RANK, Ctx, apply_content, blocking, keywords_of, masked_excerpt, mode_of, scope_matches
+from ..policy.files import RULE as FILE_RULE
 from .runtime import GatewayTenants, Runtime, summarize_hits
 from .slots import keep_json
 
@@ -245,6 +247,17 @@ class AIGateway:
             item["findings"] = [f for f in item["findings"] if _relevant(f, role)]
         res = apply_content(rules, "C1", ctx, texts, items)
         self.rt.shadow.content("C1", ctx, trace, texts, items, res.hits)
+        langs = sorted({x for it in items for x in it["languages"]})
+        odd = [x for x, how in self.rt.uncovered(langs).items() if how != "pass"]
+        for rid, why in (("c1.language", f"没有语言包的语言：{'、'.join(odd)}" if odd else ""), (FILE_RULE, files.scan(out["messages"], self.rt.policy.files))):
+            if not why:
+                continue
+            rule = self.rt.policy.builtin.get(rid)
+            if rule and rule.enabled:
+                mode = mode_of(rule, ctx)
+                res.hits.append({"rule_id": rid, "rule_name": rule.name, "rule_version": rule.version, "mode": mode, "action": "deny", "enforced": mode == "block", "severity": rule.severity, "count": 1, "categories": [rid], "labels": [why]})
+                res.policy_action = "deny"
+                res.action = "deny" if mode == "block" else res.action
         denied = RANK[res.action] >= RANK["strip"]
         for (container, key, _), text in zip(slots, res.texts, strict=True):
             container[key] = keep_json(container[key], text) if key == "arguments" else text
@@ -255,7 +268,7 @@ class AIGateway:
             effect="blocked" if denied else "modified" if res.action == "redact" else "passed",
             detection_status=data["status"], detail=note, content_hash=self.rt.audit.content_hash(joined), original=joined,
             excerpt=masked_excerpt(texts[focus], items[focus]["findings"]) if focus is not None and res.hits else "",
-            languages=sorted({x for it in items for x in it["languages"]}),
+            languages=langs,
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
         return out, eid if denied else ""
@@ -507,6 +520,9 @@ def tenant_app(rt: Runtime, upstream_transport=None) -> FastAPI:
         if reason := rt.revoked(ident):
             gw._event(target, ident, trace, model, "C1", decision="deny", effect="blocked", detail=reason, severity="high", source=source)
             return err(401, "登录已失效，请重新登录", "user_token_revoked")
+        if rt.blocked_task(trace):
+            gw._event(target, ident, trace, model, "C1", decision="deny", effect="blocked", detail="这条会话已被阻断", severity="high", source=source)
+            return err(403, "这个会话已被安全管理员阻断", "task_blocked")
         if not from_source(source, target.allowed_sources):
             rule = rt.policy.builtin.get("c0.unknown-source")
             mode = mode_of(rule, ctx) if rule and rule.enabled else "observe"
