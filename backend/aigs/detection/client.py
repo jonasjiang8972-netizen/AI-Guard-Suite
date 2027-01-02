@@ -31,6 +31,8 @@ class DetectionClient:
         self.open_until = 0.0
         # 客户自己的识别项。在网关本地查：条目可能有几百个，不能每次请求都带给检测引擎
         self.items: list = []
+        # 最长的识别项有多长。流式输出至少要扣住这么多字，否则会先放出前半截
+        self.reach = 0
 
     def _own(self, texts: list[str], data: dict):
         from ..policy.dlp import find

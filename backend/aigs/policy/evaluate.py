@@ -325,6 +325,7 @@ def apply_content(rules: list[Rule], checkpoint: str, c: Ctx, texts: list[str], 
             "enforced": enforced, "severity": r.severity, "count": len(found),
             "categories": sorted({f["category"] for _, f in found}),
             "labels": sorted({f["label"] for _, f in found if f["category"] != "internal.keyword"})[:5],
+            **({"alert": True} if r.alert and mode != "observe" else {}),
             **({"exempt": x} if c.posture and (x := c.posture.exempt(r, c)) else {}),
         })
         if RANK[r.action] > RANK[res.policy_action]:

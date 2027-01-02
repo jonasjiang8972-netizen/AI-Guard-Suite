@@ -100,6 +100,48 @@ def test_find_goes_through_all_occurrences():
     assert not [f for f in Engine([]).rules("青鸾计划", {"sensitive"}, [])[0]]  # 客户的识别项不进检测引擎
 
 
+async def test_long_keyword_does_not_leak_from_a_stream():
+    """关键词比窗口还长时，也不能先放出前半截。"""
+    from types import SimpleNamespace
+
+    from aigs.detection.client import DetectionClient
+    from aigs.gateway.ai import StreamScanner
+    from aigs.policy.evaluate import Ctx
+    word = "".join(chr(0x4E00 + n * 7) for n in range(100))
+    d = Dlp(**STD, items=[{"id": "long", "name": "长关键词", "level": 4, "values": [word], "hit": word}, {"id": "no", "name": "编号", "level": 4, "method": "regex", "values": [r"HT-\d{40}"], "hit": "HT-" + "1" * 40}])
+    client = DetectionClient("http://x", "t", 1000, 3, 5)
+    client.items, client.reach = d.items, max(i.reach for i in d.items)
+    assert client.reach == 100
+
+    async def detect(texts, *a, **k):
+        data = {"items": [{"id": "0", "findings": [], "languages": []}], "status": "ok"}
+        client._own(texts, data)
+        return data
+    rules = d.rules()
+    rt = SimpleNamespace(settings=SimpleNamespace(stream_window=50, stream_overlap=20), policy=SimpleNamespace(rules=rules, all_rules=rules, bundle=SimpleNamespace(dlp={"window": 50, "overlap": 20})),
+                         detection=SimpleNamespace(detect=detect, reach=client.reach), shadow=SimpleNamespace(rules=lambda *_: []))
+    s, out, text = StreamScanner(SimpleNamespace(rt=rt), Ctx(), "open"), "", "前面是正常的话。" * 10 + word + "后面。"
+    for i in range(0, len(text), 10):
+        out += await s.push(text[i:i + 10])
+    out += await s.finish()
+    assert s.stopped and word[:5] not in out
+
+
+def test_redact_with_alert_raises_an_alert(demo):
+    """宽松和严格模板里有“脱敏并告警”：脱敏照做，告警也要有。"""
+    st, _ = demo
+    rules = {r.id: r for r in Dlp(template="loose", mode="block", actions=TEMPLATES["loose"]["actions"]).rules()}
+    assert rules["dlp.c4.l4"].action == "redact" and rules["dlp.c4.l4"].mode == "block" and rules["dlp.c4.l4"].alert and not rules["dlp.c4.l3"].alert
+    from aigs.control import service
+    from aigs.policy.evaluate import Ctx, apply_content
+    res = apply_content(list(rules.values()), "C4", Ctx(), ["sk-abc"], [{"findings": [{"category": "secret.api_key", "label": "k", "score": 1, "start": 0, "end": 6}]}])
+    assert res.action == "redact" and res.hits[0]["alert"]
+    store, h = store_of(st), res.hits[0]
+    service.ingest(store, [{"id": "a1" * 16, "ts": "2027-01-02T00:00:00+00:00", "event_type": "checkpoint", "checkpoint": "C4", "decision": "redact", "effect": "modified", "mode": "block", "rule_id": h["rule_id"], "rule_name": h["rule_name"], "app_id": "ZZ", "hits": [h]}])
+    with store.read() as c:
+        assert c.execute(select(db.alerts.c.rule_id).where(db.alerts.c.app_id == "ZZ")).scalars().all() == ["dlp.c4.l4"]
+
+
 # ---------- 端到端 ----------
 
 def submit(st, config, who=SEC, **k):

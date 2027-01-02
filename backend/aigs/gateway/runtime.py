@@ -276,6 +276,7 @@ class Runtime:
     def _loaded(self, b: Bundle):
         self.verifier.configure(b.tenant)
         self.detection.items = [Item.model_construct(**x) for x in (b.dlp or {}).get("items", [])]
+        self.detection.reach = max((i.reach for i in self.detection.items), default=0)
         try:
             self.sts.load(b.signing, self.settings.hash_key)
         except ValueError:

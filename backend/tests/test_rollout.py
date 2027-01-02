@@ -65,7 +65,7 @@ def test_new_install_starts_in_observe_and_upgrade_keeps_blocking(demo, tmp_path
         assert service.bundle(store, c).rollout.stage == "enforce"
 
 
-def test_rollback_is_immediate_and_forward_needs_approval(demo):
+def test_rollback_is_immediate_and_forward_needs_approval(demo, monkeypatch):
     st, keys = demo
     view = lambda: call(st, SYS, "GET", "/api/rollout").json()  # noqa: E731
     assert view()["stage"] == "enforce" and [x["stage"] for x in view()["log"]][:3] == ["enforce", "expand", "pilot"]
@@ -75,22 +75,36 @@ def test_rollback_is_immediate_and_forward_needs_approval(demo):
         assert call(st, SEC, "POST", "/api/rollout/rollback", json={"to": "observe", "reason": "误拦太多"}).status_code == 200
         st.sync()
         assert "x-aigs-event-id" not in ask(st, keys["A1"], EVIL).headers and view()["capped"]
-        # 条件不够时不让走；要走就得写明，审批单上看得到
+        # 条件不够时不让走，没有例外
         body = {"to": "pilot", "apps": ["A1"], "reason": "先从客服开始"}
-        r = call(st, SYS, "POST", "/api/rollout/advance", json=body)
+        adv = lambda who=SYS, **k: call(st, who, "POST", "/api/rollout/advance", json={**body, **k})  # noqa: E731
+        r = adv(force=True)
         assert r.status_code == 409 and "至少运行 7 天" in r.json()["detail"]
-        assert call(st, SYS, "POST", "/api/rollout/advance", json={**body, "to": "enforce", "force": True}).status_code == 409  # 不能跳级
-        assert call(st, SYS, "POST", "/api/rollout/advance", json={**body, "apps": ["nope"], "force": True}).status_code == 422
-        assert call(st, SEC, "POST", "/api/rollout/advance", json={**body, "force": True}).status_code == 403
-        cid = call(st, SYS, "POST", "/api/rollout/advance", json={**body, "force": True}).json()["change_id"]
-        assert call(st, SYS, "POST", "/api/rollout/advance", json={**body, "force": True}).status_code == 409 and view()["pending"]["to"] == "pilot"
+        store = store_of(st)
+        with store.write() as c:  # 当作已经跑满 8 天、告知过
+            d = rollout.doc(c)
+            db.put_doc(c, db.settings, "rollout", {**d, "since": ago(days=8), "notices": {k: {"done": True} for k in rollout.NOTICES}})
+        monkeypatch.setattr(rollout, "risk", lambda c, real=rollout.risk: {**real(c), "unchecked": 0})
+        assert adv(to="enforce").status_code == 409  # 不能跳级
+        assert adv(apps=["nope"]).status_code == 422 and adv(SEC).status_code == 403
+        cid = adv().json()["change_id"]
+        assert adv().status_code == 409 and view()["pending"]["to"] == "pilot"
         row = next(x for x in call(st, APPR, "GET", "/api/changes").json() if x["id"] == cid)
-        assert row["kind"] == "stage" and any("至少运行" in v for _, v in row["facts"])
-        st.sync()
-        assert view()["stage"] == "observe"  # 没批下来之前不变
+        assert row["kind"] == "stage" and any("全部满足" in v for _, v in row["facts"])
+        # 提交之后情况变了，批准时也不让生效
+        with store.write() as c:
+            db.put_doc(c, db.settings, "rollout", {**rollout.doc(c), "since": ago(days=1)})
+        assert approve(st, cid).status_code == 409 and view()["stage"] == "observe"
+        with store.write() as c:
+            db.put_doc(c, db.settings, "rollout", {**rollout.doc(c), "since": ago(days=8)})
         assert approve(st, cid).status_code == 200
         st.sync()
         assert view()["stage"] == "pilot" and "x-aigs-event-id" in ask(st, keys["A1"], EVIL).headers
+        # 从开启拦截退回上一步，恢复扩大时的名单
+        with store.write() as c:
+            rollout.put(c, "expand", ["A1", "A3"], {"name": "测试"}, "测试", "扩大")
+            rollout.put(c, "enforce", [], {"name": "测试"}, "测试", "开启")
+        assert call(st, SYS, "POST", "/api/rollout/rollback", json={"to": "expand", "reason": "时延变高"}).status_code == 200 and view()["apps"] == ["A1", "A3"]
     finally:
         store = store_of(st)
         with store.write() as c:
@@ -213,10 +227,20 @@ def test_vendor_has_nothing_until_approved_and_leaves_a_trail(demo):
     assert v("GET", "/api/assets").status_code == 200 and v("GET", "/api/rules").status_code == 403
     for m, p in (("GET", "/api/events.csv"), ("POST", "/api/unmask"), ("GET", "/api/access"), ("POST", "/api/rules/observe-all"), ("PUT", "/api/apps/A1"), ("POST", f"/api/vendor/grants/{gid}/end"), ("POST", f"/api/vendor/grants/{gid}/renewal")):
         assert v(m, p, json={"reason": "试一下"}).status_code == 403, p
-    for _n in range(2):
+    no = v("POST", f"/api/vendor/grants/{gid}/renew", json={"hours": 2, "reason": "还没做完"})
+    assert no.status_code == 200 and call(st, SYS, "POST", f"/api/vendor/grants/{gid}/renewal", json={"approve": True}).status_code == 403  # 只有安全管理员能批
+    assert call(st, SEC, "POST", f"/api/vendor/grants/{gid}/renewal", json={"approve": False}).status_code == 200
+    grant = lambda: next(x for x in call(st, AUD, "GET", "/api/vendor/grants").json()["items"] if x["id"] == gid)  # noqa: E731
+    for n in range(2):
         assert v("POST", f"/api/vendor/grants/{gid}/renew", json={"hours": 2, "reason": "还没做完"}).status_code == 200
         assert v("POST", f"/api/vendor/grants/{gid}/renew", json={"hours": 2, "reason": "还没做完"}).status_code == 409
-        assert call(st, SYS, "POST", f"/api/vendor/grants/{gid}/renewal", json={"approve": True}).status_code == 200
+        until = grant()["expires_at"]
+        assert call(st, SEC, "POST", f"/api/vendor/grants/{gid}/renewal", json={"approve": True}).status_code == 200
+        assert grant()["expires_at"] == until and grant()["renewal"]["step"] == "approval"  # 安全管理员批了还不算，要走完流程审批
+        assert call(st, SEC, "POST", f"/api/vendor/grants/{gid}/renewal", json={"approve": True}).status_code == 404
+        row = next(x for x in call(st, APPR, "GET", "/api/changes").json() if x["kind"] == "renew" and x["status"] == "pending")
+        assert set(row["banned"]) == {VEND, SEC} and approve(st, row["id"]).status_code == 200
+        assert grant()["expires_at"] > until and grant()["renewals"] == n + 1
     r = v("POST", f"/api/vendor/grants/{gid}/renew", json={"hours": 2, "reason": "还没做完"})
     assert r.status_code == 409 and "重新申请" in r.json()["detail"]
     got = call(st, AUD, "GET", "/api/vendor/grants").json()

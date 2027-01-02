@@ -1,6 +1,6 @@
 """服务商运维人员的临时访问（FR-40，架构 §17）。
 
-服务商的账号登录后没有任何权限。每次按次申请，走客户的流程审批，最长 8 小时，到期自动收回；可以续期两次，续期要客户同意。
+服务商的账号登录后没有任何权限。每次按次申请，走客户的流程审批，最长 8 小时，到期自动收回；可以续期两次，每次先由安全管理员批准，再走一次流程审批。
 登录、看了什么、改了什么都进审计，客户随时能提前收回。查看原文、分配权限、审批这几样，申请也没有。
 """
 import json
@@ -95,6 +95,22 @@ def _refused(store, c: Connection, ch, actor: dict, why: str):
 requests.HANDLERS["vendor"] = requests.Handler("服务商临时访问", _approved, _refused)
 
 
+def _renewed(store, c: Connection, ch, actor: dict):
+    t = db.vendor_grants
+    g = c.execute(select(t).where(t.c.id == ch.payload["grant"])).first()
+    if g.status != "active" or g.expires_at <= now_iso():
+        raise Problem(409, "原来的授权已经结束，不能再续期，请服务商重新申请")
+    c.execute(update(t).where(t.c.id == g.id).values(expires_at=_later(ch.payload["hours"], g.expires_at), renewals=g.renewals + 1, renewal=None))
+    _event(store, c, {"id": g.user_id, "name": g.user_name}, "renewal", g.id, f"{actor['name']} 批准续期 {ch.payload['hours']} 小时")
+
+
+def _not_renewed(store, c: Connection, ch, actor: dict, why: str):
+    c.execute(update(db.vendor_grants).where(db.vendor_grants.c.id == ch.payload["grant"]).values(renewal=None))
+
+
+requests.HANDLERS["renew"] = requests.Handler("服务商续期", _renewed, _not_renewed)
+
+
 def expire(store, c: Connection):
     t = db.vendor_grants
     for g in c.execute(select(t).where(t.c.status == "active", t.c.expires_at <= now_iso())).all():
@@ -145,10 +161,10 @@ def register(app, store, settings, need, person):
             if g.renewals >= RENEWALS:
                 raise Problem(409, f"已经续期 {RENEWALS} 次，请重新申请，走一次流程审批")
             if g.renewal:
-                raise Problem(409, "上一次续期还在等客户同意")
-            c.execute(update(t).where(t.c.id == gid).values(renewal={"hours": body.hours, "reason": body.reason, "at": now_iso()}))
+                raise Problem(409, "上一次续期还在等客户批准")
+            c.execute(update(t).where(t.c.id == gid).values(renewal={"hours": body.hours, "reason": body.reason, "at": now_iso(), "step": "secadmin"}))
             _event(store, c, user, "renew", gid, f"申请续期 {body.hours} 小时：{body.reason}")
-            notify.to_role(store, c, "sysadmin", "服务商申请续期", [["服务商人员", user["name"]], ["续多久", f"{body.hours} 小时"], ["理由", body.reason]], "settings/vendor")
+            notify.to_role(store, c, "secadmin", "服务商申请续期，等你批准", [["服务商人员", user["name"]], ["续多久", f"{body.hours} 小时"], ["理由", body.reason]], "settings/vendor")
         return {"ok": True}
 
     @app.post("/api/vendor/grants/{gid}/finish")
@@ -174,15 +190,20 @@ def register(app, store, settings, need, person):
             return {"items": [show(g) for g in c.execute(select(t).order_by(t.c.created_at.desc()).limit(200))], "trail": [{k: x.get(k) for k in ("id", "ts", "user_name", "action", "detail", "grant_id", "target")} for x in trail]}
 
     @app.post("/api/vendor/grants/{gid}/renewal")
-    def decide(gid: str, body: Decision, user: dict = Depends(need("vendor"))):
+    def decide(gid: str, body: Decision, user: dict = Depends(need("renewal"))):
         with store.write() as c:
             g = c.execute(select(t).where(t.c.id == gid, t.c.status == "active")).first()
-            if not g or not g.renewal:
+            if not g or not g.renewal or g.renewal["step"] != "secadmin":
                 raise Problem(404, "没有等你处理的续期")
-            v = {"expires_at": _later(g.renewal["hours"], g.expires_at), "renewals": g.renewals + 1} if body.approve else {}
-            c.execute(update(t).where(t.c.id == gid).values(renewal=None, **v))
-            _event(store, c, {"id": g.user_id, "name": g.user_name}, "renewal", gid, f"{user['name']} {'同意' if body.approve else '没有同意'}续期 {g.renewal['hours']} 小时")
-            admin_event(store, c, user, "vendor.renewal", gid, f"{'同意' if body.approve else '拒绝'}服务商 {g.user_name} 续期 {g.renewal['hours']} 小时")
+            who, hours = {"id": g.user_id, "name": g.user_name, "roles": [access.VENDOR]}, g.renewal["hours"]
+            new = None
+            if body.approve:
+                cid = requests.submit(store, c, "renew", gid, f"服务商续期：{g.user_name}", [["服务商人员", g.user_name], ["再用多久", f"{hours} 小时，接在原来的到期时间后面"], ["第几次", f"{g.renewals + 1}，最多 {RENEWALS} 次"], ["安全管理员", f"{user['name']} 已批准"]],
+                                      {"grant": gid, "hours": hours}, who, g.renewal["reason"], {user["id"]})
+                new = {**g.renewal, "step": "approval", "by": user["name"], "change_id": cid}
+            c.execute(update(t).where(t.c.id == gid).values(renewal=new))
+            _event(store, c, who, "renewal", gid, f"安全管理员 {user['name']} {'批准' if body.approve else '没有批准'}续期 {hours} 小时" + ("，转流程审批" if body.approve else ""))
+            admin_event(store, c, user, "vendor.renewal", gid, f"{'批准' if body.approve else '拒绝'}服务商 {g.user_name} 续期 {hours} 小时")
         return {"ok": True}
 
     @app.post("/api/vendor/grants/{gid}/end")

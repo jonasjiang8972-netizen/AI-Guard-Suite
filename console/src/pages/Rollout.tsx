@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Checkbox, Collapse, Form, Link, List, Modal, Select, Skeleton, Space, Statistic, Steps, Table, Tag } from '@arco-design/web-react'
+import { Alert, Button, Card, Collapse, Form, Link, List, Modal, Select, Skeleton, Space, Statistic, Steps, Table, Tag } from '@arco-design/web-react'
 import { useState } from 'react'
 import { type User, api, may, useData } from '../api'
 import { Failed, Reason, Time, Title, pages, useAsk, useToast } from '../ui'
@@ -8,21 +8,19 @@ const percent = (n: number, d: number) => d ? `${(n / d * 100).toFixed(2)}%` : '
 
 function Advance({ data, onClose, onDone }: { data: any; onClose: () => void; onDone: () => void }) {
   const [form] = Form.useForm(), [error, setError] = useState(''), [busy, setBusy] = useState(false)
-  const order = Object.keys(data.stages), next = order[order.indexOf(data.stage) + 1], short = data.conditions.filter((c: any) => !c.ok)
+  const order = Object.keys(data.stages), next = order[order.indexOf(data.stage) + 1]
   const [to, setTo] = useState(next), toast = useToast()
   async function submit() {
     let v: any
     try { v = await form.validate() } catch { return }
     setBusy(true); setError('')
-    try { await api('/api/rollout/advance', 'POST', { to, apps: v.apps ?? [], force: !!v.force, reason: v.reason }); toast('已提交审批，通过后几秒内生效'); onDone(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { await api('/api/rollout/advance', 'POST', { to, apps: v.apps ?? [], reason: v.reason }); toast('已提交审批，通过后几秒内生效'); onDone(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return <Modal visible title={`走到“${data.stages[to]}”`} okText="提交审批" confirmLoading={busy} onOk={submit} onCancel={onClose}>
     <Failed error={error} /><p style={{ marginBottom: 16 }}>{ABOUT[to]}。</p>
     <Form form={form} layout="vertical" initialValues={{ apps: data.apps }}>
       {data.stage === 'expand' && <Form.Item label="这次要做什么"><Select value={to} onChange={setTo} options={[{ value: 'enforce', label: '开启拦截（全部应用）' }, { value: 'expand', label: '只增减名单里的应用' }]} /></Form.Item>}
       {to !== 'enforce' && <Form.Item label="对哪些应用拦截" field="apps" rules={[{ required: true, message: '至少选一个应用' }]}><Select mode="multiple" placeholder="选择应用" options={data.coverage.map((a: any) => ({ value: a.id, label: `${a.id} ${a.name}${a.covered ? '' : '（没有流量）'}` }))} /></Form.Item>}
-      {short.length > 0 && <><Alert type="warning" style={{ marginBottom: 12 }} content={<>还差 {short.length} 项：{short.map((c: any) => `${c.text}（${c.now}）`).join('；')}</>} />
-        <Form.Item field="force" triggerPropName="checked" rules={[{ validator: (v, cb) => cb(v ? undefined : '条件没满足，要继续请勾选') }]}><Checkbox>仍然提交，这些会写在审批单上</Checkbox></Form.Item></>}
       <Reason /></Form></Modal>
 }
 
@@ -34,7 +32,7 @@ export function Rollout({ user }: { user: User }) {
   const retreat = (to: string) => ask({ title: `退回“${data.stages[to]}”`, action: '立即退回', danger: true, done: '已退回，几秒内在网关生效', impact: <p>{ABOUT[to]}。不需要审批，操作会留痕。规则本身不变，再往前走时照原样恢复。</p>, run: async reason => { await api('/api/rollout/rollback', 'POST', { to, reason }); reload() } })
   const tell = (n: any) => ask({ title: n.done ? '改为未完成' : '登记为已完成', action: '保存', done: '已保存', impact: <p>{n.text}</p>, run: async reason => { await api('/api/rollout/notice', 'POST', { layer: n.id, done: !n.done, reason }); reload() } })
   return <><Failed error={error} retry={reload} />
-    <Card><Title extra={<Space>{back && now > 0 && <Button status="danger" onClick={() => retreat('observe')}>退回只观察</Button>}{back && now > 1 && data.stage !== 'observe' && data.log.length > 0 && <Button onClick={() => retreat(order[now - 1])}>退回上一步</Button>}{edit && now < 3 && <Button type="primary" disabled={!!data.pending} onClick={() => setGoing(true)}>{now === 2 ? '扩大或开启拦截' : '进入下一阶段'}</Button>}</Space>}>上线进度</Title>
+    <Card><Title extra={<Space>{back && now > 0 && <Button status="danger" onClick={() => retreat('observe')}>退回只观察</Button>}{back && now > 1 && data.stage !== 'observe' && data.log.length > 0 && <Button onClick={() => retreat(order[now - 1])}>退回上一步</Button>}{edit && now < 3 && <Button type="primary" disabled={!!data.pending || ok < data.conditions.length} title={ok < data.conditions.length ? '下面的条件全部满足后才能往前走' : ''} onClick={() => setGoing(true)}>{now === 2 ? '扩大或开启拦截' : '进入下一阶段'}</Button>}</Space>}>上线进度</Title>
       <Steps current={now + 1} style={{ margin: '8px 0 20px' }}>{order.map(k => <Steps.Step key={k} title={data.stages[k]} description={ABOUT[k]} />)}</Steps>
       {data.pending && <Alert type="info" style={{ marginBottom: 12 }} content={<>{data.pending.by} 提交了“{data.stages[data.pending.to]}”，等流程审批。<Link href="#/rules/changes">去查看</Link></>} />}
       {data.since && <p className="muted">从 <Time v={data.since} /> 开始处于这个阶段。{data.apps.length > 0 && `正在拦截的应用：${data.apps.join('、')}`}</p>}

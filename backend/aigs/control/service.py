@@ -508,7 +508,10 @@ def _alert(c: Connection, batch: list[dict], apps: dict, servers: dict):
         bad = e.get("decision") in ("deny", "confirm", "strip") and e.get("mode") in ("alert", "block")
         log_only = e.get("mode") == "alert" and e.get("hits")
         if not (failed or hard or bad or log_only or e.get("rule_id") in ALWAYS_ALERT):
-            continue
+            asked = next((h for h in e.get("hits") or [] if h.get("alert")), None)
+            if not asked:
+                continue
+            e = {**e, **{k: asked[k] for k in ("rule_id", "rule_name", "mode", "severity")}}
         title = ("检测不可用，按故障策略放行" if e["effect"] == "fail_open" else "检测不可用，按故障策略拒绝") if failed else e.get("rule_name") or e.get("detail") or "拦截"
         key = "|".join(str(e.get(k) or "") for k in ("rule_id", "effect", "app_id", "agent_id", "user_id", "server", "tool")) + ("" if e.get("rule_id") else "|" + title)
         g = groups.setdefault(key, [0, e["ts"], title, e])

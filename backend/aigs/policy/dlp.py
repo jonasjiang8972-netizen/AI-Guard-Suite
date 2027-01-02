@@ -41,6 +41,10 @@ class Item(BaseModel):
     miss: str = Field("", max_length=500)
     enabled: bool = True
 
+    @property
+    def reach(self) -> int:
+        return _reach(self)
+
     @field_validator("values")
     @classmethod
     def _values(cls, v):
@@ -67,6 +71,13 @@ class Item(BaseModel):
         if self.miss and find(self, self.miss):
             raise ValueError(f"识别项 {self.id} 把不该命中的样例“{self.miss[:30]}”也认成了命中")
         return self
+
+
+def _reach(item: Item) -> int:
+    """命中的内容大约能有多长。正则没有固定长度，按自带样例里命中的长度加一半估。"""
+    if item.method == "keyword":
+        return max(map(len, item.values))
+    return max((b - a for a, b in find(item, item.hit)), default=0) * 3 // 2
 
 
 def find(item: Item, text: str) -> list[tuple[int, int]]:
@@ -130,7 +141,7 @@ class Dlp(BaseModel):
             act = "deny" if "block" in acts else "redact" if "redact" in acts else "log"
             mode = "observe" if self.mode == "observe" else "block" if act != "log" and self.mode == "block" else "alert" if "alert" in acts else "observe"
             for cp, where in (("C1", "输入"), ("C3", "工具返回"), ("C4", "输出")):
-                out.append(Rule(id=f"dlp.{cp.lower()}.l{lv}", name=f"DLP {where}：{LEVELS[self.grades][lv - 1]}", checkpoint=cp, kind="content", categories=cats, action=act, mode=mode,
+                out.append(Rule(id=f"dlp.{cp.lower()}.l{lv}", name=f"DLP {where}：{LEVELS[self.grades][lv - 1]}", checkpoint=cp, kind="content", categories=cats, action=act, mode=mode, alert="alert" in acts,
                                 severity="high" if lv >= 4 else "medium" if lv == 3 else "low", version=self.version))
         return out
 

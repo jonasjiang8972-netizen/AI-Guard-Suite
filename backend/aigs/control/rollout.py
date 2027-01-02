@@ -28,8 +28,6 @@ class Reason(BaseModel):
 class AdvanceIn(Reason):
     to: str = Field(pattern="^(pilot|expand|enforce)$")
     apps: list[str] = Field([], max_length=500)
-    # 条件没满足也要往前走：审批单上会写明缺什么
-    force: bool = False
 
 
 class BackIn(Reason):
@@ -61,10 +59,17 @@ def _days(n: int) -> str:
     return (datetime.now(UTC) - timedelta(days=n)).date().isoformat()
 
 
+def _met(c: Connection):
+    """条件没有全部满足就不能往前走，没有例外。急着止血时用冻结 Agent、停用服务或吊销，不靠提前开拦截。"""
+    if short := [x for x in conditions(c, coverage(c, _days(6)), risk(c)) if not x["ok"]]:
+        raise Problem(409, "还差：" + "；".join(f"{x['text']}（{x['now']}）" for x in short))
+
+
 def _approved(store, c: Connection, ch, actor: dict):
     p = ch.payload
     if current(c).stage != p["from"]:
         raise Problem(409, "提交之后阶段已经变了，请重新提交")
+    _met(c)  # 提交到审批之间情况可能变了，生效前再查一次
     put(c, p["to"], p["apps"], {"name": ch.author_name}, f"流程审批，{actor['name']} 通过", ch.reason)
 
 
@@ -166,12 +171,10 @@ def register(app, store, settings, need):
             apps = [] if body.to == "enforce" else list(dict.fromkeys(body.apps))
             if body.to != "enforce" and (not apps or set(apps) - known):
                 raise Problem(422, "请选择先对哪几个应用开拦截")
-            short = [x for x in conditions(c, coverage(c, _days(6)), risk(c)) if not x["ok"]]
-            if short and not body.force:
-                raise Problem(409, "还差：" + "；".join(f"{x['text']}（{x['now']}）" for x in short))
+            _met(c)
             live = [r.name for r in active_rules(c) if r.enabled and (r.mode == "block" or any(o.mode == "block" for o in r.overrides))]
             facts = [["变化", f"{STAGES[ro.stage]} → {STAGES[body.to]}"], ["对哪些应用拦截", "全部" if body.to == "enforce" else "、".join(apps)], ["会开始拦截的规则", f"{len(live)} 条" + (f"：{'、'.join(live[:8])}" if live else "")],
-                     ["没满足的条件", "；".join(f"{x['text']}（{x['now']}）" for x in short) or "无"]]
+                     ["条件", "全部满足；" + "；".join(f"{x['text']}（{x['now']}）" for x in conditions(c, coverage(c, _days(6)), risk(c)))]]
             return {"change_id": requests.submit(store, c, "stage", body.to, f"上线：走到“{STAGES[body.to]}”", facts, {"from": ro.stage, "to": body.to, "apps": apps}, user, body.reason)}
 
     @app.post("/api/rollout/rollback")
@@ -181,7 +184,7 @@ def register(app, store, settings, need):
             ro = current(c)
             if ORDER.index(body.to) >= ORDER.index(ro.stage):
                 raise Problem(409, f"现在是“{STAGES[ro.stage]}”，只能往回退")
-            apps = [] if body.to == "observe" else ro.apps or (doc(c).get("log") or [{}])[-1].get("apps") or []
+            apps = [] if body.to == "observe" else ro.apps or next((x["apps"] for x in reversed(doc(c).get("log") or []) if x["stage"] == body.to and x["apps"]), [])
             if body.to != "observe" and not apps:
                 raise Problem(409, "没有试点名单可以恢复，请直接退回“只观察”")
             put(c, body.to, apps, user, "一键退回", body.reason)

@@ -60,6 +60,8 @@ class Rule(BaseModel):
     categories: list[str] = []
     keywords: list[str] = []
     min_score: float = 0.7
+    # 除了处置，命中后另外产生一条告警。脱敏后照常放行的请求，平时不告警
+    alert: bool = False
     action: Literal["log", "redact", "strip", "drop", "deny"] = "log"
     # tool_grant：授权条件。没有任何授权命中的调用按默认拒绝处理
     allow_autonomous: bool = False

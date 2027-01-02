@@ -153,7 +153,7 @@ class StreamScanner:
         segment, base = self.tail + self.pending, len(self.tail)
         rules = self.gw.rt.policy.rules
         words = keywords_of(self.gw.rt.policy.all_rules, "C4", self.ctx)
-        self.overlap = max(self.overlap, *(len(w) for w in words), 0)  # 关键词比重叠还长时，会先放出前半截
+        self.overlap = max(self.overlap, *(len(w) for w in words), getattr(self.gw.rt.detection, "reach", 0), 0)  # 关键词比重叠还长时，会先放出前半截
         try:
             data = await self.gw.rt.detection.detect([segment], ["sensitive", "injection"], words, strict=self.on_failure == "closed", prompt=self.ctx.prompt)
             item = data["items"][0]
