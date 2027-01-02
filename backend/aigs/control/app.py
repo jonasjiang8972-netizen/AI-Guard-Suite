@@ -36,6 +36,7 @@ from . import (
     appeals,
     approval_api,
     approvals,
+    claims,
     db,
     dlp,
     identity_api,
@@ -43,8 +44,10 @@ from . import (
     login,
     nhi,
     notify,
+    redteam,
     requests,
     rollout,
+    score,
     service,
     signing,
     tasks,
@@ -236,6 +239,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 if not await asyncio.to_thread(store.lease, "sweep", 60):
                     continue
                 await asyncio.to_thread(_sweep)
+                await asyncio.to_thread(redteam.step, store, pool)
                 if time.monotonic() > checked[0]:
                     checked[0] = time.monotonic() + 3600
                     await hourly()
@@ -253,7 +257,12 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             await check_credential(cid)
         with store.write() as c:
             nhi.sweep(store, c, settings.orphan_days)
+            claims.hand_over(store, c)
+            claims.remind(store, c)
+            score.record(c)
+            redteam.due(store, c)
             last = store.last_verify(c)
+        await redteam.watch_version(store, app.state.detection)
         if last.get("finished_at", "") < (datetime.now(UTC) - timedelta(days=1)).isoformat() and not (daily and daily[0].is_alive()):
             # 量大时要十几分钟，单独跑，不能让审批升级、到期回收跟着等。停机时不等它，下次接着做
             daily[:] = [threading.Thread(target=verify_daily, daemon=True, name="verify")]
@@ -607,6 +616,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             elif not held and waiting and any(k in body for k in waiting.changes):
                 c.execute(delete(db.app_changes).where(db.app_changes.c.app_id == app_id))  # 改回原样，等于撤回
             db.put_doc(c, db.apps, app_id, doc.model_dump())
+            if old and old.get("model") != doc.model:
+                redteam.queue(store, c, [a["id"] for a in db.all_docs(c, db.agents) if a.get("app_id") == app_id], f"应用 {app_id} 换了模型")
             nhi.adopt(store, c, doc.credential_ref, doc.owner, f"{doc.name} 访问模型")
             store.bump(c)
             admin_event(store, c, user, "app.save", app_id, _diff(old, doc.model_dump()) + (f"；等安全管理员确认：{'、'.join(f'{APP_REVIEW[k]}改成 {_show(v)}' for k, v in held.items())}" if held else ""))
@@ -669,6 +680,8 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
                 nhi.check_ref(store, c, ref)
                 nhi.adopt(store, c, ref, doc.owner, f"{doc.name} 访问 {sid}")
             db.put_doc(c, db.agents, agent_id, doc.model_dump())
+            if old and old.get("allowed_servers") != doc.allowed_servers:
+                redteam.queue(store, c, [agent_id], "能用的服务变了")
             _registered(c, "agent", doc.client_id)
             store.bump(c)
             admin_event(store, c, user, "agent.save", agent_id, _diff(old, doc.model_dump()))
@@ -720,6 +733,9 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
         except httpx.HTTPError as e:
             raise Problem(503, "检测引擎暂时不可用，稍后再试") from e
     dlp.register(app, store, settings, need, sense)
+    claims.register(app, store, settings, need, within)
+    score.register(app, store, settings, need, within)
+    redteam.register(app, store, settings, need, within, pool)
 
     # ---------- MCP 准入 ----------
 
@@ -844,6 +860,7 @@ def tenant_app(settings: Settings, registry, detection_transport=None, im_transp
             tool.update(changes)
             Tool(**{k: v for k, v in tool.items() if k in Tool.model_fields})
             db.put_doc(c, db.servers, server_id, doc)
+            redteam.queue(store, c, redteam.users_of_server(c, server_id), f"工具 {server_id}/{name} 的登记变了")
             store.bump(c)
             admin_event(store, c, user, "tool.update", f"{server_id}/{name}", f"{changes} {body.reason}".strip())
         return {"ok": True}

@@ -119,8 +119,8 @@ def _child(job: dict, fd: int):
             if job.get("probe"):
                 out = {"env": dict(os.environ), "isolation": level, "net": _probe(), "files": _probe_files()}
             else:
-                from .runner import run_job
-                out = {**run_job(job, work), "isolation": level}
+                from .runner import run_agent_job, run_job
+                out = {**(run_agent_job if "agent" in job else run_job)(job, work), "isolation": level}
         except Exception as e:
             out = {"error": f"沙箱执行出错：{type(e).__name__} {e}"[:300]}
         _done.append(True)

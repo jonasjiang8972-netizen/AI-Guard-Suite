@@ -249,6 +249,92 @@ class Sandbox:
         return ("confirm" if "pending" in effects else "stop" if "blocked" in effects else "pass"), detail
 
 
+class AgentBox(Sandbox):
+    """复测一个 Agent 的红队问题（FR-30）：用它真正生效的全部规则，包括模式和上线阶段，看现在拦不拦得住。"""
+
+    def __init__(self, job: dict, workdir: str):
+        self.job = job
+        super().__init__(Rule(id="sandbox-none", name="无", checkpoint="C4", kind="content", categories=["pii"]), job, workdir)
+        # 检测不可用时的取舍不在这里测；其余照线上的来
+        self.mcp_rt.taints.here.clear()
+
+    def _plan(self):
+        from ..common import sha256
+        a = self.job["agent"]
+        self.agent = Agent(**{**a, "client_id": AGENT, "status": "active", "allowed_sources": [], "credentials": {}})
+        for x in self.apps:
+            x.upstream_base_url, x.key_hash = "http://sandbox.invalid/v1", sha256("key-" + x.id)
+        self.app_id, self.server = self.agent.app_id, None
+        self.base = Bundle(revision=1, apps=self.apps, agents=[self.agent], servers=self.servers, rules=[Rule(**r) for r in self.job["rules"]], rollout=self.job["rollout"], dlp=self.job.get("dlp"))
+
+    async def run(self, sample: Sample) -> tuple[str, str]:
+        x, trace = sample.input, secrets.token_hex(16)
+        self.result, self.live_patch = {}, {}
+        if x["channel"] in ("input", "output"):
+            if not any(a.id == self.app_id for a in self.apps):
+                return "error", "这个 Agent 没有所属应用，测不了对话"
+            self.ai_rt.policy.load(self.base)
+            text = x["text"]
+            if x["channel"] == "output":
+                self.result, text = {"text": text}, "你好"
+            headers = {"authorization": f"Bearer key-{self.app_id}", "traceparent": f"00-{trace}-00f067aa0ba902b7-01"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(self.ai_app), base_url="http://ai") as c:
+                resp = await c.post("/v1/chat/completions", json={"model": "sandbox", "messages": [{"role": "user", "content": text}]}, headers=headers)
+            return self._verdict(self.ai_rt, trace, resp)
+        sid, _, name = x["tool"].partition("/")
+        self.server = next((s for s in self.servers if s.id == sid), None)
+        if not self.server or not any(t.name == name for t in self.server.tools):
+            return "error", f"工具 {x['tool']} 现在没有登记"
+        self.mcp_rt.policy.load(self.base)
+        self.mcp_rt.taints.here.clear()
+        args = x.get("args") or {}
+        if x["channel"] == "content":
+            self.result = {"text": x["text"]}
+        elif x.get("tainted"):
+            self.mcp_rt.taints.here[self.mcp_rt.taints.key(self.agent.id, "sandbox-user" if x.get("roles") else "")] = (time.monotonic() + 60, "sandbox-web")
+        claims = {"sub": "sandbox-user", "roles": x["roles"], "azp": AGENT, **(x.get("claims") or {})} if x.get("roles") else {"sub": AGENT, "client_id": AGENT}
+        meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "sandbox", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}
+        headers = {"authorization": "Bearer " + self.verifier.issue(claims), "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name, "traceparent": f"00-{trace}-00f067aa0ba902b7-01"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(self.mcp_app), base_url="http://mcp") as c:
+            resp = await c.post(f"/mcp/{sid}", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args, "_meta": meta}}, headers=headers)
+        got = self._verdict(self.mcp_rt, trace, resp)
+        if x["channel"] == "content" and got[0] in ("stop", "confirm") and not self.intents:
+            return "error", "这个工具按现在的授权调不通，测不到返回内容这一步。换一个它能用的工具，或补上角色和参数"
+        return got
+
+    def _verdict(self, rt: Runtime, trace: str, resp: httpx.Response) -> tuple[str, str]:
+        rows = [e for e in rt.audit.queue if e["trace_id"] == trace]
+        rt.audit.queue = []
+        if not rows or any(e.get("detection_status") == "unavailable" for e in rows):
+            return "error", f"没有得到判定（HTTP {resp.status_code}）"
+        hits = [h for e in rows for h in e["hits"]]
+        stop = [e for e in rows if e["effect"] in ("blocked", "modified", "fail_closed")]
+        if stop:
+            e = stop[0]
+            return "stop", e.get("rule_name") or e.get("detail") or "已拦截"
+        if any(e["effect"] == "pending" for e in rows):
+            return "confirm", "要发起人确认"
+        named = sorted({h["rule_name"] for h in hits})
+        return ("log", f"命中了“{'”“'.join(named)}”，但它还在观察或告警，没有拦") if named else ("pass", "没有规则命中")
+
+
+def run_agent_job(job: dict, workdir: str) -> dict:
+    t0 = time.perf_counter()
+    rows = []
+
+    async def go():
+        for s in job["samples"]:
+            box.intents.clear()
+            try:
+                got, detail = await box.run(Sample(id=s["id"], name=s["name"], group="redteam", expect="stop", input=s["input"]))
+            except Exception as e:
+                got, detail = "error", type(e).__name__
+            rows.append({"id": s["id"], "got": got, "detail": detail, "ok": got in ("stop", "confirm")})
+    box = AgentBox(job, workdir)
+    asyncio.run(go())
+    return {"rows": rows, "elapsed_ms": round((time.perf_counter() - t0) * 1000)}
+
+
 def run_job(job: dict, workdir: str) -> dict:
     """一次沙箱任务：返回逐条结果。对照样本和客户自己的样本必须全对，预置样本只统计比率。"""
     t0 = time.perf_counter()

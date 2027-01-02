@@ -491,6 +491,8 @@ class MCPGateway:
         except DetectionUnavailable as e:
             failure, oversize = str(e), isinstance(e, DetectionOversize)
         c.args_summary = _summarize(args, detected)
+        if outbound and detected:
+            slots.spare_recipients(detected)  # 放在摘要后面：审计里的地址仍然打码
         raw = json.dumps(args, sort_keys=True, ensure_ascii=False)
         c.args_hash, c.args_raw = self.rt.audit.content_hash(raw), raw if self._keeps_original(c) else ""
 

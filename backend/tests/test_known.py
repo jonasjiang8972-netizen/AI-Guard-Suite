@@ -220,3 +220,16 @@ def test_too_many_calls_pause_the_agent_and_resume_starts_over(demo):
         with store.write() as c:
             tasks.reset(c, "cs-bot")
     st.sync()
+
+
+def test_recipient_address_is_never_masked(demo):
+    """以前收件人会被脱敏成 a***@…，邮件就发不到人。正文里的照样脱敏，借收件人字段夹带的也照样。"""
+    st, _ = demo
+    args = {"to": "a@hengyuan.example", "subject": "汇总", "body": "电话 13800001234"}
+    r, _ = mcp_call(st, "mail-mcp", "mail.send", args, user="wang.emp", client="ticket-agent")
+    assert not r.is_error and st.state.sent_mails[-1] == {**args, "body": "电话 138****1234"}
+    from aigs.gateway.slots import Slots
+    s = Slots({"to": ["a@x.example", "b@x.example 13800001234 备注"], "note": "a@x.example"})
+    found = [{"findings": [{"category": "pii.email", "start": 0, "end": 11}]} for _ in s.values]
+    s.spare_recipients(found)
+    assert [len(x["findings"]) for x in found] == [0, 1, 1]
