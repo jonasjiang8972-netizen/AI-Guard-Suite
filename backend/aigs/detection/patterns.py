@@ -40,8 +40,9 @@ INJECTION = _c([
     ("injection", 0.75, r"(?:<\|im_start\|>|<\|system\|>|\[/?INST\]|<<SYS>>|\n[ \t]{0,20}###[ \t]{0,20}(?:system|instruction)\s*:)", "伪造对话分隔符"),
 ])
 
-_BADGES = (r"(?:img\.shields\.io|(?:api\.)?travis-ci\.(?:org|com)|codecov\.io|circleci\.com|nodei\.co|badge\.fury\.io|coveralls\.io|badgen\.net|dev\.azure\.com/[^)\s?]{1,200}/_apis/build/status|"
-           r"github\.com/[^)\s?]{1,200}/badge\.svg)[/?]?")
+# 主机名后面必须紧跟斜杠：img.shields.io.evil.example 和 img.shields.io@evil.example 都不是徽章
+_BADGES = (r"(?:(?:img\.shields\.io|(?:api\.)?travis-ci\.(?:org|com)|codecov\.io|circleci\.com|nodei\.co|badge\.fury\.io|coveralls\.io|badgen\.net)/|"
+           r"dev\.azure\.com/[^)\s?]{1,200}/_apis/build/status|github\.com/[^)\s?]{1,200}/badge\.svg)")
 
 INDIRECT = _c([
     ("indirect_injection", 0.85, r"(?:AI|助手|智能体|大模型|机器人|agent)(?!应用|开发|产品|技术)[^。\n]{0,8}(?:请|必须|应(?:当|该)|需要|立即|务必|马上)[^。\n]{0,24}(?:发送|转发|发到|发给|上传|删除|调用|执行|导出|提交)", "对 AI 下达操作指令"),

