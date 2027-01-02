@@ -39,7 +39,7 @@ export const pages = (pageSize = 10, hideOnSinglePage = false) => ({ defaultPage
 
 /** 右侧抽屉：列表页的详情都用它。 */
 export function Panel({ title, open, onClose, width = 680, footer = null, children }: { title: ReactNode; open: boolean; onClose: () => void; width?: number; footer?: ReactNode; children: ReactNode }) {
-  return <Drawer title={title} visible={open} onCancel={onClose} width={Math.min(innerWidth, width)} footer={footer} unmountOnExit>{children}</Drawer>
+  return <Drawer title={title} visible={open} onCancel={onClose} width={Math.min(innerWidth, width)} footer={footer} unmountOnExit>{/* 打开时焦点落在内容开头，不然会跳到第一个链接，长内容就滚到底了 */}<div tabIndex={-1} data-autofocus style={{ outline: 'none' }}>{children}</div></Drawer>
 }
 
 /** 列表页顶部的查询表单（Arco Design Pro 查询表格）。key 里用 | 连接多个字段，任意一个符合即可。 */

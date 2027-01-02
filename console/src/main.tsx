@@ -15,6 +15,8 @@ import { Dlp } from './pages/Dlp'
 import { Group } from './pages/Group'
 import { Mine } from './pages/Mine'
 import { Overview } from './pages/Overview'
+import { Redteam } from './pages/Redteam'
+import { Claims, Risk } from './pages/Risk'
 import { Rollout } from './pages/Rollout'
 import { Rules } from './pages/Rules'
 import { Settings } from './pages/Settings'
@@ -27,9 +29,9 @@ type Page = { id: string; label: string; icon: ReactNode; fns: string[]; view: C
 // 一级导航按前端 PRD §3；还没开发的页面不显示
 const PAGES: Page[] = [
   { id: 'overview', label: '总览', icon: <IconDashboard />, fns: ['overview'], view: Overview },
-  { id: 'assets', label: '资产', icon: <IconStorage />, fns: ['assets', 'servers', 'identity'], view: Assets, children: [['apps', '应用', ['assets']], ['agents', 'Agent', ['assets']], ['servers', 'MCP 服务', ['servers']], ['discovered', '待登记', ['assets']], ['identity', '身份与令牌', ['identity']]] },
+  { id: 'assets', label: '资产', icon: <IconStorage />, fns: ['assets', 'servers', 'identity', 'claims'], view: p => p.arg === 'risk' ? <Risk {...p} /> : p.arg === 'claims' ? <Claims {...p} /> : <Assets {...p} />, children: [['apps', '应用', ['assets']], ['agents', 'Agent', ['assets']], ['servers', 'MCP 服务', ['servers']], ['discovered', '待登记', ['assets']], ['claims', '待认领', ['claims']], ['risk', 'Agent 风险', ['assets']], ['identity', '身份与令牌', ['identity']]] },
   { id: 'alerts', label: '事件', icon: <IconNotification />, fns: ['alerts', 'appeals'], view: p => p.arg === 'appeals' ? <Appeals {...p} /> : <Alerts {...p} />, children: [['list', '告警', ['alerts']], ['appeals', '误拦申诉', ['appeals']]] },
-  { id: 'rules', label: '策略', icon: <IconLock />, fns: ['rules', 'dlp'], view: p => p.arg === 'dlp' ? <Dlp {...p} /> : <Rules {...p} />, children: [['list', '规则', ['rules']], ['dlp', 'DLP', ['dlp']], ['bench', '测试台', ['rules']], ['changes', '流程审批', ['rules']]] },
+  { id: 'rules', label: '策略', icon: <IconLock />, fns: ['rules', 'dlp', 'redteam'], view: p => p.arg === 'dlp' ? <Dlp {...p} /> : p.arg === 'redteam' ? <Redteam {...p} /> : <Rules {...p} />, children: [['list', '规则', ['rules']], ['dlp', 'DLP', ['dlp']], ['bench', '测试台', ['rules']], ['redteam', '红队与复测', ['redteam']], ['changes', '流程审批', ['rules']]] },
   { id: 'rollout', label: '上线', icon: <IconSend />, fns: ['rollout'], view: Rollout },
   { id: 'audit', label: '审计', icon: <IconFile />, fns: ['audit'], view: Audit, children: [['checkpoint', '检查点记录', ['audit']], ['confirmation', '操作确认', ['adminlog']], ['identity', '身份与凭据', ['audit']], ['approval', '流程审批记录', ['audit']], ['unmask', '双人授权', ['unmask']], ['admin', '管理员操作', ['adminlog']]] },
   { id: 'settings', label: '设置', icon: <IconSettings />, fns: ['channels', 'domains', 'access', 'unmask', 'masking', 'commercial', 'vendor'], view: p => p.arg === 'vendor' ? <Vendors {...p} /> : p.arg.startsWith('approval') ? <Settings {...p} /> : <Access {...p} />,

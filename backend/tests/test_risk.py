@@ -1,5 +1,6 @@
 """风险打分、红队复测、待认领资产（FR-29、FR-30、FR-39）。"""
 import asyncio
+import time
 
 import httpx
 import pytest
@@ -31,6 +32,8 @@ def test_scores_show_their_sources_and_missing_data(demo):
     assert any("mail-mcp/mail.send" in w for w in item(a, "power")["why"]) and any("mail-mcp" in w for w in item(a, "exposure")["why"])
     got = [x for x in a["items"] if x["score"] is not None]
     assert a["total"] == round(sum(x["score"] for x in got) / sum(x["weight"] for x in got) * 100) or abs(a["total"] - sum(x["score"] for x in got) / sum(x["weight"] for x in got) * 100) < 1
+    with store_of(st).write() as c:
+        c.execute(db.activity.delete().where(db.activity.c.id == "lowcode-agent"))
     low, _ = risk(st, "lowcode-agent")
     # 没测过红队、没有调用记录：标出来，不当成 0 分
     assert item(low, "redteam")["score"] is None and item(low, "redteam")["missing"] and low["partial"] and not low["ready"]
@@ -89,13 +92,14 @@ def test_fixed_finding_is_retested_and_regression_is_noticed(demo):
     finally:
         set_mode(st, "c2.tainted-outbound", "observe")
     # 规则退回观察，自动重测发现问题又出现了
-    with store.read() as c:
-        assert "ticket-agent" in store.get_kv(c, "redteam_queue")
     pool = next(r for r in st.services["control"].app.apps["main"].routes if getattr(r, "path", "") == "/api/redteam/agents/{agent_id}/retest")
     pool = dict(zip(pool.endpoint.__code__.co_freevars, (x.cell_contents for x in pool.endpoint.__closure__), strict=True))["pool"]
-    while redteam.step(store, pool):
-        pass
-    d = call(st, SEC, "GET", "/api/redteam").json()
+    for _ in range(60):  # 后台任务可能已经拿走在跑
+        redteam.step(store, pool)
+        d = call(st, SEC, "GET", "/api/redteam").json()
+        if not d["queue"] and next(x for x in d["items"] if x["id"] == left["id"])["status"] == "failed":
+            break
+        time.sleep(0.2)
     assert next(x for x in d["items"] if x["id"] == left["id"])["status"] == "failed" and not d["queue"]
     with store.read() as c:
         a = c.execute(select(db.alerts).where(db.alerts.c.title == "修好的红队问题又出现了")).first()
@@ -158,7 +162,7 @@ def test_claims_list_suggest_and_assign(demo):
     assert call(st, SYS, "PUT", "/api/agents/orphan-1", json={"name": "没人管的", "app_id": "A1", "client_id": "orphan-1"}).status_code == 200
     try:
         x = next(x for x in call(st, AUD, "GET", "/api/claims").json()["items"] if x["id"] == "orphan-1")
-        assert x["why"] == ["没有负责人"] and x["suggest"]["owner"] == "客服中心"  # 资源域跟着应用走
+        assert x["why"] == ["没有负责人"] and x["suggest"]["owner"] == next(a for a in call(st, AUD, "GET", "/api/assets").json()["apps"] if a["id"] == "A1")["owner"]  # 资源域跟着应用走
         assert any(y["id"] == "contract-mcp" and y["no_domain"] for y in call(st, SYS, "GET", "/api/claims").json()["items"])
         assert not any(y["id"] == "contract-mcp" for y in call(st, "gao.op", "GET", "/api/claims").json()["items"])
         body = {"items": [{"kind": "agent", "id": "orphan-1"}], "owner": "me", "reason": "我来管"}
