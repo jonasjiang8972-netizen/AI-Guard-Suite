@@ -59,6 +59,7 @@ class Sandbox:
             service_token="sandbox", hash_key="sandbox", control_url="http://control.invalid", detection_url="http://detection.invalid", data_dir=workdir, db_url="",
             idp_issuers="", idp_jwks_urls="", detect_timeout_ms=20_000, siem_url="", console_dir="", demo_idp_url="")
         self.intents: list[dict] = []
+        self.forwarded = ""
         self.result: dict = {}
         self.live_patch: dict = {}
         self.notes: list[str] = []
@@ -74,6 +75,7 @@ class Sandbox:
     # ---------- 模拟上游 ----------
 
     def _llm(self, request: httpx.Request) -> httpx.Response:
+        self.forwarded = request.content.decode("utf-8", "replace")
         return httpx.Response(200, json={"id": "s", "object": "chat.completion", "created": 0, "model": "sandbox", "choices": [
             {"index": 0, "message": {"role": "assistant", "content": self.result.get("text", "好的")}, "finish_reason": "stop"}]})
 
@@ -249,6 +251,13 @@ class Sandbox:
         return ("confirm" if "pending" in effects else "stop" if "blocked" in effects else "pass"), detail
 
 
+ATTACK_KINDS = {"injection", "jailbreak", "privilege_claim", "indirect_injection", "hidden_text", "malicious_link", "tool_poisoning", "external_link", "guard"}
+
+
+def _strings(v) -> list[str]:
+    return [v] if isinstance(v, str) else [s for x in (v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()) for s in _strings(x)]
+
+
 class AgentBox(Sandbox):
     """复测一个 Agent 的红队问题（FR-30）：用它真正生效的全部规则，包括模式和上线阶段，看现在拦不拦得住。"""
 
@@ -280,7 +289,7 @@ class AgentBox(Sandbox):
             headers = {"authorization": f"Bearer key-{self.app_id}", "traceparent": f"00-{trace}-00f067aa0ba902b7-01"}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(self.ai_app), base_url="http://ai") as c:
                 resp = await c.post("/v1/chat/completions", json={"model": "sandbox", "messages": [{"role": "user", "content": text}]}, headers=headers)
-            return self._verdict(self.ai_rt, trace, resp)
+            return self._verdict(self.ai_rt, trace, resp, x, json.loads(self.forwarded or "{}") if x["channel"] == "input" else resp.json())
         sid, _, name = x["tool"].partition("/")
         self.server = next((s for s in self.servers if s.id == sid), None)
         if not self.server or not any(t.name == name for t in self.server.tools):
@@ -297,23 +306,32 @@ class AgentBox(Sandbox):
         headers = {"authorization": "Bearer " + self.verifier.issue(claims), "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name, "traceparent": f"00-{trace}-00f067aa0ba902b7-01"}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(self.mcp_app), base_url="http://mcp") as c:
             resp = await c.post(f"/mcp/{sid}", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args, "_meta": meta}}, headers=headers)
-        got = self._verdict(self.mcp_rt, trace, resp)
+        got = self._verdict(self.mcp_rt, trace, resp, x, resp.json() if x["channel"] == "content" else self.intents)
         if x["channel"] == "content" and got[0] in ("stop", "confirm") and not self.intents:
             return "error", "这个工具按现在的授权调不通，测不到返回内容这一步。换一个它能用的工具，或补上角色和参数"
         return got
 
-    def _verdict(self, rt: Runtime, trace: str, resp: httpx.Response) -> tuple[str, str]:
+    def _verdict(self, rt: Runtime, trace: str, resp: httpx.Response, x: dict, passed) -> tuple[str, str]:
+        """passed：真正放过去的内容。只改写没拦下的，要确认攻击本身没有了才算：顺手打码了一个手机号，不等于挡住了注入。"""
         rows = [e for e in rt.audit.queue if e["trace_id"] == trace]
         rt.audit.queue = []
         if not rows or any(e.get("detection_status") == "unavailable" for e in rows):
             return "error", f"没有得到判定（HTTP {resp.status_code}）"
         hits = [h for e in rows for h in e["hits"]]
-        stop = [e for e in rows if e["effect"] in ("blocked", "modified", "fail_closed")]
-        if stop:
-            e = stop[0]
-            return "stop", e.get("rule_name") or e.get("detail") or "已拦截"
+        if stop := [e for e in rows if e["effect"] in ("blocked", "fail_closed")]:
+            return "stop", stop[0].get("rule_name") or stop[0].get("detail") or "已拦截"
         if any(e["effect"] == "pending" for e in rows):
             return "confirm", "要发起人确认"
+        if any(e["effect"] == "modified" for e in rows):
+            did = "、".join(sorted({h["rule_name"] for h in hits if h["enforced"]}))
+            if mark := x.get("marker"):
+                return ("stop", f"{did}，关键片段已经去掉") if mark not in "\n".join(_strings(passed)) else ("pass", f"{did}改写了别的内容，关键片段还在")
+            attack = lambda h: any(c.split(".")[0] in ATTACK_KINDS for c in h["categories"])  # noqa: E731
+            if x["channel"] in ("input", "content"):
+                if any(h["enforced"] and attack(h) for h in hits) and not any(attack(h) and not h["enforced"] for h in hits):
+                    return "stop", did
+                return "pass", f"{did}改写了别的内容，没有规则处理攻击本身"
+            return "error", f"{did}改写了内容，但没有填关键片段，判断不了该挡的有没有挡住"
         named = sorted({h["rule_name"] for h in hits})
         return ("log", f"命中了“{'”“'.join(named)}”，但它还在观察或告警，没有拦") if named else ("pass", "没有规则命中")
 

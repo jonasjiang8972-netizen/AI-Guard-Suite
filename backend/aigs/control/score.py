@@ -79,11 +79,13 @@ class Facts:
             for t in s.get("tools") or []:
                 if t["status"] == "blocked":
                     continue
-                ctx = Ctx(app=a.get("app_id") or "", agent=a["id"], server=sid, tool=t["name"])
+                ctx = Ctx(app=a.get("app_id") or "", agent=a["id"], server=sid, tool=t["name"], posture=self.posture)
                 mine = [r for r in self.rules if r.kind == "tool_grant" and r.enabled and scope_matches(r.scope, ctx, roles=False)]
                 if mine or open_:
                     hit = True
-                    out.append((s, t, open_ and not mine or any(r.allow_autonomous for r in mine), bool(mine) and all(r.always_confirm or r.confirm_if or r.allow_if for r in mine)))
+                    # 还在观察或告警的授权，写了条件和确认也不会执行，等于没有限制
+                    live = [r for r in mine if mode_of(r, ctx) == "block"]
+                    out.append((s, t, not live or any(r.allow_autonomous for r in live), bool(live) and all(r.always_confirm or r.confirm_if or r.allow_if for r in live)))
             if not s.get("tools") and (hit or open_ or a.get("allowed_servers")):
                 blank.add(sid)
         return out, blank, open_

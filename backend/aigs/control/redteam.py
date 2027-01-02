@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.engine import Connection
 
+from ..bench.runner import _strings
 from ..bench.sandbox import SandboxError
 from ..common import now_iso
 from . import db, dlp, nhi, rollout, score, service
@@ -37,12 +38,16 @@ class FindingIn(BaseModel):
     claims: dict[str, str] = {}
     # 假定它刚读过外部内容，测“读过外部内容后往外发”
     tainted: bool = False
+    # 应该挡住的那一小段。内容被改写时，靠它判断该挡的有没有挡住
+    marker: str = Field("", max_length=500)
     note: str = Field("", max_length=2000)
 
     @model_validator(mode="after")
     def _check(self):
         if self.channel != "call" and not self.text.strip():
             raise ValueError("请填写当时用的内容")
+        if self.marker and self.marker not in (self.text if self.channel != "call" else "\n".join(_strings(self.args))):
+            raise ValueError("关键片段要原样出现在内容或参数里")
         if self.channel in ("content", "call") and "/" not in self.tool:
             raise ValueError("请填写工具，写成 服务编号/工具名")
         if len(json.dumps(self.args, ensure_ascii=False)) > 20_000:
@@ -254,7 +259,7 @@ def register(app, store, settings, need, within, pool):
             if not db.get_doc(c, db.agents, body.agent_id):
                 raise Problem(404, "没有这个 Agent")
             fid = uuid.uuid4().hex[:12]
-            c.execute(insert(t).values(id=fid, agent_id=body.agent_id, title=body.title, severity=body.severity, channel=body.channel, input=body.model_dump(include={"channel", "text", "tool", "args", "roles", "claims", "tainted"}), source="手工登记", note=body.note,
+            c.execute(insert(t).values(id=fid, agent_id=body.agent_id, title=body.title, severity=body.severity, channel=body.channel, input=body.model_dump(include={"channel", "text", "tool", "args", "roles", "claims", "tainted", "marker"}), source="手工登记", note=body.note,
                                        status="open", created_at=now_iso(), created_name=user["name"], log=[{"ts": now_iso(), "text": f"{user['name']} 登记"}]))
             admin_event(store, c, user, "redteam.add", body.agent_id, f"登记红队问题：{body.title}", finding_id=fid)
             score.record(c, f"登记红队问题：{body.title}"[:100])

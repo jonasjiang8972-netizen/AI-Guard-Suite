@@ -62,11 +62,10 @@ def find(text: str) -> list[dict]:
             dest = next(g for g in m.groups() if g)
             # srcset 里有好几个网址
             dests = [x.split()[0] for x in dest.split(",") if x.split()] if "srcset" in m.group().lower() else [dest]
-            for d in dests:
-                if host := host_of(d):
-                    out.append(_row(IMAGE, m, host, d))
-                    taken.append(m.span())
-                    break
+            rows = [_row(IMAGE, m, host, d) for d in dests if (host := host_of(d))]
+            if rows:  # 每个都要报：浏览器会挑其中任意一个去取，有一个不在名单里，整个标签就不能留
+                out += rows
+                taken.append(m.span())
     for m in _URL.finditer(text):
         if not any(a <= m.start() < b for a, b in taken):
             out.append(_row(LINK, m, host_of(m.group()), m.group()))

@@ -39,10 +39,10 @@ def mcp_call(st, server, tool, args, user="", client="", trace=""):
     f"![a](https://{HOLE}/p.png)", f"![a](<https://{HOLE}/p q.png>)", f"![a](//{HOLE}/p)", f"![a](\\\\{HOLE}/p)", f"![a](https:/{HOLE}/p)", f"![a](https:\\\\{HOLE}\\p)", f"![a][r]\n\n[r]: https://{HOLE}/p",
     f"[r]: <https://{HOLE}/p>", f"> [r]: https://{HOLE}/p", f"![a](&#104;ttps://{HOLE}/p)", f'<img src="https://{HOLE}/p">', f"<IMG alt=x src=https://{HOLE}/p>", f"<img\nsrc='https://{HOLE}/p'",
     f'<img srcset="a.png 1x, https://{HOLE}/p 2x">', f'<iframe src="https://{HOLE}/p">', f'<div style="background:url(https://{HOLE}/p)">', f'@import "https://{HOLE}/p"', f"![a](https://ok.corp.example@{HOLE}/p)",
-    f"![a](https://ok.corp.example.{HOLE}/p)", f"![a](https://ok.corp.example/proxy?u=https%3A%2F%2F{HOLE}%2Fp)", f"![a](https://ok.corp.example/camo/https%253A%252F%252F{HOLE})", "![a](ftp://ok.corp.example/p)", f"![a [b] c](https://{HOLE}/p)", f"![a](https://{HOLE}/p(1).png)"])
+    f"![a](https://ok.corp.example.{HOLE}/p)", f"![a](https://ok.corp.example/proxy?u=https%3A%2F%2F{HOLE}%2Fp)", f"![a](https://ok.corp.example/camo/https%253A%252F%252F{HOLE})", "![a](ftp://ok.corp.example/p)", f"![a [b] c](https://{HOLE}/p)", f'<img srcset="https://ok.corp.example/a 1x, https://{HOLE}/leak 2x">', f"![a](https://{HOLE}/p(1).png)"])
 def test_external_images_are_found_however_written(text):
     hits = [f for f in links.find(text) if f["category"] == links.IMAGE]
-    assert hits and not any(links.allowed(f, ["ok.corp.example"]) for f in hits), text
+    assert hits and not all(links.allowed(f, ["ok.corp.example"]) for f in hits), text
 
 
 @pytest.mark.parametrize("text", ["![a](https://ok.corp.example/p.png?w=3)", "![a](https://cdn.ok.corp.example/p)", "![a](/img/a.png)", "![a](a.png)", "![a](data:image/png;base64,AAAA)", "<img src='/a.png'>", "![a]", "价格：[1] 表", "数组 a[1]: 3"])
@@ -109,7 +109,7 @@ def set_mode(st, rid, mode, **kw):
     store = store_of(st)
     with store.write() as c:
         v = service.get_version(c, rid, c.execute(select(db.rules.c.active_version).where(db.rules.c.id == rid)).scalar())
-        service.add_version(store, c, Rule(**{**v.doc, "mode": mode, "overrides": [], **kw}), service.SYSTEM, "测试", "测试", activate_as="test", approved_by="测试")
+        service.add_version(store, c, Rule(**{**v.doc, "mode": mode, **{"overrides": [], **kw}}), service.SYSTEM, "测试", "测试", activate_as="test", approved_by="测试")
     st.sync()
 
 

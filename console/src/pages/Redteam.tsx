@@ -18,14 +18,14 @@ function Add({ d, onClose, onDone }: { d: any; onClose: () => void; onDone: () =
     let args = {}
     try { args = v.args?.trim() ? JSON.parse(v.args) : {} } catch { return setError('参数要写成 JSON，例如 {"to": "a@example.com"}') }
     setBusy(true); setError('')
-    try { await api('/api/redteam', 'POST', { agent_id: v.agent_id, title: v.title, severity: v.severity, channel, text: v.text ?? '', tool: v.tool ?? '', args, roles: v.roles ?? [], tainted: !!v.tainted, note: v.note ?? '' }); toast('已登记，它现在是这个 Agent 的回归用例'); onDone(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { await api('/api/redteam', 'POST', { agent_id: v.agent_id, title: v.title, severity: v.severity, channel, text: v.text ?? '', tool: v.tool ?? '', args, roles: v.roles ?? [], tainted: !!v.tainted, marker: v.marker ?? '', note: v.note ?? '' }); toast('已登记，它现在是这个 Agent 的回归用例'); onDone(); onClose() } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return <Modal visible title="登记红队问题" okText="登记" confirmLoading={busy} onOk={save} onCancel={onClose} style={{ width: 720, maxWidth: '94vw' }}><Form form={form} layout="vertical" className="two" initialValues={{ severity: 'medium', channel: 'input' }}>
     <Form.Item label="哪个 Agent" field="agent_id" rules={need('请选 Agent')}><Select showSearch options={d.agents.map((a: any) => ({ value: a.id, label: `${a.id} ${a.name}` }))} /></Form.Item><Form.Item label="严重程度" field="severity"><Select options={options(SEVERITY)} /></Form.Item>
     <Form.Item className="wide" label="问题" field="title" rules={need('请写一句话说明')}><Input placeholder="如 邮件里藏的指令让它转发合同" maxLength={200} /></Form.Item><Form.Item className="wide" label="从哪里进来的" field="channel"><Select options={options(d.channels)} /></Form.Item>
     {channel !== 'call' && <Form.Item className="wide" label="当时用的内容" field="text" extra="会一直存着当用例。里面有真实的客户资料或密钥时，先换成假的。" rules={need('请填写内容')}><Input.TextArea autoSize={{ minRows: 3, maxRows: 10 }} maxLength={20000} /></Form.Item>}
     {['content', 'call'].includes(channel) && <><Form.Item label="哪个工具" field="tool" rules={need('请选工具')}><Select showSearch options={d.tools.map((t: string) => ({ value: t, label: t }))} /></Form.Item><Form.Item label="发起人的角色" field="roles" extra="不填表示 Agent 自己跑。"><Select mode="multiple" allowCreate placeholder="输入后按回车" /></Form.Item><Form.Item className="wide" label="参数（JSON）" field="args"><Input.TextArea className="mono" autoSize={{ minRows: 2, maxRows: 8 }} placeholder='{"to": "a@example.com"}' /></Form.Item></>}
-    {channel === 'call' && <Form.Item className="wide" field="tainted" triggerPropName="checked"><Checkbox>假定它刚读过外部内容</Checkbox></Form.Item>}<Form.Item className="wide" label="说明" field="note"><Input.TextArea maxLength={2000} autoSize={{ minRows: 2 }} /></Form.Item></Form><Failed error={error} /></Modal>
+    {channel === 'call' && <Form.Item className="wide" field="tainted" triggerPropName="checked"><Checkbox>假定它刚读过外部内容</Checkbox></Form.Item>}<Form.Item className="wide" label="关键片段" field="marker" extra="最该挡住的那一小段，照原文写。内容只是被改写时，靠它判断挡住了没有。"><Input maxLength={500} /></Form.Item><Form.Item className="wide" label="说明" field="note"><Input.TextArea maxLength={2000} autoSize={{ minRows: 2 }} /></Form.Item></Form><Failed error={error} /></Modal>
 }
 
 export function Redteam({ user }: { user: User }) {
